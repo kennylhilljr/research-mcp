@@ -31,7 +31,7 @@ def test_statuses_are_mandatory():
     statuses = [SourceStatus(source="arxiv", state="ok", count=1)]
     work = Work(
         ids=[],
-        title="x" * 1000,
+        title=Untrusted(source="arxiv", content="x" * 1000),
         authors=[],
         year=None,
         venue=None,

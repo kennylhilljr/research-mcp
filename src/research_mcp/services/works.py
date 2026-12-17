@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 import anyio
 
-from research_mcp.core.envelope import SourceStatus
+from research_mcp.core.envelope import SourceStatus, Untrusted
 from research_mcp.core.errors import ErrorCode, HttpError, ToolError
 from research_mcp.core.ids import Identifier, parse_any, title_key
 from research_mcp.core.models import Conflict, JsonValue, OaLocation, Work, WorkRecord
@@ -117,6 +117,22 @@ def _conflict(
     return Conflict(field=field, values=values) if len(seen) > 1 else None
 
 
+def _fetched(record: WorkRecord, text: str) -> Untrusted:
+    """Text a source returned, marked untrusted with that source (PLAT-FR-25)."""
+    return Untrusted(source=record.provenance.source, content=text)
+
+
+def _untrusted_values(conflict: Conflict | None) -> Conflict | None:
+    """The same conflict with every value wrapped as untrusted text from its source."""
+    if conflict is None:
+        return None
+    values: dict[str, JsonValue] = {
+        source: Untrusted(source=source, content=str(value)).model_dump()
+        for source, value in conflict.values.items()
+    }
+    return Conflict(field=conflict.field, values=values)
+
+
 def _unique_ids(records: Sequence[WorkRecord]) -> list[Identifier]:
     ids: dict[tuple[str, str], Identifier] = {}
     for record in records:
@@ -133,24 +149,35 @@ def _unique_locations(records: Sequence[WorkRecord]) -> list[OaLocation]:
     return list(locations.values())
 
 
-# @spec SRCH-9
+# @spec SRCH-9, PLAT-33
 def merge(group: Group) -> Work:
-    """One work: fields by source priority, every id, OA location and source, and conflicts."""
+    """One work: fields by source priority, every id, OA location and source, and conflicts.
+
+    Every fetched title and abstract, from every source, is wrapped in ``Untrusted`` with
+    the source that supplied it, and so is each title a conflict reports (PLAT-FR-25;
+    LLD-search-v4 4).
+    """
     ordered = _by_priority(group.records)
     conflicts = [
         # Titles that differ only in case, punctuation or stop words agree.
-        _conflict("title", ordered, lambda r: r.title or None, lambda v: title_key(str(v))),
+        _untrusted_values(
+            _conflict("title", ordered, lambda r: r.title or None, lambda v: title_key(str(v)))
+        ),
         _conflict("year", ordered, lambda r: r.year),
         _conflict("is_retracted", ordered, lambda r: r.is_retracted),
     ]
+    titled = next((r for r in ordered if r.title), ordered[0])
+    described = next((r for r in ordered if r.abstract), None)
     return Work(
         ids=_unique_ids(group.records),
-        title=next((r.title for r in ordered if r.title), ordered[0].title),
+        title=_fetched(titled, titled.title),
         authors=next((r.authors for r in ordered if r.authors), []),
         year=next((r.year for r in ordered if r.year is not None), None),
         venue=next((r.venue for r in ordered if r.venue), None),
         work_type=ordered[0].work_type,
-        abstract=next((r.abstract for r in ordered if r.abstract), None),
+        abstract=_fetched(described, described.abstract)
+        if described is not None and described.abstract
+        else None,
         oa_locations=_unique_locations(ordered),
         found_in=list(dict.fromkeys(r.provenance.source for r in group.records)),
         fuzzy=group.fuzzy,

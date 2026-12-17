@@ -202,7 +202,7 @@ async def test_event_loop_heartbeat_under_slow_source(tmp_path: Path) -> None:
         tasks.cancel_scope.cancel()
 
     body = json.loads(response.json()["result"]["content"][0]["text"])
-    assert [work["title"] for work in body["data"]] == ["A slow work"]
+    assert [work["title"]["content"] for work in body["data"]] == ["A slow work"]
     assert len(gaps) > 50 and max(gaps) < 0.2
 
 

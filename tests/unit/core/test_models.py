@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 import pytest
 from pydantic import ValidationError
 
+from research_mcp.core.envelope import Untrusted
 from research_mcp.core.ids import Identifier
 from research_mcp.core.models import CallRecord, SearchFilters, Work, WorkRecord
 from research_mcp.core.specs import AuthSpec, RateSpec, SourcePolicy
@@ -56,7 +57,7 @@ async def test_models_and_clock():
     assert WorkRecord.model_validate_json(record.model_dump_json()) == record
     work = Work(
         ids=[Identifier("doi", "10.1234/test")],
-        title="Study",
+        title=Untrusted(source="arxiv", content="Study"),
         authors=[],
         year=None,
         venue=None,

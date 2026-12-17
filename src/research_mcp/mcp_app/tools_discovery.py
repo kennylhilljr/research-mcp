@@ -1,5 +1,7 @@
 """The M0 discovery tools: ``search``, ``get_work`` and ``list_sources`` (LLD-search-v2 2.1).
 
+Fetched titles, abstracts and snippets reach the client only as ``Untrusted`` (LLD-search-v4 4).
+
 Tools are thin: validate arguments, call one service, wrap the result in the envelope.
 The bounds live in the signatures, so the SDK emits them in each input schema
 (PLAT-FR-31). This module does not use postponed annotations: the SDK reads the
@@ -12,7 +14,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from research_mcp.core.budget import MAX_CURSOR_CHARS
-from research_mcp.core.envelope import ToolResult
+from research_mcp.core.envelope import ToolResult, Untrusted
 from research_mcp.core.errors import ErrorCode, ToolError
 from research_mcp.core.ids import Identifier
 from research_mcp.core.models import Author, SearchFilters, SearchRequest, Work
@@ -54,28 +56,33 @@ def read_only(open_world: bool) -> ToolAnnotations:
 
 
 class CompactWork(BaseModel):
-    """A work in ``compact`` detail (SRCH-FR-7). [assumption] The LLD names no model."""
+    """A work in ``compact`` detail (SRCH-FR-7). [assumption] The LLD names no model.
+
+    The title and the abstract snippet stay ``Untrusted``, as in ``Work`` (PLAT-FR-25).
+    """
 
     model_config = ConfigDict(defer_build=True)
 
     work_id: str | None
     ids: list[Identifier]
-    title: str
+    title: Untrusted
     authors: list[Author]
     author_count: int
     year: int | None
     venue: str | None
     work_type: str
     oa: bool
-    abstract: str | None
+    abstract: Untrusted | None
     found_in: list[str]
     fuzzy: bool = False
 
 
-def snippet(text: str | None) -> str | None:
-    if text is None or len(text) <= SNIPPET_CHARS:
+def snippet(text: Untrusted | None) -> Untrusted | None:
+    """A short abstract snippet; it keeps the untrusted marker and its source."""
+    if text is None or len(text.content) <= SNIPPET_CHARS:
         return text
-    return text[:SNIPPET_CHARS].rsplit(" ", 1)[0] + "..."
+    short = text.content[:SNIPPET_CHARS].rsplit(" ", 1)[0] + "..."
+    return Untrusted(source=text.source, content=short)
 
 
 def compact(work: Work) -> CompactWork:
@@ -100,7 +107,7 @@ def register(mcp: "FastMCP", services: Services) -> None:
     """Register the M0 tools, each with all four annotations and ``@tool_boundary``."""
     boundary = tool_boundary(services)
 
-    # @spec SRCH-20, SRCH-22
+    # @spec SRCH-20, SRCH-22, SEC-22
     @mcp.tool(annotations=read_only(open_world=True))
     @boundary
     async def search(
@@ -142,7 +149,7 @@ def register(mcp: "FastMCP", services: Services) -> None:
             next_cursor=result.next_cursor,
         )
 
-    # @spec SRCH-23
+    # @spec SRCH-23, SEC-22
     @mcp.tool(annotations=read_only(open_world=True))
     @boundary
     async def get_work(

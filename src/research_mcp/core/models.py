@@ -6,7 +6,7 @@ from typing import Literal, Protocol, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from research_mcp.core.envelope import SourceStatus
+from research_mcp.core.envelope import SourceStatus, Untrusted
 from research_mcp.core.ids import Identifier as Identifier
 
 type JsonValue = None | bool | int | float | str | list[JsonValue] | dict[str, JsonValue]
@@ -176,16 +176,19 @@ class Conflict(BaseModel):
 
 # @spec PLAT-6
 class Work(BaseModel):
+    """A merged work. Fetched titles and abstracts are ``Untrusted`` (PLAT-FR-25;
+    LLD-search-v4 4): ``source`` is the source whose record supplied the text."""
+
     model_config = ConfigDict(defer_build=True)
 
     work_id: str | None = None
     ids: list[Identifier]
-    title: str
+    title: Untrusted
     authors: list[Author]
     year: int | None
     venue: str | None
     work_type: str
-    abstract: str | None
+    abstract: Untrusted | None
     oa_locations: list[OaLocation]
     found_in: list[str]
     fuzzy: bool = False
