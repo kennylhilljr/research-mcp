@@ -208,7 +208,8 @@ async def test_successful_result_strings_are_redacted(contract: Any) -> None:
     assert SECRET not in json.dumps(result.structuredContent)
     assert SECRET not in result.content[0].model_dump_json()
     assert result.structuredContent is not None
-    assert result.structuredContent["data"][0]["title"].startswith("Leaked ")
+    title = result.structuredContent["data"][0]["title"]
+    assert title["untrusted"] is True and title["content"].startswith("Leaked ")
 
 
 async def test_result_never_exceeds_response_bytes(contract: Any) -> None:

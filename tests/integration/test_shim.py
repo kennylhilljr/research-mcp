@@ -149,7 +149,7 @@ async def test_full_mcp_session_through_shim(tmp_path: Path) -> None:
             found = await client.call_tool("search", {"query": "fake"})
             assert not found.isError
             body = result_text(found)
-            assert [work["title"] for work in body["data"]] == ["A fake work"]
+            assert [work["title"]["content"] for work in body["data"]] == ["A fake work"]
             assert [status["state"] for status in body["source_status"]] == ["ok"]
 
     assert daemon.methods() == [
