@@ -239,7 +239,7 @@ async def test_injected_title_and_abstract_only_inside_untrusted(contract: Any) 
 
 
 async def test_web_snippet_is_untrusted(contract: Any) -> None:
-    """@spec PLAT-33, SEC-22: a web source's snippet, returned as the abstract, and its page
+    """@spec PLAT-33: a web source's snippet, returned as the abstract, and its page
     title reach the client only inside untrusted objects naming the web source."""
     snippet = WorkRecord(
         ids=[Identifier("url", "https://example.org/page")],

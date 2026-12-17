@@ -527,9 +527,12 @@ Resolved from the approved PRDs, SPEC-v5 and the owner decisions of 2026-10-22, 
 
 ### Gate 3: Detailed design reviewed
 
+The first row is the Gate 3 approval of v3, kept as history. The changes in v4 (2.4, 4, 5.3 and 5.6) have not had a Gate 3 review; the second row is open until the owner reviews them.
+
 | Reviewer | Date | Contracts | Schema | AuthZ | Notes |
 | --- | --- | --- | --- | --- | --- |
 | Kenny Hill (Engineering) | 2026-10-23 | approved (no contract) | approved: adds `searches.filters_json` (inside the 0001_init migration) | approved (security-reviewer persona drafted/reviewed; control owner Kenny Hill) | Approved in chat; recorded by Claude in the owner's name at his direction |
+| Kenny Hill (Engineering) | pending | pending: `Work.title`, `Work.abstract` and `CitationLink.title` become `Untrusted` | no change | pending: 4, every fetched title, abstract and snippet is untrusted | Owner decision of 2026-12-17 recorded; Gate 3 review of v4 not yet done |
 
 ## 12. Divergences from code and dependencies on other documents
 
