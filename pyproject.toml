@@ -8,7 +8,7 @@ dependencies = [
     "mcp>=1.27,<2",
     "httpx[http2]",
     "anyio",
-    "pydantic>=2",
+    "pydantic>=2.14.4",
     "pydantic-settings",
     "aiosqlite",
     "uvicorn",
