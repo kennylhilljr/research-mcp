@@ -784,9 +784,9 @@ The four questions of v3 are answered (owner decisions, 2026-10-22; section 10);
 
 ### Gate 3: Detailed design reviewed
 
-The first row is the Gate 3 approval of v3, kept as history. The changes in v4 (2.3, 3.2, 5.2 row 4a, 5.7, 6 and 9) have not had a Gate 3 review; the second row is open until the owner reviews them.
+The first row is the Gate 3 approval of v3, kept as history. The changes in v4 (2.3, 3.2, 5.2 row 4a, 5.3 check 8, 5.7, 6, 9 and open question 11.1) have not had a Gate 3 review; the second row is open until the owner reviews them.
 
 | Reviewer | Date | Contracts | Schema | AuthZ | Notes |
 | --- | --- | --- | --- | --- | --- |
 | Kenny Hill (Engineering) | 2026-10-23 | approved (source-adapter-v1) | approved: none (adds no table, column or migration) | approved (security-reviewer persona drafted/reviewed; control owner Kenny Hill) | Approved in chat; recorded by Claude in the owner's name at his direction |
-| Kenny Hill (Engineering) | pending | pending: optional module-level `REQUIRED_SETTINGS` (2.3; source-adapter-v2) | no change | no change | Selection row 4a for issue #57; Gate 3 review of v4 not yet done |
+| Kenny Hill (Engineering) | pending | pending: optional module-level `REQUIRED_SETTINGS` (2.3; source-adapter-v2) | no change | no change | Selection row 4a for issue #57; conformance check 8 `probe_ok` and question 11.1 for issue #76; Gate 3 review of v4 not yet done |
