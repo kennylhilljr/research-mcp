@@ -1,0 +1,206 @@
+{
+  "status": "ok",
+  "message-type": "work-list",
+  "message-version": "1.0.0",
+  "message": {
+    "facets": {},
+    "total-results": 412,
+    "items": [
+      {
+        "DOI": "10.6028/nist.sp.800-63-3",
+        "prefix": "10.6028",
+        "title": [
+          "Digital identity guidelines: revision 3"
+        ],
+        "author": [
+          {
+            "given": "Paul A",
+            "family": "Grassi",
+            "sequence": "first",
+            "affiliation": [],
+            "role": [
+              {
+                "vocabulary": "crossref",
+                "role": "author"
+              }
+            ]
+          },
+          {
+            "given": "Michael E",
+            "family": "Garcia",
+            "sequence": "additional",
+            "affiliation": [],
+            "role": [
+              {
+                "vocabulary": "crossref",
+                "role": "author"
+              }
+            ]
+          },
+          {
+            "given": "James L",
+            "family": "Fenton",
+            "sequence": "additional",
+            "affiliation": [],
+            "role": [
+              {
+                "vocabulary": "crossref",
+                "role": "author"
+              }
+            ]
+          }
+        ],
+        "issued": {
+          "date-parts": [
+            [
+              2017,
+              6,
+              22
+            ]
+          ]
+        },
+        "type": "report",
+        "publisher": "National Institute of Standards and Technology",
+        "resource": {
+          "primary": {
+            "URL": "https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-63-3.pdf"
+          }
+        },
+        "URL": "https://doi.org/10.6028/nist.sp.800-63-3"
+      },
+      {
+        "DOI": "10.6028/nist.sp.800-63a-4.ipd",
+        "prefix": "10.6028",
+        "title": [
+          "Digital Identity Guidelines:"
+        ],
+        "subtitle": [
+          "Enrollment and Identity Proofing"
+        ],
+        "author": [
+          {
+            "given": "David",
+            "family": "Temoshok",
+            "sequence": "first",
+            "affiliation": [],
+            "role": [
+              {
+                "vocabulary": "crossref",
+                "role": "author"
+              }
+            ]
+          },
+          {
+            "given": "Christine",
+            "family": "Abruzzi",
+            "sequence": "additional",
+            "affiliation": [],
+            "role": [
+              {
+                "vocabulary": "crossref",
+                "role": "author"
+              }
+            ]
+          },
+          {
+            "ORCID": "https://orcid.org/0000-0002-3889-6047",
+            "authenticated-orcid": false,
+            "given": "Yee-Yin",
+            "family": "Choong",
+            "sequence": "additional",
+            "affiliation": [],
+            "role": [
+              {
+                "vocabulary": "crossref",
+                "role": "author"
+              }
+            ]
+          },
+          {
+            "given": "James",
+            "family": "Fenton",
+            "sequence": "additional",
+            "affiliation": [],
+            "role": [
+              {
+                "vocabulary": "crossref",
+                "role": "author"
+              }
+            ]
+          },
+          {
+            "given": "Ryan",
+            "family": "Galluzzo",
+            "sequence": "additional",
+            "affiliation": [],
+            "role": [
+              {
+                "vocabulary": "crossref",
+                "role": "author"
+              }
+            ]
+          },
+          {
+            "given": "Connie",
+            "family": "LaSalle",
+            "sequence": "additional",
+            "affiliation": [],
+            "role": [
+              {
+                "vocabulary": "crossref",
+                "role": "author"
+              }
+            ]
+          },
+          {
+            "ORCID": "https://orcid.org/0000-0003-3777-3106",
+            "authenticated-orcid": false,
+            "given": "Naomi",
+            "family": "Lefkovitz",
+            "sequence": "additional",
+            "affiliation": [],
+            "role": [
+              {
+                "vocabulary": "crossref",
+                "role": "author"
+              }
+            ]
+          },
+          {
+            "ORCID": "https://orcid.org/0000-0002-3930-527X",
+            "authenticated-orcid": false,
+            "given": "Andrew",
+            "family": "Regenscheid",
+            "sequence": "additional",
+            "affiliation": [],
+            "role": [
+              {
+                "vocabulary": "crossref",
+                "role": "author"
+              }
+            ]
+          }
+        ],
+        "issued": {
+          "date-parts": [
+            [
+              2022,
+              12,
+              16
+            ]
+          ]
+        },
+        "type": "report",
+        "publisher": "National Institute of Standards and Technology",
+        "resource": {
+          "primary": {
+            "URL": "https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-63A-4.ipd.pdf"
+          }
+        },
+        "URL": "https://doi.org/10.6028/nist.sp.800-63a-4.ipd",
+        "abstract": "<jats:p>These guidelines provide technical requirements for federal agencies implementing digital identity services and are not intended to constrain the development or use of standards outside of this purpose. This guideline focuses on the enrollment and verification of an identity for use in digital authentication. Central to this is a process known as identity proofing in which an applicant provides evidence to a credential service provider (CSP) reliably identifying themselves, thereby allowing the CSP to assert that identification at a useful identity assurance level. This document defines technical requirements for each of three identity assurance levels. This publication will supersede NIST Special Publication (SP) 800-63A.</jats:p>"
+      }
+    ],
+    "items-per-page": 2
+  }
+}

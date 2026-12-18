@@ -1,0 +1,53 @@
+{
+  "results": [
+    {
+      "parent": "documents/docs.cloud.google.com/storage/docs/xml-api/put-bucket-create",
+      "id": "c1",
+      "content": "To create a bucket, you make a PUT request that includes an x-goog-project-id header, and you include bucket settings such as the bucket's location and default storage class in the request body. Note that certain settings, such as a bucket's location, can only be set at creation time. Additionally, the XML API does not support all settings at bucket creation time, such as a bucket's Object Lifecyc",
+      "document": {
+        "name": "documents/docs.cloud.google.com/storage/docs/xml-api/put-bucket-create",
+        "uri": "https://docs.cloud.google.com/storage/docs/xml-api/put-bucket-create",
+        "description": "World-wide storage and retrieval of data in Google Cloud.",
+        "dataSource": "docs.cloud.google.com",
+        "title": "Create a bucket",
+        "updateTime": "2026-10-10T21:27:48Z",
+        "view": "DOCUMENT_VIEW_BASIC",
+        "contentLengthBytes": 10679
+      },
+      "relevanceScore": 0.9778998494148254
+    },
+    {
+      "parent": "documents/docs.cloud.google.com/storage/docs/xml-api/put-bucket-create",
+      "id": "c2",
+      "content": "## Request body elements\n\nThe following request body elements are applicable when creating a bucket. If you don't specify a request body, Cloud Storage creates a bucket in the US location with a default storage class of STANDARD .",
+      "document": {
+        "name": "documents/docs.cloud.google.com/storage/docs/xml-api/put-bucket-create",
+        "uri": "https://docs.cloud.google.com/storage/docs/xml-api/put-bucket-create",
+        "description": "World-wide storage and retrieval of data in Google Cloud.",
+        "dataSource": "docs.cloud.google.com",
+        "title": "Create a bucket",
+        "updateTime": "2026-10-10T21:27:48Z",
+        "view": "DOCUMENT_VIEW_BASIC",
+        "contentLengthBytes": 10679
+      },
+      "relevanceScore": 0.5978022217750549
+    },
+    {
+      "parent": "documents/docs.cloud.google.com/cluster-toolkit/docs/modules/cloud-storage-bucket",
+      "id": "c2",
+      "content": "## Create a Cloud Storage bucket\n\nTo create a Cloud Storage bucket, add the cloud-storage-bucket module to your blueprint. The following example creates a bucket with a name similar to simulation-results- `` RANDOM_SUFFIX , where the RANDOM_SUFFIX value is a randomly generated ID. - id: bucket source: modules/file-system/cloud-storage-bucket settings: name_prefix: simulation-results random_suffix:",
+      "document": {
+        "name": "documents/docs.cloud.google.com/cluster-toolkit/docs/modules/cloud-storage-bucket",
+        "uri": "https://docs.cloud.google.com/cluster-toolkit/docs/modules/cloud-storage-bucket",
+        "description": "Use the cloud-storage-bucket module to create and mount Cloud Storage buckets in your Cluster Toolkit blueprints.",
+        "dataSource": "docs.cloud.google.com",
+        "title": "Create a Cloud Storage bucket",
+        "updateTime": "2026-12-14T15:16:40Z",
+        "view": "DOCUMENT_VIEW_BASIC",
+        "contentLengthBytes": 9149
+      },
+      "relevanceScore": 0.9911090135574341
+    }
+  ],
+  "nextPageToken": "fixture-page-token-2"
+}
