@@ -477,7 +477,7 @@ async def test_prompts_are_the_contract_texts(contract: Any) -> None:
 
 def _contract_prompts() -> dict[str, str]:
     """Each prompt name in prompts-v3 and its quoted text."""
-    text = PROMPTS_CONTRACT.read_text()
+    text = PROMPTS_CONTRACT.read_text(encoding="utf-8")
     found = re.findall(r"^## ([a-z-]+)(?: \(new\))?\n.*?^> ([^\n]+)$", text, re.M | re.S)
     return dict(found)
 
