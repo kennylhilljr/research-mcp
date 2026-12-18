@@ -247,7 +247,7 @@ async def test_text_style_csl_processor(store: CacheStore) -> None:
         rendered[style] = item.text
     assert rendered["apa"] == (
         "Smith, J. Q., & Doe, J. (2020). Deep learning for cats. Journal of Cats, 12(3), "
-        "1–10. https://doi.org/10.1234/abc"
+        "1\u201310. https://doi.org/10.1234/abc"
     )
     assert rendered["ieee"].startswith("J. Q. Smith and J. Doe, “Deep learning for cats”")
     assert rendered["chicago-author-date"].startswith("Smith, Jane Q., and John Doe. 2020.")
@@ -550,7 +550,7 @@ def test_serializers_escape_and_stay_on_one_line() -> None:
         "author": [{"family": "Müller", "given": "Jürgen"}, {"literal": "Team {A}"}],
         "editor": [{"family": "Ed", "given": ""}],
         "container-title": "Big Book",
-        "page": "5–9",
+        "page": "5\u20139",
         "publisher": "Back\\slash ~ ^",
         "issued": {"date-parts": [["1999"]]},
     }
