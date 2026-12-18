@@ -232,8 +232,8 @@ def _reset_time(ts: datetime, rl_reset: str | None) -> datetime | None:
         return None
     text = rl_reset.strip()
     if text.isdigit():
-        value = int(text)
         try:
+            value = int(text)
             if value >= _EPOCH_FLOOR:
                 return datetime.fromtimestamp(value, UTC)
             return ts + timedelta(seconds=value)
