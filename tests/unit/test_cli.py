@@ -1,10 +1,12 @@
-"""The CLI's command table and the doctor skeleton (LLD-platform-v2 2.4; LLD-health-v2 5.9)."""
+"""The CLI's command table and doctor: the M0 skeleton and the M1 checks (LLD-platform-v2
+2.4; LLD-health-v3 5.9)."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
 import re
+import secrets
 import sqlite3
 import sys
 from pathlib import Path
@@ -18,9 +20,17 @@ from pydantic import ValidationError
 
 from research_mcp import cli
 from research_mcp.app import build_app
-from research_mcp.platform.secrets import FakeProvider
+from research_mcp.core.models import ProbeResult
+from research_mcp.core.specs import AuthSpec, ProbeSpec, RateSpec
+from research_mcp.platform.secrets import FakeProvider, SecretState
 from research_mcp.services import doctor
 from research_mcp.settings import Settings
+from research_mcp.sources.base import Capability, SourceContext, SourceSpec
+from research_mcp.testing.adapters import wire_response
+from research_mcp.testing.launchctl import FakeLaunchctl
+
+SKELETON = ["daemon_alive", "keychain_readable", "contact_email", "schema_versions"]
+API_KEY = f"doctor-{secrets.token_urlsafe(24)}"  # built at run time: no key literal
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -51,6 +61,67 @@ def offline_settings(tmp_path: Path, **overrides: Any) -> Settings:
 
 def _fail(request: httpx.Request) -> httpx.Response:
     raise httpx.ConnectError("connection refused", request=request)
+
+
+def _found(name: str) -> str | None:
+    return f"/opt/fake/bin/{name}"
+
+
+def runner(settings: Settings, **seams: Any) -> doctor.DoctorRunner:
+    """A doctor with every M1 seam faked: no adapters, launchd jobs loaded, terminal-notifier
+    found, and a probe network that refuses every connection."""
+    seams.setdefault("provider", FakeProvider({}))
+    seams.setdefault("transport", httpx.MockTransport(_fail))
+    seams.setdefault("probe_transport", httpx.MockTransport(_fail))
+    seams.setdefault("adapters", [])
+    seams.setdefault("launchctl", FakeLaunchctl())
+    seams.setdefault("which", _found)
+    return doctor.DoctorRunner(settings, **seams)
+
+
+def keyed_spec(id: str, *, required: bool = True, cost: str = "free") -> SourceSpec:
+    host = f"api.{id}.example.net"
+    return SourceSpec(
+        id=id,
+        title=f"Source {id}",
+        group="scholarly",
+        capabilities=frozenset({Capability.GET}),
+        id_schemes=frozenset({"doi"}),
+        hosts=frozenset({host}),
+        auth=AuthSpec(
+            secrets=(f"{id.upper()}_KEY",),
+            required=required,
+            placement="header",
+            param="x-api-key",
+            origins=(f"https://{host}",),
+            signup_url=f"https://{host}/keys",
+        ),
+        rate=RateSpec(rps=5.0),
+        probe=ProbeSpec(3600, cost, "a probe"),  # type: ignore[arg-type]
+    )
+
+
+def probing_adapter(outcome: ProbeResult | Exception | None) -> type:
+    """An adapter whose ``probe`` returns ``outcome``, raises it, or (``None``) calls its
+    host through the shared ``HttpClient``."""
+
+    class Probing:
+        def __init__(self, spec: SourceSpec, ctx: SourceContext) -> None:
+            self.spec, self.ctx = spec, ctx
+
+        async def get(self, ident: Any) -> None:
+            return None
+
+        async def probe(self) -> ProbeResult:
+            if isinstance(outcome, Exception):
+                raise outcome
+            if outcome is not None:
+                return outcome
+            host = next(iter(self.spec.hosts))
+            await self.ctx.http.get_json(f"https://{host}/ping", source=self.spec.id)
+            return ProbeResult(ok=True, latency_ms=1, shape_ok=True)
+
+    return Probing
 
 
 def _load_gen_inventory() -> ModuleType:
@@ -99,18 +170,12 @@ async def test_doctor_runs_four_checks_with_fakes(tmp_path: Path) -> None:
 
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
-        runner = doctor.DoctorRunner(
-            settings, provider=FakeProvider({"DAEMON_TOKEN": "tok"}), transport=transport
-        )
-        report = await runner.run()
+        doc = runner(settings, provider=FakeProvider({"DAEMON_TOKEN": "tok"}), transport=transport)
+        report = await doc.run()
 
-    assert [c.name for c in report.checks] == [
-        "daemon_alive",
-        "keychain_readable",
-        "contact_email",
-        "schema_versions",
-    ]
-    assert all(c.status == "ok" for c in report.checks)
+    # M1 adds its checks after these four (LLD-health-v3 5.9); the skeleton comes first.
+    assert [c.name for c in report.checks][:4] == SKELETON
+    assert all(c.status == "ok" for c in report.checks[:4])
     assert report.exit_code == 0
 
 
@@ -134,19 +199,19 @@ async def test_doctor_json_output_is_machine_readable(tmp_path: Path) -> None:
     """@spec HLTH-40: --json produces a report that round-trips through json.dumps/loads."""
     settings = offline_settings(tmp_path)
 
-    runner = doctor.DoctorRunner(
-        settings, provider=FakeProvider({}), transport=httpx.MockTransport(_fail)
-    )
-    report = await runner.run()
+    report = await runner(settings).run()
     payload = json.loads(json.dumps(report.to_json()))
 
     assert payload["exit_code"] == 1
-    assert {check["name"] for check in payload["checks"]} == {
-        "daemon_alive",
-        "keychain_readable",
-        "contact_email",
-        "schema_versions",
-    }
+    assert payload["install_critical"] is True
+    assert payload["ok"] is False
+    assert payload["mode"] == "full"
+    names = [check["name"] for check in payload["checks"]]
+    assert names[:4] == SKELETON
+    assert names[-2:] == ["terminal_notifier", "launchd_jobs"]
+    for check in payload["checks"]:
+        assert set(check) == {"name", "status", "code", "detail", "fix"}
+        assert check["status"] in {"ok", "warning", "install_critical"}
 
 
 async def test_doctor_reports_db_unreadable_for_a_corrupt_database(tmp_path: Path) -> None:
@@ -156,10 +221,7 @@ async def test_doctor_reports_db_unreadable_for_a_corrupt_database(tmp_path: Pat
     state_db = Path(settings.paths.state_dir) / "state.db"
     state_db.write_bytes(b"not a sqlite database")
 
-    runner = doctor.DoctorRunner(
-        settings, provider=FakeProvider({}), transport=httpx.MockTransport(_fail)
-    )
-    report = await runner.run()
+    report = await runner(settings).run()
 
     schema_check = next(c for c in report.checks if c.name == "schema_versions")
     assert schema_check.status == "install_critical"
@@ -252,10 +314,7 @@ async def test_doctor_reads_the_schema_through_the_store_read_only(tmp_path: Pat
         conn.execute("CREATE TABLE marker (x)")
     before = state_db.read_bytes()
 
-    runner = doctor.DoctorRunner(
-        settings, provider=FakeProvider({}), transport=httpx.MockTransport(_fail)
-    )
-    report = await runner.run()
+    report = await runner(settings).run()
 
     schema_check = next(c for c in report.checks if c.name == "schema_versions")
     assert schema_check.code == "migration_failed"
@@ -304,3 +363,147 @@ def test_cli_commands_install_the_redacting_log_handlers_first(
     cli.main(argv)
 
     assert events[:2] == ["logging", "work"]
+
+
+async def test_doctor_m1_checks_follow_the_skeleton(tmp_path: Path) -> None:
+    """@spec HLTH-40: a full run adds one credential:<NAME> per credential, one
+    probe:<source> per enabled source and local target, terminal_notifier and launchd_jobs
+    after the four skeleton checks; --liveness still runs only the first two."""
+    settings = offline_settings(tmp_path, contact={"email": "owner@example.net"})
+    adapters = [
+        (keyed_spec("alpha"), probing_adapter(ProbeResult(ok=True, latency_ms=3, shape_ok=True)))
+    ]
+    provider = FakeProvider({"ALPHA_KEY": API_KEY})
+
+    report = await runner(settings, provider=provider, adapters=adapters).run()
+    live = await runner(settings, provider=provider, adapters=adapters).run(liveness=True)
+
+    assert [c.name for c in report.checks] == [
+        *SKELETON,
+        "credential:ALPHA_KEY",
+        "probe:alpha",
+        "probe:local_cache_db",
+        "probe:local_embeddings",
+        "terminal_notifier",
+        "launchd_jobs",
+    ]
+    by_name = {c.name: c for c in report.checks}
+    assert by_name["credential:ALPHA_KEY"].status == "ok"
+    assert by_name["probe:alpha"].status == "ok"
+    assert by_name["terminal_notifier"].status == "ok"
+    assert by_name["launchd_jobs"].status == "ok"
+    assert [c.name for c in live.checks] == SKELETON[:2]
+    assert live.mode == "liveness"
+    assert API_KEY not in json.dumps(report.to_json())
+
+
+async def test_doctor_credential_checks_give_state_and_value_free_fix(tmp_path: Path) -> None:
+    """@spec HLTH-40: a missing required credential and a locked one are warnings with the
+    value-free fix text; an optional missing one is ok; none sets the exit code."""
+    settings = offline_settings(tmp_path)
+    ok = ProbeResult(ok=True, latency_ms=1, shape_ok=True)
+    adapters = [
+        (keyed_spec("alpha"), probing_adapter(ok)),
+        (keyed_spec("beta"), probing_adapter(ok)),
+        (keyed_spec("gamma", required=False), probing_adapter(ok)),
+    ]
+    provider = FakeProvider({"BETA_KEY": API_KEY})
+    provider.states["BETA_KEY"] = SecretState.LOCKED
+
+    report = await runner(settings, provider=provider, adapters=adapters).run()
+
+    by_name = {c.name: c for c in report.checks}
+    alpha, beta = by_name["credential:ALPHA_KEY"], by_name["credential:BETA_KEY"]
+    assert (alpha.status, alpha.code) == ("warning", "missing")
+    assert alpha.fix is not None
+    assert 'security add-generic-password -U -s research-mcp/ALPHA_KEY -a "$USER" -w' in alpha.fix
+    assert (beta.status, beta.code) == ("warning", "keychain_locked")
+    assert by_name["credential:GAMMA_KEY"].status == "ok"
+    assert API_KEY not in json.dumps(report.to_json())
+    credentials = [c for c in report.checks if c.name.startswith("credential:")]
+    assert all(c.status != "install_critical" for c in credentials)
+
+
+async def test_doctor_probes_go_through_the_http_client_and_quick_skips_metered(
+    tmp_path: Path,
+) -> None:
+    """@spec HLTH-40: probe:<source> calls the source through the shared HttpClient (the
+    probe transport), a failed, raising or reshaped probe is a warning with a code, and
+    --quick skips metered probes."""
+    settings = offline_settings(tmp_path)
+    seen: list[str] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.host)
+        return wire_response(200, b'{"ok": true}', {"Content-Type": "application/json"})
+
+    adapters = [
+        (keyed_spec("live", required=False), probing_adapter(None)),
+        (
+            keyed_spec("bad", required=False),
+            probing_adapter(
+                ProbeResult(ok=False, latency_ms=1, shape_ok=True, detail_code="auth_failed")
+            ),
+        ),
+        (
+            keyed_spec("odd", required=False),
+            probing_adapter(ProbeResult(ok=True, latency_ms=1, shape_ok=False)),
+        ),
+        (keyed_spec("boom", required=False), probing_adapter(RuntimeError("secret text"))),
+        (
+            keyed_spec("paid", required=False, cost="metered"),
+            probing_adapter(ProbeResult(ok=True, latency_ms=1, shape_ok=True)),
+        ),
+    ]
+    seams: dict[str, Any] = {
+        "adapters": adapters,
+        "probe_transport": httpx.MockTransport(upstream),
+    }
+
+    full = await runner(settings, **seams).run()
+    quick = await runner(settings, **seams).run(quick=True)
+
+    by_name = {c.name: c for c in full.checks}
+    assert by_name["probe:live"].status == "ok"
+    assert seen and set(seen) == {"api.live.example.net"}
+    assert (by_name["probe:bad"].status, by_name["probe:bad"].code) == ("warning", "auth_failed")
+    assert (by_name["probe:odd"].status, by_name["probe:odd"].code) == ("warning", "shape_changed")
+    assert (by_name["probe:boom"].status, by_name["probe:boom"].code) == ("warning", "error")
+    assert "secret text" not in json.dumps(full.to_json())
+    assert by_name["probe:paid"].status == "ok"
+    assert "probe:paid" not in {c.name for c in quick.checks}
+    assert quick.mode == "quick"
+
+
+async def test_doctor_only_installation_integrity_is_install_critical(tmp_path: Path) -> None:
+    """@spec HLTH-40: a down source, a missing key and a missing terminal-notifier are
+    warnings and leave the exit code 0; a missing launchd job is install_critical and
+    exits 1 (owner decision, 2026-10-22)."""
+    settings = offline_settings(tmp_path, contact={"email": "owner@example.net"})
+    app = build_app(settings, secrets=FakeProvider({"DAEMON_TOKEN": "tok"}), adapters=[])
+    adapters = [
+        (
+            keyed_spec("down", required=False),
+            probing_adapter(ProbeResult(ok=False, latency_ms=1, shape_ok=True)),
+        ),
+        (keyed_spec("keyed"), probing_adapter(ProbeResult(ok=True, latency_ms=1, shape_ok=True))),
+    ]
+
+    async with app.router.lifespan_context(app):
+        alive = httpx.ASGITransport(app=app)
+        warned = await runner(
+            settings, transport=alive, adapters=adapters, which=lambda _name: None
+        ).run()
+        broken = await runner(
+            settings, transport=alive, launchctl=FakeLaunchctl(loaded=False)
+        ).run()
+
+    statuses = {c.name: c.status for c in warned.checks}
+    assert statuses["probe:down"] == "warning"
+    assert statuses["credential:KEYED_KEY"] == "warning"
+    assert statuses["terminal_notifier"] == "warning"
+    assert warned.exit_code == 0 and warned.ok is False
+    launchd = next(c for c in broken.checks if c.name == "launchd_jobs")
+    assert (launchd.status, launchd.code) == ("install_critical", "launchd_job_missing")
+    assert "local.research-mcpd" in launchd.detail
+    assert broken.exit_code == 1

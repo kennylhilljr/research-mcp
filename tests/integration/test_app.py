@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 import sqlite3
 import time
 from collections.abc import AsyncIterator
@@ -17,17 +18,27 @@ import pytest
 from starlette.applications import Starlette
 
 from research_mcp import daemon
-from research_mcp.app import STDERR_LOG, build_app
+from research_mcp.app import STDERR_LOG, _flush, build_app
 from research_mcp.core.ids import Identifier
-from research_mcp.core.models import Provenance, SearchPage, SearchRequest, WorkRecord
-from research_mcp.core.specs import RateSpec
+from research_mcp.core.models import (
+    CallRecord,
+    Provenance,
+    SearchPage,
+    SearchRequest,
+    WorkRecord,
+)
+from research_mcp.core.specs import AuthSpec, RateSpec
 from research_mcp.platform.logging import MAX_BYTES
+from research_mcp.platform.mcp_client import McpClient
 from research_mcp.platform.redact import Redactor
 from research_mcp.platform.secrets import FakeProvider, SecretState
+from research_mcp.services.health_eval import HealthEvent
 from research_mcp.settings import ServerSettings, Settings
 from research_mcp.sources.base import Capability, SourceContext, SourceSpec
+from research_mcp.testing.adapters import wire_response
 from research_mcp.testing.clock import FakeClock, FakeSleeper
 from research_mcp.testing.launchctl import FakeLaunchctl
+from research_mcp.testing.notifier import FakeNotifier
 from research_mcp.version import __version__
 
 NOW = datetime(2026, 10, 24, 12, tzinfo=UTC)
@@ -50,14 +61,15 @@ class OfflineSettings(Settings):
         return (init_settings,)
 
 
-def offline_settings(tmp_path: Path) -> Settings:
+def offline_settings(tmp_path: Path, **overrides: Any) -> Settings:
     settings = OfflineSettings(
         paths={
             "state_dir": tmp_path / "state",
             "data_dir": tmp_path / "state" / "cache",
             "model_cache_dir": tmp_path / "models",
             "log_dir": tmp_path / "logs",
-        }
+        },
+        **overrides,
     )
     settings.paths.create_directories()
     return settings
@@ -102,6 +114,7 @@ def make_app(
     kwargs.setdefault("adapters", [])
     kwargs.setdefault("clock", FakeClock(NOW))
     kwargs.setdefault("sleeper", FakeSleeper(kwargs["clock"]))
+    kwargs.setdefault("notifier", FakeNotifier())
     return build_app(settings, secrets=provider, **kwargs), provider
 
 
@@ -279,3 +292,206 @@ async def test_daemon_refuses_non_loopback_bind(
     err = capsys.readouterr().err
     assert "server.host" in err and "192.0.2.10" not in err
     assert bound == []
+
+
+def fake_value(label: str) -> str:
+    """A fake credential built at run time, so no key-like literal is committed."""
+    return f"fake-{label}-{secrets.token_urlsafe(24)}"
+
+
+def keyed_spec(id: str, secret: str, **overrides: Any) -> SourceSpec:
+    host = f"api.{id.replace('_', '-')}.example.net"
+    args: dict[str, Any] = {
+        **SLOW_SPEC_ARGS,
+        "title": f"Source {id}",
+        "hosts": frozenset({host}),
+        "auth": AuthSpec(
+            secrets=(secret,),
+            required=True,
+            placement="bearer",
+            param="",
+            origins=(f"https://{host}",),
+            signup_url=f"https://{host}/keys",
+        ),
+        **overrides,
+    }
+    return SourceSpec(id=id, **args)
+
+
+class ContextAdapter:
+    """Keeps its ``SourceContext`` so a test can see what the composition gave it."""
+
+    built: list[SourceContext] = []
+
+    def __init__(self, spec: SourceSpec, ctx: SourceContext) -> None:
+        self.spec = spec
+        ContextAdapter.built.append(ctx)
+
+    async def search(self, req: SearchRequest) -> SearchPage:
+        return SearchPage(records=[])
+
+    async def get(self, ident: Identifier) -> WorkRecord | None:
+        return None
+
+
+async def test_m1_scheduler_jobs_are_registered(tmp_path: Path) -> None:
+    """@spec PLAT-70: build_app registers the M1 jobs: credential_sync at start,
+    health_evaluate, health_rollup, the local targets and the digest, then one
+    probe:<source> per enabled, configured source after the first tick, so a start never
+    waits on an upstream probe (M1 plan v6 2.2)."""
+    settings = offline_settings(tmp_path)
+    spec = SourceSpec(id="slow", **SLOW_SPEC_ARGS)
+    clock = FakeClock(NOW)
+    app, _ = make_app(settings, clock=clock, adapters=[(spec, SlowAdapter)])
+    async with running(app):
+        runtime = app.state.runtime
+        state = runtime.state
+        for job in ("credential_sync", "health_evaluate", "local_targets"):
+            row = await state.schedule_get(job)
+            assert row is not None and row.last_run_at == NOW, job
+        for job in ("health_rollup", "digest"):  # first sight: due at their next time
+            row = await state.schedule_get(job)
+            assert row is not None and row.last_run_at is None and row.next_due_at > NOW, job
+        assert await state.schedule_get("probe:slow") is None
+        assert "probe:slow" in await runtime.scheduler.tick()
+        assert (await state.schedule_get("probe:slow")) is not None
+        row = await state.source_health_get("slow")
+        assert row is not None and row.last_probe_at == NOW
+        # The credential and local-target jobs wrote their rows.
+        assert {r.source for r in await state.source_health_list()} >= {
+            "local_cache_db",
+            "local_disk",
+        }
+
+
+async def test_call_sink_feeds_health_and_the_registry_ports(tmp_path: Path) -> None:
+    """@spec PLAT-70: the HTTP client's call records reach HealthService.on_calls after each
+    flush, and the registry reads calls_today and the state from the health service, so
+    the SRC-29 daily cap applies in the daemon."""
+    settings = offline_settings(tmp_path, sources={"slow": {"budget_cap": 2}})
+    spec = SourceSpec(id="slow", **SLOW_SPEC_ARGS)
+    app, _ = make_app(settings, adapters=[(spec, SlowAdapter)])
+    async with running(app):
+        runtime = app.state.runtime
+        for n in range(2):
+            runtime.http._sink.record(
+                CallRecord(
+                    ts=NOW,
+                    source="slow",
+                    op="search",
+                    status=200,
+                    error_code=None,
+                    latency_ms=10 + n,
+                    bytes=100,
+                    rl_remaining=None,
+                    rl_reset=None,
+                    cred_expires_at=None,
+                    correlation_id=None,
+                    attempt=1,
+                )
+            )
+        await _flush(runtime.state, runtime.health)
+        assert runtime.health.calls_today("slow") == 2
+        [view] = runtime.registry.view("slow")
+        assert view.calls_today == 2
+        assert len(await runtime.state.calls_window("slow", NOW - timedelta(hours=1))) == 2
+        [selected] = runtime.registry.select(None, Capability.SEARCH, explicit=["slow"])
+        assert selected.skip is not None  # the cap is spent: the registry skips the source
+
+
+async def test_reload_port_mcp_client_and_google_signin_routing(tmp_path: Path) -> None:
+    """@spec PLAT-70: credentials_changed is CredentialService.on_reload, each adapter's
+    SourceContext carries the McpClient over the shared HTTP client, and GOOGLE_SIGNIN is a
+    gcloud_adc reference served by the Google sign-in provider while a source using it is
+    enabled; a disabled one is never read."""
+    settings = offline_settings(tmp_path, sources={"vertex_off": {"enabled": False}})
+    google = FakeProvider()
+    adapters = [
+        (keyed_spec("vertex_on", "GOOGLE_SIGNIN"), ContextAdapter),
+        (keyed_spec("keyed", "KEYED_KEY"), ContextAdapter),
+    ]
+    ContextAdapter.built = []
+    provider = FakeProvider({"DAEMON_TOKEN": TOKEN, "KEYED_KEY": fake_value("one")})
+    app, _ = make_app(settings, provider, adapters=adapters, google_adc=google)
+    async with running(app):
+        runtime = app.state.runtime
+        assert runtime.credentials_changed == runtime.credentials.on_reload
+        ref = runtime.refs["GOOGLE_SIGNIN"]
+        assert (ref.backend, ref.name) == ("gcloud_adc", "GOOGLE_SIGNIN")
+        assert runtime.refs["KEYED_KEY"].backend == "keychain"
+        assert not any("GOOGLE_SIGNIN" in " ".join(argv) for argv in provider.argv)
+        runtime.registry.select(None, Capability.SEARCH, explicit=["keyed"])
+        assert ContextAdapter.built and isinstance(ContextAdapter.built[0].mcp, McpClient)
+
+        before = runtime.credentials.row("KEYED_KEY")
+        provider.items["KEYED_KEY"] = fake_value("two")
+        assert "KEYED_KEY" in await app.state.reload_credentials()
+        after = runtime.credentials.row("KEYED_KEY")
+        assert after is not None and after.fingerprint is not None
+        assert before is None or before.fingerprint != after.fingerprint
+
+    off_app, off_provider = make_app(
+        offline_settings(tmp_path / "off", sources={"vertex_on": {"enabled": False}}),
+        adapters=[(keyed_spec("vertex_on", "GOOGLE_SIGNIN"), ContextAdapter)],
+        google_adc=FakeProvider(),
+    )
+    async with running(off_app):
+        assert "GOOGLE_SIGNIN" not in off_app.state.runtime.refs
+
+
+async def test_notify_webhook_goes_through_the_http_client_with_its_token(
+    tmp_path: Path,
+) -> None:
+    """@spec PLAT-70: with notify.webhook_url set, NotifyService posts through the shared
+    HttpClient under the notify_webhook policy, with NOTIFY_WEBHOOK_TOKEN as the bearer
+    header and never in the URL (LLD-health-v3 5.8)."""
+    hook_token = fake_value("hook")
+    settings = offline_settings(
+        tmp_path,
+        notify={
+            "webhook_url": "https://hooks.example.net/inbox",
+            "macos": False,
+            "quiet_hours": "00:00-00:00",
+        },
+    )
+    seen: list[httpx.Request] = []
+
+    def hooks(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return wire_response(200, b"{}", {"Content-Type": "application/json"})
+
+    provider = FakeProvider({"DAEMON_TOKEN": TOKEN, "NOTIFY_WEBHOOK_TOKEN": hook_token})
+    app, _ = make_app(settings, provider, transport=httpx.MockTransport(hooks))
+    async with running(app):
+        runtime = app.state.runtime
+        event = HealthEvent("source_down", "Source x is down", "critical", "/ui/", "k:1")
+        row = await runtime.notify.emit(event)
+
+    assert row is not None
+    [request] = seen
+    assert request.method == "POST"
+    assert request.url.host == "hooks.example.net" and hook_token not in str(request.url)
+    assert request.headers["authorization"] == f"Bearer {hook_token}"
+    assert json.loads(request.content)["type"] == "source_down"
+
+
+async def test_probe_job_exists_for_a_source_configured_after_start(tmp_path: Path) -> None:
+    """@spec PLAT-70: an enabled source that is unconfigured at start (its key is missing)
+    still gets its probe:<source> job, which skips while the source is unconfigured, so a
+    key added later through a reload gets the probe cadence without a restart."""
+    settings = offline_settings(tmp_path)
+    ContextAdapter.built = []
+    app, provider = make_app(
+        settings, adapters=[(keyed_spec("keyed", "KEYED_KEY"), ContextAdapter)]
+    )
+    async with running(app):
+        runtime = app.state.runtime
+        assert runtime.registry.view("keyed")[0].state == "unconfigured"
+        assert "probe:keyed" in await runtime.scheduler.tick()
+        row = await runtime.state.source_health_get("keyed")
+        assert row is None or row.last_probe_at is None  # skipped while unconfigured
+
+        provider.items["KEYED_KEY"] = fake_value("one")
+        await app.state.reload_credentials()
+        assert runtime.registry.view("keyed")[0].state != "unconfigured"
+        assert await runtime.state.schedule_get("probe:keyed") is not None

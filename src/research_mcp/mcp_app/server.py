@@ -37,6 +37,7 @@ from research_mcp.sources.registry import SourceRegistry
 if TYPE_CHECKING:
     from mcp.server.fastmcp import FastMCP
 
+    from research_mcp.mcp_app.tools_ops import StatusService
     from research_mcp.services.citations import CitationsService
     from research_mcp.services.cite import CiteService
     from research_mcp.services.integrity import IntegrityService
@@ -94,6 +95,7 @@ class Services:
     citations: CitationsService | None = None
     cite: CiteService | None = None
     integrity: IntegrityService | None = None
+    status: StatusService | None = None
 
 
 def error_result(code: ErrorCode, cid: str, retryable: bool = False) -> CallToolResult:
@@ -227,7 +229,7 @@ def build_mcp(services: Services) -> FastMCP:
     """A new server for each app: stateless JSON over streamable HTTP, loopback only."""
     from mcp.server.transport_security import TransportSecuritySettings
 
-    from research_mcp.mcp_app import prompts, resources, tools_discovery
+    from research_mcp.mcp_app import prompts, resources, tools_discovery, tools_ops
 
     root = logging.getLogger()
     before = list(root.handlers)
@@ -248,6 +250,7 @@ def build_mcp(services: Services) -> FastMCP:
         if handler not in before:
             root.removeHandler(handler)
     tools_discovery.register(mcp, services)
+    tools_ops.register(mcp, services)
     resources.register(mcp, services)
     prompts.register(mcp)
     return mcp
