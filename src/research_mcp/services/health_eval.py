@@ -233,9 +233,13 @@ def _reset_time(ts: datetime, rl_reset: str | None) -> datetime | None:
     text = rl_reset.strip()
     if text.isdigit():
         value = int(text)
-        if value >= _EPOCH_FLOOR:
-            return datetime.fromtimestamp(value, UTC)
-        return ts + timedelta(seconds=value)
+        try:
+            if value >= _EPOCH_FLOOR:
+                return datetime.fromtimestamp(value, UTC)
+            return ts + timedelta(seconds=value)
+        except (OverflowError, OSError, ValueError):
+            # An upstream header out of range is ignored, not raised.
+            return None
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:

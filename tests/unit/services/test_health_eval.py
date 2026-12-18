@@ -232,6 +232,7 @@ def test_cooloff_from_a_long_429() -> None:
         NOW + timedelta(minutes=5),
     )
     assert cooloff_from_call(record(None, "300", status=200)) is None
+    assert cooloff_from_call(record("rate_limited", "9" * 40)) is None
 
 
 def test_cooloff_from_a_budget_response() -> None:
