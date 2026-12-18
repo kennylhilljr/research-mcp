@@ -196,6 +196,7 @@ class HealthService:
         self._calls_today: dict[str, int] = {}
         self._day: date | None = None
         self._probe_ids: set[str] = set()
+        self._unsaved: set[str] = set()  # rows built in memory, not yet in state.db
         self._emitted: set[str] = set()
 
     # Ports for the registry and the HTTP client
@@ -278,11 +279,19 @@ class HealthService:
         for name in names:
             if when is not None:
                 await self._credentials.on_expiry_header(name, when)
-            real = [c for c in calls if c.op != PROBE]
-            if any(c.error_code in INVALID_CODES for c in real):
-                code = next(c.error_code for c in reversed(real) if c.error_code in INVALID_CODES)
-                await self._credentials.on_auth_result(name, code, ok=False)
-            elif real and real[-1].status is not None and 200 <= real[-1].status < 300:
+            # The newest real call that says something about the credential decides.
+            verdict = next(
+                (
+                    c
+                    for c in reversed(calls)
+                    if c.op != PROBE
+                    and (c.error_code in INVALID_CODES or (c.status or 0) // 100 == 2)
+                ),
+                None,
+            )
+            if verdict is not None and verdict.error_code in INVALID_CODES:
+                await self._credentials.on_auth_result(name, verdict.error_code, ok=False)
+            elif verdict is not None:
                 await self._credentials.on_auth_result(name, None, ok=True)
 
     # @spec HLTH-1
@@ -475,7 +484,7 @@ class HealthService:
         if registered is not None:
             update["enabled"] = self._registry.view(source)[0].enabled
         new = row.model_copy(update=update)
-        if new != row or source not in self._rows:
+        if new != row or source in self._unsaved:
             await self._put(new)
         await self._events(new, ev, row.state if changed else None, registered)
         return ev
@@ -548,15 +557,17 @@ class HealthService:
     async def _row(self, source: str) -> SourceHealthRow:
         row = self._rows.get(source)
         if row is None:
-            row = await self._store.source_health_get(source) or SourceHealthRow(
-                source=source, state="ok", updated_at=self._clock.now()
-            )
+            stored = await self._store.source_health_get(source)
+            row = stored or SourceHealthRow(source=source, state="ok", updated_at=self._clock.now())
+            if stored is None:
+                self._unsaved.add(source)
             self._rows[source] = row
         return row
 
     async def _put(self, row: SourceHealthRow) -> None:
         self._rows[row.source] = row
         await self._store.source_health_put(row)
+        self._unsaved.discard(row.source)
 
     # Local targets (LLD-health-v3 5.6; HLTH-4, HLTH-44)
 

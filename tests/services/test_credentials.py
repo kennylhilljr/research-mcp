@@ -476,3 +476,35 @@ async def test_on_calls_forwards_github_expiry_header(store: StateStore) -> None
     assert row.last_validated_at is not None  # the 2xx call validated the token
     view = h.service.evaluate("GITHUB_TOKEN")
     assert (view.state, view.days_left) == ("expiring_soon", 13)
+
+
+async def test_newest_call_in_a_batch_decides_validity(store: StateStore) -> None:
+    """@spec HLTH-21: when one flushed batch holds a 401 and then a 2xx with the same
+    credential (the key was fixed in between), the credential ends valid."""
+    h = Harness(store)
+    await h.service.sync()
+    health = health_for(h)
+    await health.load()
+
+    def call(status: int, code: str | None, seconds: int) -> CallRecord:
+        return CallRecord(
+            ts=NOW + timedelta(seconds=seconds),
+            source="github",
+            op="get_json",
+            status=status,
+            error_code=code,
+            latency_ms=20,
+            bytes=2,
+            rl_remaining=None,
+            rl_reset=None,
+            cred_expires_at=None,
+            correlation_id=None,
+            attempt=1,
+        )
+
+    await health.on_calls([call(401, "auth_failed", 0), call(200, None, 1)])
+    row = await store.credential_get("GITHUB_TOKEN")
+    assert row is not None and row.last_result == "ok" and row.state != "invalid"
+    await health.on_calls([call(200, None, 2), call(401, "auth_failed", 3)])
+    row = await store.credential_get("GITHUB_TOKEN")
+    assert row is not None and (row.state, row.last_result) == ("invalid", "auth_failed")

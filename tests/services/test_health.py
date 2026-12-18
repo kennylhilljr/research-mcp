@@ -10,8 +10,9 @@ import dataclasses
 import json
 import random
 import sqlite3
+import time as systime
 from collections.abc import AsyncIterator, Callable
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -510,7 +511,7 @@ async def test_health_evaluate_clears_cooloffs_and_writes_changes(
     assert row.updated_at == NOW + timedelta(seconds=121)
 
 
-def test_retention_and_day_boundaries() -> None:
+def test_retention_and_day_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
     """@spec HLTH-1: the rollup cutoff is exactly 13 calendar months back, and the daily
     count starts at the real local midnight, also on a DST change day."""
     assert _months_ago(datetime(2027, 12, 31, 5, tzinfo=UTC), 13) == datetime(
@@ -518,6 +519,14 @@ def test_retention_and_day_boundaries() -> None:
     )
     assert _months_ago(datetime(2027, 10, 31, tzinfo=UTC), 13) == datetime(2026, 9, 30, tzinfo=UTC)
     assert _months_ago(datetime(2028, 1, 31, tzinfo=UTC), 13) == datetime(2026, 12, 31, tzinfo=UTC)
-    for now in (datetime(2026, 11, 1, 20, tzinfo=UTC), datetime(2026, 3, 8, 20, tzinfo=UTC)):
-        start = local_midnight(now).astimezone()
-        assert start.time() == time(0) and start.date() == now.astimezone().date()
+    # Pin a zone with DST; 2026-03-08 and 2026-11-01 are its change days.
+    monkeypatch.setenv("TZ", "America/New_York")
+    systime.tzset()
+    try:
+        spring = local_midnight(datetime(2026, 3, 8, 20, tzinfo=UTC))
+        fall = local_midnight(datetime(2026, 11, 1, 20, tzinfo=UTC))
+        assert spring == datetime(2026, 3, 8, 5, tzinfo=UTC)  # midnight EST (UTC-5)
+        assert fall == datetime(2026, 11, 1, 4, tzinfo=UTC)  # midnight EDT (UTC-4)
+    finally:
+        monkeypatch.undo()
+        systime.tzset()
