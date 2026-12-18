@@ -13,7 +13,7 @@ every cached work as a resumable ``integrity_recheck`` job.
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Final, Literal
@@ -40,6 +40,7 @@ OPENALEX: Final = "openalex"
 # limit [assumption: the LLD names no fan-out bound for check_integrity].
 _ID_CONCURRENCY = 5
 
+_BeforeWrite = Callable[[str, bool], Awaitable[None]]
 Status = Literal["unknown", "ok", "corrected", "concern", "retracted"]
 _KIND_STATUS: dict[str, Status] = {
     "retraction": "retracted",
@@ -221,13 +222,15 @@ class IntegrityService:
         ``integrity.recheck_before_review`` is on (LLD-search-v4 5.10 step 4; SRCH-FR-26).
         """
         newly: list[str] = []
+
+        async def note(work_id: str, retracted: bool) -> None:
+            if retracted:
+                newly.append(work_id)
+
         after: str | None = None
-        while True:
-            page = await self._recheck_page(after)
-            if page is None:
-                return newly
-            after, found = page
-            newly.extend(found)
+        while (after := await self._recheck_page(after, note)) is not None:
+            pass
+        return newly
 
     def _select(self) -> _Sources:
         updates = next(
@@ -283,8 +286,16 @@ class IntegrityService:
         return await self._check_doi(raw, doi, row, sources)
 
     async def _check_doi(
-        self, raw: str, doi: str | None, row: WorkCiteRow | None, sources: _Sources
+        self,
+        raw: str,
+        doi: str | None,
+        row: WorkCiteRow | None,
+        sources: _Sources,
+        before_write: _BeforeWrite | None = None,
     ) -> _Check:
+        """Check one DOI and write the stored status. ``before_write`` gets the work id and
+        whether it is newly retracted before the status is written, so a recheck job can
+        store its cursor first: an interruption then repeats a report, never loses one."""
         notices: list[IntegrityNotice] = []
         conflict: Conflict | None = None
         checked = False
@@ -295,9 +306,13 @@ class IntegrityService:
         newly = False
         # A work no source could check keeps its stored status: an outage must never clear
         # a retraction [assumption: 5.10 step 5 says only that it "keeps unknown"].
+        if row is not None and before_write is not None:
+            newly = status == "retracted" and row.integrity_status != "retracted"
+            await before_write(row.work_id, newly)
         if row is not None and self._cache is not None and status != "unknown":
             before = await self._cache.work_integrity_set(row.work_id, status, checked_at)
-            newly = status == "retracted" and before not in (None, "retracted")
+            if before_write is None:
+                newly = status == "retracted" and before not in (None, "retracted")
         finding = IntegrityFinding(id=raw, status=status, notices=notices, checked_at=checked_at)
         return _Check(finding, conflict, newly)
 
@@ -393,38 +408,39 @@ class IntegrityService:
         job_id = await self._jobs.submit(JobKind.INTEGRITY_RECHECK, {})
         return await self._jobs.status(job_id)
 
-    async def _recheck_page(self, after: str | None) -> tuple[str, list[str]] | None:
-        """Check one page of cached works after ``after``: the last work id and the newly
-        retracted ones, or ``None`` when no page is left."""
+    async def _recheck_page(self, after: str | None, before_write: _BeforeWrite) -> str | None:
+        """Check one page of cached works after ``after`` and return the last work id, or
+        ``None`` when no page is left. ``before_write`` runs for each work before its status
+        is written."""
         if self._cache is None:
             return None
         work_ids = await self._cache.cached_work_ids(after=after, limit=PAGE_SIZE)
         if not work_ids:
             return None
         sources = self._select()
-        newly: list[str] = []
         for work_id in work_ids:
             row = await self._cache.work_get(work_id)
-            if row is None:
-                continue
-            check = await self._check_doi(work_id, _doi_from_csl(row), row, sources)
-            if check.newly_retracted:
-                newly.append(work_id)
-        return work_ids[-1], newly
+            if row is not None:
+                await self._check_doi(work_id, _doi_from_csl(row), row, sources, before_write)
+        return work_ids[-1]
 
     async def _recheck_job(self, ctx: JobContext) -> JsonValue:
-        """The ``integrity_recheck`` handler: pages of 50, the cursor stored after each.
+        """The ``integrity_recheck`` handler: pages of 50, resumable from ``jobs.cursor``.
 
-        The cursor carries the last work id and the summary so far, so a resumed job still
-        reports the works it found newly retracted before it stopped.
+        The cursor holds the last work id and the summary so far, and is stored before each
+        work's status is written, so a resumed job still reports every work it found newly
+        retracted before it stopped.
         """
         state = _RecheckCursor.load(ctx.cursor)
-        while True:
-            page = await self._recheck_page(state.after)
-            if page is None:
-                break
-            state.after, found = page
-            state.newly_retracted.extend(found)
+
+        async def note(work_id: str, retracted: bool) -> None:
+            state.after = work_id
+            if retracted:
+                state.newly_retracted.append(work_id)
+            await ctx.checkpoint(state.dump())
+
+        while (last := await self._recheck_page(state.after, note)) is not None:
+            state.after = last
             state.pages += 1
             await ctx.checkpoint(state.dump())
         result: dict[str, JsonValue] = {

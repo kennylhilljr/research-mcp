@@ -505,6 +505,39 @@ async def test_resumed_recheck_keeps_the_earlier_summary(cache_db: Database) -> 
     }
 
 
+class CrashingContext(ResumedContext):
+    """Stores the first checkpoint, then fails as if the daemon stopped right after it."""
+
+    async def checkpoint(self, cursor: str) -> None:
+        await super().checkpoint(cursor)
+        if len(self.checkpoints) == 1:
+            raise RuntimeError("stopped")
+
+
+async def test_recheck_interrupted_mid_page_loses_no_retraction(cache_db: Database) -> None:
+    """@spec SRCH-33: the cursor is stored before each work's status is written, so a job
+    stopped mid-page and resumed still reports the work it found newly retracted."""
+    async with cache_db.write() as conn:
+        await insert_work(conn, "w1", doi="10.1000/rw.only", status="ok")
+        await insert_work(conn, "w2", doi="10.1000/clean")
+    http = FakeHttp(golden_routes())
+    service = make_service(http, cache=CacheStore(cache_db))
+    crashed = CrashingContext(None)
+
+    with pytest.raises(RuntimeError):
+        await service._recheck_job(cast(Any, crashed))
+    assert json.loads(crashed.checkpoints[0])["newly_retracted"] == ["w1"]
+    assert await stored_status(cache_db, "w1") == ("ok", None)  # stopped before the write
+    asked = len(http.calls)
+
+    resumed = ResumedContext(crashed.cursor)
+    result = await service._recheck_job(cast(Any, resumed))
+
+    assert result == {"pages": 1, "newly_retracted": ["w1"]}
+    assert all("rw.only" not in url for _, url in http.calls[asked:])
+    assert await stored_status(cache_db, "w2") == ("ok", NOW.isoformat())
+
+
 # A real Crossref response for a retracted article, trimmed to the fields that matter and
 # recorded 2026-12-17 (public bibliographic metadata; no credential was used). Crossref puts
 # the article's notices, Retraction Watch records included, in "updated-by".
