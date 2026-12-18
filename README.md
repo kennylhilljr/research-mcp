@@ -33,7 +33,7 @@ Planned for later milestones: at 120 days the owner gets a macOS notification. T
  | Claude Code      |   | Claude desktop   |   | Codex, OpenClaw  |
  | (MCP client)     |   | (MCP client)     |   | agents           |
  +--------+---------+   +--------+---------+   +--------+---------+
-          | stdio                 | stdio                 | stdio / HTTP
+          | stdio                 | stdio                 | stdio
           v                       v                       v
  +----------------------------------------------------------------------+
  | research-mcp shim (one per client, stateless)                         |
@@ -54,6 +54,8 @@ Planned for later milestones: at 120 days the owner gets a macOS notification. T
  OpenAlex,       read-only)      (archive)
  Crossref, ...)
 ```
+
+Every MCP client reaches the daemon only through the `research-mcp stdio` shim. The shim reads the daemon's bearer token from the Keychain and forwards MCP messages over loopback HTTP; no client config holds the token or talks to the daemon's HTTP port directly. If the daemon is not running, the shim asks launchd to start it.
 
 The daemon is one Python process built in strict layers:
 
@@ -119,25 +121,24 @@ tools/ci.sh --python-only
 
 This runs ruff, mypy, pytest (network blocked by default), and the SDD spec and trace checks.
 
-### Full install (planned, later milestones)
+### Install the daemon
 
-Once the daemon and CLI are complete, the install will be:
+The daemon (`research-mcpd`) and `research-mcp install` are built:
 
 ```bash
-uv tool install research-mcp[pdf,embeddings,macos]
-research-mcp install
+uv tool install '.[macos]'          # from the clone
+research-mcp install --print-client-config
 ```
 
-`research-mcp install` will write three launchd agents (`research-mcpd` with KeepAlive, a 15-minute watchdog, and a daily doctor), create application support folders, generate the daemon bearer token in the Keychain, perform the first Google Drive archive write (triggering the macOS privacy prompt), and print the MCP client configuration to add to your client.
+`research-mcp install` writes three launchd agents (the daemon with KeepAlive, a 15-minute watchdog, and a daily doctor), creates the application support folders, generates the daemon bearer token in the Keychain if it is missing, loads the agents with launchd, and with `--print-client-config` prints the MCP client entry to add to your client. Rerunning it is safe: an existing token is kept and loaded agents are reloaded. `research-mcp secrets rotate-token` replaces the token and tells a running daemon to reload it. The `pdf` and `embeddings` extras are for M2; the first Google Drive archive write arrives with the cache lifecycle.
 
 ### Configure sources
 
-Sources are configured in `~/.config/research-mcp/config.toml`. Sources that require API keys hold a Keychain reference, not the value:
+Sources are configured in `~/.config/research-mcp/config.toml`. Config never holds a secret, and a source has no `token_keychain` setting. Each adapter declares the Keychain items it needs, and the daemon reads them from the login Keychain under the service `research-mcp/<NAME>` (for example `research-mcp/GITHUB_TOKEN`):
 
 ```toml
 [sources.github]
 enabled = true
-token_keychain = "research-mcp/GITHUB_TOKEN"
 
 # Web search is off by default. It is never included in the default fan-out,
 # runs in fallback order (one paid query per page), and is capped per day.
@@ -151,7 +152,7 @@ Topic coverage and docs-site instances are configuration, not code. A `site_set`
 
 ### Connect a client
 
-After install, add the shim to your MCP client configuration. For Claude Code, in `.claude/settings.json`:
+After install, add the shim to your MCP client configuration; `research-mcp install --print-client-config` prints this entry with the full path to the installed `research-mcp`. For Claude Code:
 
 ```json
 {
@@ -163,6 +164,8 @@ After install, add the shim to your MCP client configuration. For Claude Code, i
   }
 }
 ```
+
+Every client, including Codex and OpenClaw agents, uses this same stdio entry. The entry holds no token: the shim reads it from the Keychain.
 
 ### MCP tools (M0, built)
 

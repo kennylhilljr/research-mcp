@@ -7,7 +7,7 @@ import sqlite3
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -17,14 +17,17 @@ import pytest
 from starlette.applications import Starlette
 
 from research_mcp import daemon
-from research_mcp.app import build_app
+from research_mcp.app import STDERR_LOG, build_app
 from research_mcp.core.ids import Identifier
 from research_mcp.core.models import Provenance, SearchPage, SearchRequest, WorkRecord
 from research_mcp.core.specs import RateSpec
+from research_mcp.platform.logging import MAX_BYTES
+from research_mcp.platform.redact import Redactor
 from research_mcp.platform.secrets import FakeProvider, SecretState
 from research_mcp.settings import ServerSettings, Settings
 from research_mcp.sources.base import Capability, SourceContext, SourceSpec
 from research_mcp.testing.clock import FakeClock, FakeSleeper
+from research_mcp.testing.launchctl import FakeLaunchctl
 from research_mcp.version import __version__
 
 NOW = datetime(2026, 10, 24, 12, tzinfo=UTC)
@@ -174,6 +177,42 @@ async def test_healthz_and_readyz(tmp_path: Path) -> None:
         assert ready.json() == {"status": "not_ready", "failed": ["scheduler", "keychain"]}
         await app.state.runtime.state.db.close()
         assert "stores" in (await client.get("/readyz")).json()["failed"]
+
+
+async def test_launchctl_and_redactor_seams(tmp_path: Path) -> None:
+    """@spec PLAT-70: build_app takes a LaunchctlPort and the daemon's Redactor as seams."""
+    settings = offline_settings(tmp_path)
+    launchctl = FakeLaunchctl()
+    redactor = Redactor()
+    app, _ = make_app(settings, launchctl=launchctl, redactor=redactor)
+    assert app.state.launchctl is launchctl
+    assert app.state.runtime.redactor is redactor
+    async with running(app):
+        # The lifespan registered the daemon token with the redactor the daemon passed.
+        assert redactor.redact(f"saw {TOKEN}") == "saw [REDACTED]"
+    assert launchctl.calls == []  # building and running the app asks nothing of launchd
+
+
+async def test_log_rotate_runs_at_every_start(tmp_path: Path) -> None:
+    """@spec PLAT-76: log_rotate runs once at each start, even when it is not yet due."""
+    settings = offline_settings(tmp_path)
+    clock = FakeClock(NOW)
+    err_log = Path(settings.paths.log_dir) / STDERR_LOG
+
+    def oversized() -> None:
+        with err_log.open("ab") as handle:
+            handle.truncate(MAX_BYTES)
+
+    for start in range(2):
+        oversized()
+        app, _ = make_app(settings, clock=clock)
+        async with running(app):
+            row = await app.state.runtime.state.schedule_get("log_rotate")
+            assert row is not None and row.last_run_at == clock.now()
+            assert row.next_due_at == clock.now() + timedelta(minutes=15)
+        assert err_log.stat().st_size == 0
+        assert err_log.with_name(f"{STDERR_LOG}.{start + 1}").exists()
+        clock.advance(60)  # restart a minute later, well inside the 15 minutes
 
 
 async def test_event_loop_heartbeat_under_slow_source(tmp_path: Path) -> None:
