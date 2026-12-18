@@ -16,11 +16,11 @@ import json
 import logging
 import traceback
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from mcp.types import CallToolResult, ContentBlock, TextContent
+from mcp.types import CallToolResult, TextContent
 from pydantic import BaseModel, ValidationError
 
 from research_mcp.core.budget import fit
@@ -35,7 +35,9 @@ from research_mcp.settings import Settings
 from research_mcp.sources.registry import SourceRegistry
 
 if TYPE_CHECKING:
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server.mcpserver import Context, MCPServer
+    from mcp.types import InputRequiredResult
+    from starlette.applications import Starlette
 
     from research_mcp.mcp_app.tools_ops import StatusService
     from research_mcp.services.citations import CitationsService
@@ -107,7 +109,7 @@ def error_result(code: ErrorCode, cid: str, retryable: bool = False) -> CallTool
         "correlation_id": cid,
     }
     text = json.dumps(payload)
-    return CallToolResult(content=[TextContent(type="text", text=text)], isError=True)
+    return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
 
 
 def _redacted[T](result: ToolResult[T], redactor: Redactor) -> ToolResult[T]:
@@ -178,7 +180,7 @@ def tool_boundary(services: Services) -> Callable[[Tool], Tool]:
             text = result.model_dump_json()
             return CallToolResult(
                 content=[TextContent(type="text", text=text)],
-                structuredContent=json.loads(text),
+                structured_content=json.loads(text),
             )
 
         return boundary
@@ -187,37 +189,42 @@ def tool_boundary(services: Services) -> Callable[[Tool], Tool]:
 
 
 @functools.cache
-def _server_class() -> type[FastMCP]:
-    from mcp.server.fastmcp import FastMCP
-    from mcp.server.fastmcp.exceptions import ToolError as SdkToolError
+def _server_class() -> type[MCPServer[Any]]:
+    from mcp.server.mcpserver import Context, MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError as SdkToolError
 
-    class BoundedMCP(FastMCP):
-        """A ``FastMCP`` whose argument errors become the error result too."""
+    class BoundedMCP(MCPServer[Any]):
+        """An ``MCPServer`` whose argument errors become the error result too."""
 
         # @spec SRCH-21
         async def call_tool(
-            self, name: str, arguments: dict[str, Any]
-        ) -> Sequence[ContentBlock] | dict[str, Any]:
+            self,
+            name: str,
+            arguments: dict[str, Any],
+            context: Context[Any, Any] | None = None,
+        ) -> CallToolResult | InputRequiredResult:
             """Reject unknown and out-of-range arguments before the tool body runs.
 
             The SDK ignores unknown arguments and reports a failed validation with
             pydantic's text, which can echo the input; both become ``invalid_argument``
-            here. Results go back unconverted, because ``@tool_boundary`` already built
-            the ``CallToolResult``.
+            here. The SDK passes a ``CallToolResult`` through its result conversion
+            unchanged, so what ``@tool_boundary`` built is what the client gets.
             """
             tool = self._tool_manager.get_tool(name)
             if tool is None:
-                return await super().call_tool(name, arguments)
+                return await super().call_tool(name, arguments, context)
             cid = uuid.uuid4().hex
             if set(arguments) - set(tool.parameters.get("properties", {})):
                 _log.info("unknown tool argument", extra={"tool": name, "correlation_id": cid})
-                return error_result(ErrorCode.INVALID_ARGUMENT, cid)  # type: ignore[return-value]
+                return error_result(ErrorCode.INVALID_ARGUMENT, cid)
+            if context is None:
+                context = Context(mcp_server=self)
             try:
-                result: Any = await tool.run(arguments, context=self.get_context())
+                result = await tool.run(arguments, context, convert_result=True)
             except SdkToolError as exc:
                 if isinstance(exc.__cause__, ValidationError):
                     _log.info("invalid tool argument", extra={"tool": name, "correlation_id": cid})
-                    return error_result(ErrorCode.INVALID_ARGUMENT, cid)  # type: ignore[return-value]
+                    return error_result(ErrorCode.INVALID_ARGUMENT, cid)
                 raise
             return result  # type: ignore[no-any-return]
 
@@ -225,17 +232,35 @@ def _server_class() -> type[FastMCP]:
 
 
 # @spec PLAT-61
-def build_mcp(services: Services) -> FastMCP:
-    """A new server for each app: stateless JSON over streamable HTTP, loopback only."""
-    from mcp.server.transport_security import TransportSecuritySettings
-
+def build_mcp(services: Services) -> MCPServer[Any]:
+    """A new server for each app; ``mcp_http_app`` serves it over loopback HTTP."""
     from research_mcp.mcp_app import prompts, resources, tools_discovery, tools_ops
 
     root = logging.getLogger()
     before = list(root.handlers)
-    mcp = _server_class()(
-        name="research-mcp",
-        instructions=INSTRUCTIONS,
+    mcp = _server_class()(name="research-mcp", instructions=INSTRUCTIONS)
+    # The SDK may configure logging; a handler it adds would bypass the redactor.
+    for handler in root.handlers[:]:
+        if handler not in before:
+            root.removeHandler(handler)
+    tools_discovery.register(mcp, services)
+    tools_ops.register(mcp, services)
+    resources.register(mcp, services)
+    prompts.register(mcp)
+    return mcp
+
+
+# @spec PLAT-61
+def mcp_http_app(mcp: MCPServer[Any]) -> Starlette:
+    """The server as stateless JSON over streamable HTTP at ``/``, loopback hosts only.
+
+    The SDK takes the transport settings when the ASGI app is built, not in the server
+    constructor, so they live here. Call it once per server, before
+    ``mcp.session_manager.run()``.
+    """
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    return mcp.streamable_http_app(
         streamable_http_path="/",
         stateless_http=True,
         json_response=True,
@@ -245,12 +270,3 @@ def build_mcp(services: Services) -> FastMCP:
             allowed_origins=LOOPBACK_ORIGINS,
         ),
     )
-    # The SDK calls logging.basicConfig; a handler it adds would bypass the redactor.
-    for handler in root.handlers[:]:
-        if handler not in before:
-            root.removeHandler(handler)
-    tools_discovery.register(mcp, services)
-    tools_ops.register(mcp, services)
-    resources.register(mcp, services)
-    prompts.register(mcp)
-    return mcp

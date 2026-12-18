@@ -41,7 +41,7 @@ from research_mcp.sources.registry import SourceRegistry
 from research_mcp.version import __version__
 
 if TYPE_CHECKING:
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server.mcpserver import MCPServer
 
 LOCAL_PREFIX = "local_"
 MAX_NOTIFICATIONS = 20
@@ -453,12 +453,12 @@ def _required(services: Services) -> StatusService:
     return services.status
 
 
-def register(mcp: "FastMCP", services: Services) -> None:
+def register(mcp: "MCPServer[Any]", services: Services) -> None:
     from mcp.types import ToolAnnotations
 
     boundary = tool_boundary(services)
     annotations = ToolAnnotations(
-        readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False
+        read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
     )
 
     # @spec HLTH-42
