@@ -62,8 +62,14 @@ _NOT_WORKS = frozenset({"Person", "OrgUnit", "Project", "Funding", "Journal"})
 _DOI_KEYS = ("dc.identifier.doi", "dc.identifier", "dc.identifier.uri", "dc.relation.isversionof")
 _VENUE_KEYS = ("dc.relation.ispartof", "dc.relation.journal", "dc.source.journal")
 _YEAR = re.compile(r"([0-9]{4})(?:-([0-9]{2})-([0-9]{2}))?")
-# How many hits ``get`` reads to find the item that carries a DOI [assumption].
-_GET_DOI_HITS = 5
+# How many hits ``get`` reads to find the item that carries a DOI. Field names for DOIs
+# differ between repositories, so the lookup is a phrase query over every field, and an
+# item that stores the DOI ranks near the top; one page of 20 leaves room for items that
+# only cite it [assumption].
+_GET_DOI_HITS = 20
+# Bundles and bitstreams per page for ``fulltext_candidates``; an item rarely has more
+# than a handful of either [assumption].
+_FILES_PAGE = 100
 
 
 class DSpaceInstance(BaseModel):
@@ -78,19 +84,17 @@ class DSpaceInstance(BaseModel):
     @field_validator("base_url")
     @classmethod
     def _https_only(cls, value: str) -> str:
-        """``https``, a bare host on the default port, no credentials, query or fragment."""
-        parts = urlsplit(value)
-        if parts.scheme != "https" or not parts.hostname:
+        """``https`` with no credentials, query or fragment; the host is lowercased."""
+        parts = urlsplit(value.strip())
+        if parts.scheme.lower() != "https" or not parts.hostname:
             raise ValueError("base_url must be an https URL")
         if parts.username is not None or parts.password is not None:
             raise ValueError("base_url must not carry credentials")
         if parts.query or parts.fragment or "?" in value or "#" in value:
             raise ValueError("base_url must not have a query or fragment")
-        if parts.port not in (None, 443):
-            raise ValueError("base_url must use the default https port")
-        if parts.netloc.lower() != parts.netloc or parts.hostname != parts.netloc.split(":")[0]:
-            raise ValueError("base_url host must be lowercase")
-        return value.rstrip("/")
+        port = parts.port  # a malformed port raises ValueError here
+        netloc = parts.hostname if port in (None, 443) else f"{parts.hostname}:{port}"
+        return parts._replace(scheme="https", netloc=netloc).geturl().rstrip("/")
 
 
 INSTANCE_MODEL = DSpaceInstance
@@ -375,7 +379,11 @@ class DSpaceAdapter:
         data: Any = await self.ctx.http.get_json(
             f"{self._base}/core/items/{uuid}/bundles",
             source=self.spec.id,
-            params={"embed": "bitstreams/format"},
+            params={
+                "embed": "bitstreams/format",
+                "size": str(_FILES_PAGE),
+                "embed.size": f"bitstreams={_FILES_PAGE}",
+            },
         )
         bundles = _obj(_obj(data, "reply").get("_embedded") or {}, "embedded").get("bundles")
         if not isinstance(bundles, list):

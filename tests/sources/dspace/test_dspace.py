@@ -318,7 +318,8 @@ async def test_get_by_doi_needs_the_doi_on_the_item(harness_for: Any, fixtures_o
     assert ("doi", "10.5555/conformance.1") in [(i.scheme, i.value) for i in record.ids]
     assert ("handle", "1721.1/123456") in [(i.scheme, i.value) for i in record.ids]
     assert record.venue == "Journal of Network Security"
-    assert harness.requests[0].url.params["query"] == '"10.5555/conformance.1"'
+    params = harness.requests[0].url.params
+    assert (params["query"], params["size"]) == ('"10.5555/conformance.1"', "20")
 
     harness = harness_for(source)
     harness.serve(fixtures_of(source)["get_ok"])
@@ -352,7 +353,11 @@ async def test_fulltext_lists_original_pdf_then_html_on_the_repository_host(
     assert request.url.path == (
         "/server/api/core/items/3baaa87a-d4dc-4175-b7eb-84ee679391fa/bundles"
     )
-    assert request.url.params["embed"] == "bitstreams/format"
+    assert dict(request.url.params) == {
+        "embed": "bitstreams/format",
+        "size": "100",
+        "embed.size": "bitstreams=100",
+    }
     assert [(c.priority, c.location.kind, c.location.url) for c in candidates] == [
         (
             0,
@@ -413,8 +418,8 @@ async def test_fulltext_for_a_foreign_record_resolves_its_handle_first(
         {"base_url": "https://user:pw@repo.example.org/server/api", "title": "Credentials"},
         {"base_url": "https://repo.example.org/server/api?x=1", "title": "Query"},
         {"base_url": "https://repo.example.org/server/api#top", "title": "Fragment"},
-        {"base_url": "https://repo.example.org:8443/server/api", "title": "Port"},
-        {"base_url": "https://Repo.Example.org/server/api", "title": "Upper case"},
+        {"base_url": "https://repo.example.org:notaport/server/api", "title": "Bad port"},
+        {"base_url": "https:///server/api", "title": "No host"},
         {"base_url": "https://repo.example.org/server/api", "title": "x", "token": "nope"},
         {"base_url": "https://repo.example.org/server/api", "title": ""},
     ],
@@ -422,9 +427,9 @@ async def test_fulltext_for_a_foreign_record_resolves_its_handle_first(
 def test_invalid_instance_settings_leave_only_that_instance_unconfigured(
     fields: dict[str, Any],
 ) -> None:
-    """@spec SRC-21: ``base_url`` is https with no credentials, query, fragment or port, and
-    ``title`` is required; a bad entry is listed ``unconfigured`` with a fix and the other
-    instances still build."""
+    """@spec SRC-21: ``base_url`` is https with a host and no credentials, query or
+    fragment, and ``title`` is required; a bad entry is listed ``unconfigured`` with a fix
+    and the other instances still build."""
     reg = registry(dspace_bad={"instance_of": "dspace", **fields})
     bad = reg.view("dspace_bad")[0]
     assert bad.state == "unconfigured"
@@ -454,6 +459,34 @@ def test_a_fifth_repository_is_configuration_only() -> None:
     penn = reg.get("dspace_penn")
     assert penn is not None and penn.spec.hosts == frozenset({"scholarship.example.edu"})
     assert len([s for s in reg.all() if s.spec.instance_of == "dspace"]) == 5
+
+
+async def test_a_port_and_an_upper_case_host_are_accepted_and_normalized(
+    harness_for: Any, fixtures_of: Any
+) -> None:
+    """@spec SRC-21: Any https base URL without credentials, query or fragment is valid; the
+    host is lowercased for the host policy and a port is kept for the requests."""
+    reg = registry(
+        dspace_port={
+            "instance_of": "dspace",
+            "base_url": "HTTPS://Repo.Example.ORG:8443/server/api/",
+            "title": "Port and case",
+        }
+    )
+    source = reg.get("dspace_port")
+    assert source is not None and reg.view("dspace_port")[0].state == "ok"
+    assert source.spec.hosts == frozenset({"repo.example.org"})
+    assert isinstance(source.instance, dspace.DSpaceInstance)
+    assert source.instance.base_url == "https://repo.example.org:8443/server/api"
+    harness = harness_for(source)
+    harness.serve(fixtures_of(source)["search_empty"])
+    await harness.adapter.search(SearchRequest(query="x"))
+    url = harness.requests[0].url
+    assert (url.host, url.port, url.path) == (
+        "repo.example.org",
+        8443,
+        "/server/api/discover/search/objects",
+    )
 
 
 def test_kind_without_instances_is_listed_once_unconfigured() -> None:
