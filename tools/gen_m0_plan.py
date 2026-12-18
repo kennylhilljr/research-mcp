@@ -18,12 +18,23 @@ PLANS = (
 )
 
 CONFIG = json.loads((ROOT / "sdd.config.json").read_text())
+
+
+def is_approved(path):
+    """True when the document's front matter says `status: approved`."""
+    front = path.read_text().split("\n---", 1)[0]
+    return re.search(r"^status:\s*approved\s*$", front, re.M) is not None
+
+
+# Units read their criteria from the latest approved component PRD (AGENTS.md: the latest
+# approved documents are the source of truth), so a newer draft does not move the plan.
 PREFIX_PRD = {}
 for _name, _comp in CONFIG["components"].items():
     _versions = sorted((ROOT / "docs/prd/components").glob(f"PRD-{_name}-v*.md"),
                        key=lambda p: int(re.search(r"-v(\d+)\.md$", p.name).group(1)))
-    if _versions:
-        PREFIX_PRD[_comp["prefix"]] = _versions[-1].relative_to(ROOT).as_posix()
+    _approved = [p for p in _versions if is_approved(p)] or _versions
+    if _approved:
+        PREFIX_PRD[_comp["prefix"]] = _approved[-1].relative_to(ROOT).as_posix()
 
 PKG = "src/research_mcp/"
 TOP = ("src/", "tests/", "tools/", "docs/", ".github/")
@@ -117,14 +128,19 @@ def build(milestone, plan_path, owner):
     return units
 
 
-stale = False
-for milestone, plan_path, out_path, owner in PLANS:
-    out = ROOT / out_path
-    text = json.dumps({"units": build(milestone, plan_path, owner)}, indent=1) + "\n"
+def main():
+    stale = False
+    for milestone, plan_path, out_path, owner in PLANS:
+        out = ROOT / out_path
+        text = json.dumps({"units": build(milestone, plan_path, owner)}, indent=1) + "\n"
+        if "--check" in sys.argv:
+            stale |= not (out.exists() and out.read_text() == text)
+        else:
+            out.write_text(text)
+            print(out_path, len(json.loads(text)["units"]), "units")
     if "--check" in sys.argv:
-        stale |= not (out.exists() and out.read_text() == text)
-    else:
-        out.write_text(text)
-        print(out_path, len(json.loads(text)["units"]), "units")
-if "--check" in sys.argv:
-    sys.exit(1 if stale else 0)
+        sys.exit(1 if stale else 0)
+
+
+if __name__ == "__main__":
+    main()

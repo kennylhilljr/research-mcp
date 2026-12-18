@@ -57,7 +57,7 @@ From [scope/scope-map.yaml](scope/scope-map.yaml).
 | Product specification (component PRD) | [Platform and Security](prd/components/PRD-platform-v4.md) | v4 | approved | `research-mcp` | [PRD-v7.md](prd/PRD-v7.md) | Kenny Hill |
 | Product specification (component PRD) | [Search and Identity](prd/components/PRD-search-v3.md) | v3 | approved | `research-mcp` | [PRD-v7.md](prd/PRD-v7.md) | Kenny Hill |
 | Product specification (component PRD) | [Security](prd/components/PRD-security-v3.md) | v3 | approved | `research-mcp` | [PRD-v8.md](prd/PRD-v8.md) | Kenny Hill |
-| Product specification (component PRD) | [Sources](prd/components/PRD-sources-v5.md) | v5 | approved | `research-mcp` | [PRD-v7.md](prd/PRD-v7.md) | Kenny Hill |
+| Product specification (component PRD) | [Sources](prd/components/PRD-sources-v6.md) | v6 | draft | `research-mcp` | [PRD-v7.md](prd/PRD-v7.md) | Kenny Hill |
 | Product specification (component PRD) | [Local UI](prd/components/PRD-ui-v4.md) | v4 | approved | `research-mcp` | [PRD-v7.md](prd/PRD-v7.md) | Kenny Hill |
 | High level design (SPEC) | [Research MCP v2 system design](spec/SPEC-v5.md) | v5 | approved | `research-mcp` | docs-archive/spec/SPEC-v2.md | Kenny Hill |
 | Low level design (LLD) | [Retrieval and Cache low level design](lld/LLD-cache-v2.md) | v2 | approved | `research-mcp` | docs-archive/spec/SPEC-v2.md | Kenny Hill |
