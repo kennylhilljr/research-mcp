@@ -9,6 +9,7 @@ from typing import cast
 import anyio
 import anyio.lowlevel
 import httpx
+import pytest
 
 from research_mcp.core.models import CallRecord
 from research_mcp.core.specs import RateSpec, SourcePolicy
@@ -123,6 +124,31 @@ async def test_token_bucket_burst_then_refill() -> None:
     assert sleeper.sleeps == [0.5, 0.5]
     await bucket.acquire()
     assert sleeper.sleeps == [0.5, 0.5, 0.5]
+
+
+class _BoundedSleeper(FakeSleeper):
+    """A ``FakeSleeper`` that fails instead of spinning forever on waits that never land."""
+
+    async def sleep(self, seconds: float) -> None:
+        if len(self.sleeps) >= 100:
+            raise AssertionError(f"acquire is not converging: {self.sleeps[-3:]}")
+        await super().sleep(seconds)
+
+
+@pytest.mark.parametrize("rate", [0.3, 0.7, 1 / 7, 3.0, 1e-3])
+async def test_token_bucket_converges_when_period_is_not_whole_microseconds(rate: float) -> None:
+    """@spec PLAT-37: waits round up to the fake clock's microsecond, so each token arrives."""
+    clock = FakeClock()
+    sleeper = _BoundedSleeper(clock)
+    bucket = TokenBucket(rate=rate, burst=1, clock=clock, sleeper=sleeper)
+    start = clock.now()
+
+    for _ in range(5):
+        await bucket.acquire()
+
+    assert len(sleeper.sleeps) == 4  # one wait per token after the burst
+    elapsed = (clock.now() - start).total_seconds()
+    assert 4 / rate <= elapsed <= 4 / rate + 4e-6  # never early, at most 1 us late per token
 
 
 async def test_concurrency_gate_limits_calls_in_flight() -> None:
