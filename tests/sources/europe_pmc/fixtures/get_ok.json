@@ -1,0 +1,92 @@
+{
+  "version": "6.9",
+  "hitCount": 1,
+  "nextCursorMark": "AoIIQGSkWig0MTQ0NjQ4MA==",
+  "request": {
+    "queryString": "DOI:\"10.1056/nejmoa2007764\"",
+    "resultType": "core",
+    "cursorMark": "*",
+    "pageSize": 1
+  },
+  "resultList": {
+    "result": [
+      {
+        "id": "32445440",
+        "source": "MED",
+        "pmid": "32445440",
+        "pmcid": "PMC7262788",
+        "doi": "10.1056/NEJMoa2007764",
+        "title": "Remdesivir for the Treatment of Covid-19 - Final Report.",
+        "authorString": "Beigel JH, Tomashek KM, Dodd LE.",
+        "authorList": {
+          "author": [
+            {
+              "fullName": "Beigel JH",
+              "firstName": "John H",
+              "lastName": "Beigel",
+              "initials": "JH",
+              "authorId": {
+                "type": "ORCID",
+                "value": "0000-0002-1825-0097"
+              }
+            },
+            {
+              "fullName": "Tomashek KM",
+              "firstName": "Kay M",
+              "lastName": "Tomashek",
+              "initials": "KM"
+            },
+            {
+              "collectiveName": "ACTT-1 Study Group Members"
+            }
+          ]
+        },
+        "journalInfo": {
+          "journal": {
+            "title": "The New England journal of medicine",
+            "isoabbreviation": "N Engl J Med"
+          }
+        },
+        "pubYear": "2020",
+        "firstPublicationDate": "2020-05-22",
+        "abstractText": "Although several therapeutic agents have been evaluated for the treatment of coronavirus disease 2019 (Covid-19), no antiviral agents have yet been shown to be efficacious.",
+        "pubTypeList": {
+          "pubType": [
+            "Randomized Controlled Trial",
+            "Journal Article"
+          ]
+        },
+        "isOpenAccess": "Y",
+        "inEPMC": "Y",
+        "inPMC": "Y",
+        "license": "cc by",
+        "citedByCount": 5000,
+        "fullTextUrlList": {
+          "fullTextUrl": [
+            {
+              "availability": "Free",
+              "availabilityCode": "F",
+              "documentStyle": "pdf",
+              "site": "Europe_PMC",
+              "url": "https://europepmc.org/articles/PMC7262788?pdf=render"
+            },
+            {
+              "availability": "Free",
+              "availabilityCode": "F",
+              "documentStyle": "html",
+              "site": "Europe_PMC",
+              "url": "https://europepmc.org/articles/PMC7262788"
+            },
+            {
+              "availability": "Subscription required",
+              "availabilityCode": "S",
+              "documentStyle": "doi",
+              "site": "DOI",
+              "url": "https://doi.org/10.1056/NEJMoa2007764"
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

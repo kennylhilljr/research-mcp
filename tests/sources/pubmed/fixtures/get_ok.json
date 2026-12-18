@@ -1,0 +1,60 @@
+{
+  "header": {
+    "type": "esummary",
+    "version": "0.3"
+  },
+  "esearchresult": {
+    "count": "1",
+    "retmax": "1",
+    "retstart": "0",
+    "idlist": [
+      "32445440"
+    ]
+  },
+  "result": {
+    "uids": [
+      "32445440"
+    ],
+    "32445440": {
+      "uid": "32445440",
+      "pubdate": "2020",
+      "sortpubdate": "2020/11/05 00:00",
+      "source": "The New England jour",
+      "fulljournalname": "The New England journal of medicine",
+      "title": "Remdesivir for the Treatment of Covid-19 - Final Report.",
+      "authors": [
+        {
+          "name": "Beigel JH",
+          "authtype": "Author",
+          "clusterid": ""
+        },
+        {
+          "name": "ACTT-1 Study Group",
+          "authtype": "CollectiveName",
+          "clusterid": ""
+        }
+      ],
+      "pubtype": [
+        "Journal Article",
+        "Randomized Controlled Trial"
+      ],
+      "articleids": [
+        {
+          "idtype": "pubmed",
+          "idtypen": 1,
+          "value": "32445440"
+        },
+        {
+          "idtype": "doi",
+          "idtypen": 3,
+          "value": "10.1056/NEJMoa2007764"
+        },
+        {
+          "idtype": "pmc",
+          "idtypen": 8,
+          "value": "PMC7262788"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "version": "6.9",
+  "hitCount": 0,
+  "nextCursorMark": "*",
+  "request": {
+    "queryString": "zzqqxx",
+    "resultType": "core",
+    "cursorMark": "*",
+    "pageSize": 10
+  },
+  "resultList": {
+    "result": []
+  }
+}
