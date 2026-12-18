@@ -16,15 +16,19 @@ import logging
 import urllib.parse
 from collections.abc import AsyncIterator
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 
+from research_mcp.core.envelope import ToolResult
 from research_mcp.core.errors import ErrorCode, HttpError, ToolError
-from research_mcp.core.models import SearchRequest
+from research_mcp.core.models import SearchPage, SearchRequest
+from research_mcp.mcp_app.server import tool_boundary
 from research_mcp.platform.logging import QUIET_LOGGERS
+from research_mcp.platform.redact import Redactor
+from research_mcp.platform.secrets import Secret, SecretRef
 from research_mcp.settings import Settings
 from research_mcp.sources import serpapi
 from research_mcp.sources.registry import RegisteredSource, SourceRegistry
@@ -175,6 +179,39 @@ async def test_serpapi_key_never_in_logs_errors_call_records_or_tool_results(
         assert form not in text, form
 
 
+async def test_serpapi_key_echoed_by_the_upstream_is_redacted_in_tool_results(
+    harness_for: Any,
+) -> None:
+    """@spec SRC-33: A SerpAPI reply that echoes the ``api_key`` in a title or snippet
+    reaches the client through ``tool_boundary`` with the key redacted, and an error
+    result carries only its code."""
+    redactor = Redactor()
+    redactor.register(Secret(SecretRef.parse("keychain:research-mcp/SERPAPI_API_KEY"), KEY))
+    services: Any = SimpleNamespace(settings=OfflineSettings(), redactor=redactor)
+    harness = harness_for(registered())
+
+    @tool_boundary(services)
+    async def search(query: str) -> ToolResult[SearchPage]:
+        page = await harness.adapter.search(SearchRequest(query=query))
+        return ToolResult[SearchPage](data=page, next_cursor=page.next_cursor)
+
+    echoed = json.loads(fixture("search_ok"))
+    echoed["organic_results"][0]["title"] = f"Leaked {KEY} title"
+    echoed["organic_results"][0]["snippet"] = f"api_key={KEY}"
+    harness.respond = reply(200, echoed)
+    result = await search("single sign on")
+    assert result.isError is not True
+    assert "Leaked" in result.model_dump_json(), "the echoed title must reach the result"
+
+    harness.respond = reply(401, {"error": f"Invalid API key {KEY}"})
+    failed = await search("single sign on")
+    assert failed.isError is True
+
+    text = result.model_dump_json() + failed.model_dump_json()
+    for form in forms(KEY):
+        assert form not in text, form
+
+
 async def test_search_sends_engine_query_num_and_start_and_maps_results(
     harness_for: Any, fixtures_of: Any
 ) -> None:
@@ -235,11 +272,14 @@ async def test_no_results_is_an_empty_page_and_other_errors_hide_upstream_text(
     assert "private" not in f"{caught.value!s} {vars(caught.value)!r}"
 
 
-async def test_invalid_cursor_is_invalid_argument_without_a_call(harness_for: Any) -> None:
+@pytest.mark.parametrize("cursor", ["next", "-1", "", "\u00b2"])
+async def test_invalid_cursor_is_invalid_argument_without_a_call(
+    harness_for: Any, cursor: str
+) -> None:
     """@spec SRC-33: A cursor that is not a result offset makes no call."""
     harness = harness_for(registered())
     with pytest.raises(ToolError) as caught:
-        await harness.adapter.search(SearchRequest(query="x", cursor="next"))
+        await harness.adapter.search(SearchRequest(query="x", cursor=cursor))
     assert caught.value.code is ErrorCode.INVALID_ARGUMENT
     assert harness.requests == []
 

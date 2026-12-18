@@ -38,6 +38,7 @@ _MAX_OFFSET = 9
 _PROBE_QUERY = "research"
 _PROBE_CADENCE_S = 24 * 3600
 _TAG = re.compile(r"<[^>]+>")
+_DIGITS = re.compile(r"[0-9]{1,3}")
 
 
 # @spec SRC-20, SRC-33
@@ -90,7 +91,7 @@ def _text(value: Any) -> str:
 def _offset(cursor: str | None) -> int:
     if cursor is None:
         return 0
-    if not cursor.isdigit() or int(cursor) > _MAX_OFFSET:
+    if not _DIGITS.fullmatch(cursor) or int(cursor) > _MAX_OFFSET:
         raise ToolError(ErrorCode.INVALID_ARGUMENT, "invalid cursor for brave_search")
     return int(cursor)
 

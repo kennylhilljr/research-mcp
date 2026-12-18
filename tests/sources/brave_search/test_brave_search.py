@@ -194,7 +194,7 @@ async def test_first_page_sends_no_offset_and_last_page_has_no_cursor(
     assert page.next_cursor is None
 
 
-@pytest.mark.parametrize("cursor", ["-1", "10", "abc", ""])
+@pytest.mark.parametrize("cursor", ["-1", "10", "abc", "", "\u00b2"])
 async def test_invalid_cursor_is_invalid_argument_without_a_call(
     harness_for: Any, cursor: str
 ) -> None:

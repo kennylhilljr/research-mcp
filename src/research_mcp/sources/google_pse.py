@@ -35,8 +35,9 @@ _SEARCH_URL = f"{_ORIGIN}/customsearch/v1"
 SHUTDOWN_ON = date(2027, 1, 1)
 # Google's query limit is 2048 characters [assumption].
 MAX_QUERY_CHARS = 2048
-# ``start`` is 1-based and start + num may not pass 100.
-_MAX_START = 91
+# ``start`` is 1-based and the API serves results 1 to 100 only: start + num - 1 <= 100.
+_LAST_RESULT = 100
+_DIGITS = re.compile(r"[0-9]{1,3}")
 _PROBE_QUERY = "research"
 _PROBE_CADENCE_S = 24 * 3600
 _KIND = "customsearch#search"
@@ -94,7 +95,7 @@ def engine_id(settings: SourceSettings) -> str | None:
 def _start(cursor: str | None) -> int:
     if cursor is None:
         return 1
-    if not cursor.isdigit() or not 1 <= int(cursor) <= _MAX_START:
+    if not _DIGITS.fullmatch(cursor) or not 1 <= int(cursor) <= _LAST_RESULT:
         raise ToolError(ErrorCode.INVALID_ARGUMENT, "invalid cursor for google_pse")
     return int(cursor)
 
@@ -111,7 +112,7 @@ def _items(data: Any) -> list[Any]:
 def _total(data: Any) -> int | None:
     info = data.get("searchInformation")
     total = info.get("totalResults") if isinstance(info, dict) else None
-    return int(total) if isinstance(total, str) and total.isdigit() else None
+    return int(total) if isinstance(total, str) and re.fullmatch(r"[0-9]+", total) else None
 
 
 def _next_start(data: Any) -> int | None:
@@ -119,7 +120,7 @@ def _next_start(data: Any) -> int | None:
     pages = queries.get("nextPage") if isinstance(queries, dict) else None
     page = pages[0] if isinstance(pages, list) and pages else None
     start = page.get("startIndex") if isinstance(page, dict) else None
-    if isinstance(start, int) and not isinstance(start, bool) and 1 <= start <= _MAX_START:
+    if isinstance(start, int) and not isinstance(start, bool) and 1 <= start <= _LAST_RESULT:
         return start
     return None
 
@@ -134,8 +135,8 @@ class GooglePseAdapter:
         self._cx = engine_id(ctx.settings)
 
     def _params(self, query: str, num: int, start: int) -> dict[str, str]:
-        # Without an engine id Google answers 400; the source is listed but not usable
-        # until sources.google_pse.engine_id is set.
+        # Without an engine id Google answers 400. The registry cannot yet list the source
+        # unconfigured for a missing setting (issue #57), so the call still goes out.
         params = {"q": query, "num": str(num)}
         if self._cx is not None:
             params["cx"] = self._cx
@@ -165,8 +166,9 @@ class GooglePseAdapter:
     # @spec SRC-33
     @translate_errors
     async def search(self, req: SearchRequest) -> SearchPage:
-        num = max(1, min(req.limit, self.spec.max_page_size))
         start = _start(req.cursor)
+        # Near the end of the 100 results, ask only for what the API can still serve.
+        num = max(1, min(req.limit, self.spec.max_page_size, _LAST_RESULT + 1 - start))
         query, truncated = req.query, False
         if req.site_domains:
             batches = site_batches(req.query, req.site_domains, MAX_QUERY_CHARS, 1)

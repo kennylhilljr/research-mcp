@@ -15,6 +15,7 @@ is marked ``truncated`` (5.8).
 from __future__ import annotations
 
 import functools
+import re
 from typing import Any
 
 from research_mcp.core.errors import ErrorCode, HttpError, ToolError
@@ -35,6 +36,7 @@ MAX_QUERY_CHARS = 2048
 _PROBE_CADENCE_S = 6 * 3600
 # SerpAPI's reply, with HTTP 200, when Google found nothing.
 _NO_RESULTS = "hasn't returned any results"
+_DIGITS = re.compile(r"[0-9]{1,6}")
 
 
 # @spec SRC-20, SRC-33
@@ -79,7 +81,7 @@ def __getattr__(name: str) -> SourceSpec:
 def _start(cursor: str | None) -> int:
     if cursor is None:
         return 0
-    if not cursor.isdigit():
+    if not _DIGITS.fullmatch(cursor):
         raise ToolError(ErrorCode.INVALID_ARGUMENT, "invalid cursor for serpapi")
     return int(cursor)
 
