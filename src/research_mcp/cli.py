@@ -3,9 +3,10 @@
 ``research-mcp = research_mcp.cli:main``; ``research-mcpd = research_mcp.daemon:main`` is
 its own entry point. ``install`` and ``secrets rotate-token`` are fully built here
 (PLAT-81, PLAT-82, PLAT-83, SEC-30); ``doctor`` wraps ``services/doctor.py`` (HLTH-40).
-``ui``, ``sources``, ``config``, ``upgrade`` and the rest of ``secrets``/``import-legacy``
-are named so ``--help`` lists the full command table (PLAT-80); their components ship in
-later milestones.
+``sources check`` lists each source's state and, with ``--live``, runs the opt-in live check
+(SRC-25; LLD-sources-v3 5.4). ``ui``, ``config``, ``upgrade`` and the rest of
+``secrets``/``import-legacy`` are named so ``--help`` lists the full command table
+(PLAT-80); their components ship in later milestones.
 """
 
 from __future__ import annotations
@@ -224,6 +225,81 @@ def _cmd_secrets(args: argparse.Namespace) -> int:
     return 2
 
 
+def _offline_states(settings: Settings) -> list[str]:
+    """One line per registered source with its default state; no Keychain, no network."""
+    from research_mcp.sources.base import SourceContext, SourceSpec
+    from research_mcp.sources.registry import SourceRegistry
+
+    def no_context(spec: SourceSpec) -> SourceContext:
+        raise RuntimeError("sources check without --live never builds an adapter")
+
+    registry = SourceRegistry(settings, no_context, has_credential=lambda name: False)
+    return [f"{view.id}: {view.state}" for view in registry.view()]
+
+
+# @spec SRC-25
+def sources_check(
+    settings: Settings,
+    provider: SecretProvider,
+    *,
+    live: bool,
+    ids: Sequence[str] | None = None,
+    refresh: bool = False,
+    root: Path | None = None,
+) -> int:
+    """``research-mcp sources check [--live] [--id X] [--refresh-fixtures]``.
+
+    Without ``--live`` it prints each source's state from settings alone (credentials are
+    not read, so a keyed source shows ``unconfigured``). With ``--live`` it calls each
+    enabled source once through ``testing.livecheck.run``; ``--refresh-fixtures`` writes the
+    recorded responses to ``tests/sources/<id>/fixtures/_review/`` under ``root`` (the
+    current folder, which must be a repository checkout) and nowhere else.
+    """
+    if not live:
+        if refresh:
+            print("research-mcp sources check: --refresh-fixtures needs --live", file=sys.stderr)
+            return 2
+        for line in _offline_states(settings):
+            print(line)
+        return 0
+    from research_mcp.core.errors import ToolError
+    from research_mcp.testing import livecheck
+
+    base = root or Path.cwd()
+    if refresh and not (base / livecheck.SOURCES_TESTS).is_dir():
+        print(
+            f"research-mcp sources check: --refresh-fixtures needs a repository checkout; "
+            f"{base / livecheck.SOURCES_TESTS} does not exist",
+            file=sys.stderr,
+        )
+        return 2
+
+    async def run() -> list[livecheck.LiveResult]:
+        async with livecheck.open_live_check(settings, provider) as (registry, http):
+            return await livecheck.run(registry, http, root=base, ids=ids, refresh=refresh)
+
+    try:
+        results = anyio.run(run)
+    except (ToolError, livecheck.LiveCheckError) as exc:
+        print(f"research-mcp sources check: {exc}", file=sys.stderr)
+        return 2
+    return 1 if any(r.state.startswith("error") for r in results) else 0
+
+
+def _cmd_sources(args: argparse.Namespace) -> int:
+    if args.sources_command != "check":
+        print("usage: research-mcp sources check [--live] [--id ID] [--refresh-fixtures]")
+        return 2
+    settings = _settings()
+    return sources_check(
+        settings,
+        KeychainProvider(getpass.getuser()),
+        live=args.live,
+        ids=[args.id] if args.id else None,
+        refresh=args.refresh_fixtures,
+    )
+
+
 def _cmd_serve(_args: argparse.Namespace) -> int:
     return daemon.main()
 
@@ -297,7 +373,7 @@ _HANDLERS: dict[str, Callable[[argparse.Namespace], int]] = {
     "stdio": _cmd_stdio,
     "doctor": _cmd_doctor,
     "ui": _unavailable("ui"),
-    "sources": _unavailable("sources"),
+    "sources": _cmd_sources,
     "config": _unavailable("config"),
     "install": _cmd_install,
     "upgrade": _unavailable("upgrade"),

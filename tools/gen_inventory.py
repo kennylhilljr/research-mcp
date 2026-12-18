@@ -1,4 +1,4 @@
-"""Writes docs/generated/sources.md from the registered adapters (LLD-sources-v2 5.10).
+"""Writes docs/generated/sources.md from the registered adapters (LLD-sources-v3 5.10).
 
 The registry is built with default settings and the default adapters; no Keychain and no
 network is touched. `--check` fails (exit 1) when the committed file differs from the
