@@ -17,8 +17,16 @@ import httpx
 import pytest
 
 from research_mcp.core.models import CallRecord
+from research_mcp.platform.google_adc import GoogleAdcProvider
 from research_mcp.platform.http import HttpClient
-from research_mcp.platform.secrets import FakeProvider, SecretCache, SecretRef
+from research_mcp.platform.secrets import (
+    FakeProvider,
+    Secret,
+    SecretCache,
+    SecretMeta,
+    SecretRef,
+    SecretState,
+)
 from research_mcp.platform.stores import (
     STATE_MIGRATIONS,
     Database,
@@ -66,6 +74,38 @@ class OfflineSettings(Settings):
         cls, settings_cls: Any, init_settings: Any, **rest: Any
     ) -> tuple[Any, ...]:
         return (init_settings,)
+
+
+class SignIn:
+    """A Google sign-in as ``google-auth`` would hold it; the token is a test value."""
+
+    token: str | None = VALUES["GOOGLE_SIGNIN"]
+    expiry: datetime | None = (NOW + timedelta(hours=1)).replace(tzinfo=None)
+    account = "owner@example.com"
+
+    def refresh(self, request: Any) -> None:
+        return None
+
+
+class Router:
+    """Keychain references go to ``FakeProvider``, ``gcloud_adc`` to ``GoogleAdcProvider``."""
+
+    def __init__(self, keychain: FakeProvider, clock: FakeClock) -> None:
+        self.keychain = keychain
+        self.google = GoogleAdcProvider(lambda: (SignIn(), "demo-project"), clock=clock)
+
+    def get(self, ref: SecretRef) -> tuple[SecretState, Secret | None]:
+        if ref.backend == "gcloud_adc":
+            return self.google.get(ref)
+        return self.keychain.get(ref)
+
+    def metadata(self, ref: SecretRef) -> SecretMeta | None:
+        if ref.backend == "gcloud_adc":
+            return self.google.metadata(ref)
+        return self.keychain.metadata(ref)
+
+    def set(self, ref: SecretRef, value: str) -> None:
+        self.keychain.set(ref, value)
 
 
 class Sink:
@@ -141,7 +181,8 @@ class Harness:
         by_source = {s.spec.id: s.spec.auth.secrets[0] for s in self.registry.all() if s.spec.auth}
         refs = {n: SecretRef("keychain", n, f"research-mcp/{n}") for n in names}
         refs["DAEMON_TOKEN"] = SecretRef.parse(self.settings.server.token)
-        self.provider = FakeProvider(VALUES)
+        refs[GOOGLE_SIGNIN] = SecretRef("gcloud_adc", GOOGLE_SIGNIN, "")
+        self.provider = Router(FakeProvider(VALUES), self.clock)
         self.cache = SecretCache(self.provider, refs, by_source)
         self.cache.load()
         self.http = HttpClient(
@@ -316,6 +357,10 @@ async def test_metered_validation_uses_free_methods(store: StateStore) -> None:
         "invalid",
         "PERMISSION_DENIED",
     )
+    fix = h.service.fix_text(GOOGLE_SIGNIN)
+    assert fix.command == "gcloud auth application-default login"
+    assert fix.engine == name
+    assert "?" not in fix.text
     searches = [r for r in h.upstream.requests if "search" in r.url.path.rsplit("/", 1)[-1]]
     assert searches == []
 

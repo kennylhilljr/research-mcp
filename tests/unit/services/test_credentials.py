@@ -78,8 +78,10 @@ class FakeCredentials:
         self.expiry = expiry.replace(tzinfo=None) if expiry else None
         self.account = ACCOUNT
         self.error = error
+        self.refreshes = 0
 
     def refresh(self, request: Any) -> None:
+        self.refreshes += 1
         if self.error is not None:
             raise self.error
         self.token = ADC_TOKEN
@@ -387,9 +389,11 @@ async def test_google_signin_states_and_metadata_only(
 async def test_google_signin_account_stored_in_credentials_account(store: StateStore) -> None:
     """@spec HLTH-24: only the account email and token expiry are kept, and token renewal
     never raises expiring_soon."""
-    h = Harness(store, google=FakeCredentials(NOW + timedelta(minutes=2)))
-    h.cache.load()  # refreshes: the token had under five minutes left
+    creds = FakeCredentials(NOW + timedelta(minutes=2))
+    h = Harness(store, google=creds)
     await h.service.sync()
+    # Validation refreshes the token (free): it had under five minutes left.
+    assert creds.refreshes >= 1
     row = await store.credential_get(GOOGLE_SIGNIN)
     assert row is not None
     assert row.account == ACCOUNT
@@ -467,3 +471,17 @@ async def test_reload_records_new_fingerprint_and_probes(
     assert h.probed == [["serpapi"]]
     assert after.fingerprint is not None and after.fingerprint in caplog.text
     assert rotated not in caplog.text and VALUES["SERPAPI_API_KEY"] not in caplog.text
+
+
+async def test_google_signin_sync_validates_by_refreshing(store: StateStore) -> None:
+    """@spec HLTH-24: sync validates the sign-in by a token refresh, so a refused refresh
+    shows as invalid even while the cache still holds the earlier token."""
+    creds = FakeCredentials(NOW + timedelta(hours=1))
+    h = Harness(store, google=creds)
+    await h.service.sync()
+    assert h.service.evaluate(GOOGLE_SIGNIN).state == "ok"
+    creds.error = exceptions.RefreshError("invalid_grant")
+    h.clock.advance(3600)
+    await h.service.sync()
+    row = await store.credential_get(GOOGLE_SIGNIN)
+    assert row is not None and (row.state, row.last_result) == ("invalid", "refresh_refused")

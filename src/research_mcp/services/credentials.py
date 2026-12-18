@@ -64,7 +64,7 @@ class FixText:
     item: str | None
     page: str | None
     command: str
-    console_url: str | None = None
+    engine: str | None = None
 
     @property
     def text(self) -> str:
@@ -73,8 +73,8 @@ class FixText:
             parts.append(f"Keychain item `{self.item}`.")
         if self.page:
             parts.append(f"Provider page: {self.page}")
-        if self.console_url:
-            parts.append(f"Engine console: {self.console_url}")
+        if self.engine:
+            parts.append(f"Grant the account search access on the engine {self.engine}.")
         parts.append(f"Run: `{self.command}`")
         return " ".join(parts)
 
@@ -215,6 +215,21 @@ def _compact(when: datetime) -> str:
     return when.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
 
 
+def _engine_name(instance: object) -> str | None:
+    """The Vertex engine resource the sign-in needs access to, from the instance settings.
+
+    The sources LLD gives the instance no console URL, and a console link needs a query
+    (``?project=``), which fix text must not carry (LLD-health-v3 5.7); the resource name
+    tells the owner which engine to grant [assumption]."""
+    parts = [getattr(instance, k, None) for k in ("project", "location", "engine_id")]
+    if not all(isinstance(p, str) and p for p in parts):
+        return None
+    project, location, engine = parts
+    return (
+        f"projects/{project}/locations/{location}/collections/default_collection/engines/{engine}"
+    )
+
+
 def _ref(name: str) -> SecretRef:
     if name == GOOGLE_SIGNIN:
         return SecretRef("gcloud_adc", name, "")
@@ -248,6 +263,7 @@ class CredentialService:
         self._emitted: set[str] = set()
         self._locked_since: datetime | None = None
         self._direct_read_at: datetime | None = None
+        self._adc_state: SecretState | None = None
         self._loaded = False
 
     @property
@@ -346,20 +362,23 @@ class CredentialService:
 
     async def _refresh(self, name: str, now: datetime, **extra: Any) -> None:
         row = self._base(name, now).model_copy(update=extra)
-        meta = await anyio.to_thread.run_sync(self._provider.metadata, _ref(name))
         fields: dict[str, Any]
         if name == GOOGLE_SIGNIN:
+            # Validated by refreshing the token (free); the token itself is dropped here.
+            self._adc_state, _ = await anyio.to_thread.run_sync(self._provider.get, _ref(name))
+            meta = await anyio.to_thread.run_sync(self._provider.metadata, _ref(name))
             # Account email and token expiry only: no token and no token fingerprint, which
             # changes at every renewal (HLTH-INV-5).
             fields = {
                 "account": None if meta is None else meta.account,
                 "expires_at": None if meta is None else meta.expires_at,
             }
-            if self._secrets.state(name) is SecretState.INVALID:
+            if self._adc_state is SecretState.INVALID:
                 fields["last_result"] = REFRESH_REFUSED
             elif row.last_result == REFRESH_REFUSED:
                 fields["last_result"] = None
         else:
+            meta = await anyio.to_thread.run_sync(self._provider.metadata, _ref(name))
             secret = self._secrets.get(name)
             fields = {
                 "fingerprint": None if secret is None else secret.fingerprint,
@@ -372,11 +391,16 @@ class CredentialService:
         cfg = self._settings.credentials.get(name)
         return None if cfg is None else cfg.rotate_by
 
+    def _secret_state(self, name: str) -> SecretState:
+        if name == GOOGLE_SIGNIN and self._adc_state is not None:
+            return self._adc_state
+        return self._secrets.state(name)
+
     def _facts(self, row: CredentialRow, now: datetime) -> CredentialFacts:
         quota = [q for s in self.sources_for(row.name) if (q := self._quota.get(s))]
         return CredentialFacts(
             row.name,
-            self._secrets.state(row.name),
+            self._secret_state(row.name),
             row.last_result,
             row.expires_at,
             row.rotate_by,
@@ -401,9 +425,11 @@ class CredentialService:
         stored = await self._put(row.name, row, view.state, since)
         await self._events(stored, view, changed)
 
+    # @spec HLTH-43
     async def _put(
         self, name: str, row: CredentialRow, state: CredentialState, since: datetime
     ) -> CredentialRow:
+        """Store one row; ``CredentialRow`` refuses any field beyond the metadata."""
         updated = row.model_copy(update={"state": state, "updated_at": since})
         if self._rows.get(name) != updated:
             await self._store.credential_put(updated)
@@ -508,7 +534,8 @@ class CredentialService:
             now = self._clock.now()
             await self._change(name, last_validated_at=now, last_result="ok", last_used_at=now)
         elif detail_code in INVALID_CODES:
-            await self._change(name, last_result=detail_code)
+            # The failed call used the credential: an invalid key in use notifies at once.
+            await self._change(name, last_result=detail_code, last_used_at=self._clock.now())
 
     # @spec HLTH-21, HLTH-25
     async def on_quota(self, source: str, remaining: str | None) -> None:
@@ -558,22 +585,15 @@ class CredentialService:
     def fix_text(self, name: str) -> FixText:
         """The Keychain item, the provider key page and a ``security`` command with no
         value; for the Google sign-in, the ``gcloud`` login and, for a permission problem,
-        the engine's console page when the instance settings give one."""
+        the engine the account needs access to."""
         users = self._users.get(name, [])
         page = next((s.spec.auth.signup_url for s in users if s.spec.auth), None)
         if name == GOOGLE_SIGNIN:
             row = self._rows.get(name)
-            console = None
+            engines = None
             if row is not None and row.last_result == "PERMISSION_DENIED":
-                console = next(
-                    (
-                        u
-                        for s in users
-                        if isinstance(u := getattr(s.instance, "console_url", None), str)
-                    ),
-                    None,
-                )
-            return FixText(name, None, page, ADC_LOGIN, console)
+                engines = ", ".join(e for s in users if (e := _engine_name(s.instance))) or None
+            return FixText(name, None, page, ADC_LOGIN, engines)
         item = f"research-mcp/{name}"
         command = f'security add-generic-password -U -s {item} -a "$USER" -w'
         return FixText(name, item, page, command)
