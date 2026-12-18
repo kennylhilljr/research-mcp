@@ -1,78 +1,91 @@
 {
   "result": {
-    "query": "dblp*",
+    "query": "Deep* Residual* Learning* for* Image* Recognition*",
     "status": {
       "@code": "200",
       "text": "OK"
     },
     "time": {
       "@unit": "msecs",
-      "text": "12.34"
+      "text": "52.21"
     },
     "completions": {
-      "@total": "0",
-      "@computed": "0",
-      "@sent": "0"
+      "@total": "1",
+      "@computed": "1",
+      "@sent": "1",
+      "c": {
+        "@sc": "5",
+        "@dc": "5",
+        "@oc": "5",
+        "@id": "73530811",
+        "text": "recognition"
+      }
     },
     "hits": {
-      "@total": "37",
-      "@computed": "37",
+      "@total": "5",
+      "@computed": "5",
       "@sent": "2",
       "@first": "0",
       "hit": [
         {
-          "@score": "9",
-          "@id": "1",
+          "@score": "6",
+          "@id": "4977328",
           "info": {
             "authors": {
               "author": [
                 {
-                  "@pid": "l/MichaelLey",
-                  "text": "Michael Ley"
+                  "@pid": "34/7659",
+                  "text": "Kaiming He"
                 },
                 {
-                  "@pid": "00/1234-1",
-                  "text": "Wei Wang 0001"
+                  "@pid": "95/3760-5",
+                  "text": "Xiangyu Zhang 0005"
+                },
+                {
+                  "@pid": "147/5182",
+                  "text": "Shaoqing Ren"
+                },
+                {
+                  "@pid": "68/4942-1",
+                  "text": "Jian Sun 0001"
                 }
               ]
             },
-            "title": "DBLP - Some Lessons Learned.",
-            "venue": "VLDB",
-            "pages": "1493-1500",
-            "year": "2009",
+            "title": "Deep Residual Learning for Image Recognition.",
+            "venue": "CVPR",
+            "pages": "770-778",
+            "year": "2016",
             "type": "Conference and Workshop Papers",
             "access": "closed",
-            "key": "conf/vldb/Ley09",
-            "doi": "10.14778/1687553.1687577",
-            "ee": "https://doi.org/10.14778/1687553.1687577",
-            "url": "https://dblp.org/rec/conf/vldb/Ley09"
+            "key": "conf/cvpr/HeZRS16",
+            "doi": "10.1109/CVPR.2016.90",
+            "ee": "https://doi.org/10.1109/CVPR.2016.90",
+            "url": "https://dblp.org/rec/conf/cvpr/HeZRS16"
           },
-          "url": "URL#1"
+          "url": "URL#4977328"
         },
         {
-          "@score": "8",
-          "@id": "1",
+          "@score": "9",
+          "@id": "8075373",
           "info": {
             "authors": {
               "author": {
-                "@pid": "l/MichaelLey",
+                "@pid": "00/1",
                 "text": "Michael Ley"
               }
             },
             "title": "The DBLP Computer Science Bibliography: Evolution, Research Issues, Perspectives.",
-            "venue": [
-              "SPIRE",
-              "Workshop"
-            ],
+            "venue": "SPIRE",
             "pages": "1-10",
             "year": "2002",
             "type": "Conference and Workshop Papers",
             "access": "closed",
             "key": "conf/spire/Ley02",
-            "ee": "https://link.springer.com/chapter/0",
+            "doi": "10.1007/3-540-45735-6_1",
+            "ee": "https://doi.org/10.1007/3-540-45735-6_1",
             "url": "https://dblp.org/rec/conf/spire/Ley02"
           },
-          "url": "URL#1"
+          "url": "URL#8075373"
         }
       ]
     }

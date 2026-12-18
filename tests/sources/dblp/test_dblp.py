@@ -44,40 +44,54 @@ async def test_dblp_search_maps_hits(harness_for: Any, fixtures_of: Any) -> None
     harness = harness_for(source)
     harness.serve(fixtures_of(source)["search_ok"])
 
-    page = await harness.adapter.search(SearchRequest(query="dblp", limit=10, cursor="20"))
+    page = await harness.adapter.search(SearchRequest(query="resnet", limit=2, cursor="0"))
 
     request = harness.requests[0]
     assert request.method == "GET"
     assert str(request.url).startswith("https://api.dblp.org/v1/search/publ/api?")
     assert dict(request.url.params) == {
-        "q": "dblp",
+        "q": "resnet",
         "format": "json",
-        "h": "10",
-        "f": "20",
+        "h": "2",
+        "f": "0",
         "app": f"research-mcp_{__version__}",
     }
-    assert page.total == 37
-    assert page.next_cursor == "30"
+    assert page.total == 5
+    assert page.next_cursor == "2"
 
     first, second = page.records
     assert first.ids == [
-        Identifier("doi", "10.14778/1687553.1687577"),
-        Identifier("url", normalize_url("https://dblp.org/rec/conf/vldb/Ley09")),
+        Identifier("doi", "10.1109/cvpr.2016.90"),
+        Identifier("url", normalize_url("https://dblp.org/rec/conf/cvpr/HeZRS16")),
     ]
-    assert first.title == "DBLP - Some Lessons Learned"
-    # The homonym suffix "0001" is dblp's, not part of the name; the pid keeps it apart.
-    assert [a.name for a in first.authors] == ["Michael Ley", "Wei Wang"]
+    assert first.title == "Deep Residual Learning for Image Recognition"
+    # The homonym suffixes "0005" and "0001" are dblp's, not part of the name; the pids
+    # keep the people apart.
+    assert [a.name for a in first.authors] == [
+        "Kaiming He",
+        "Xiangyu Zhang",
+        "Shaoqing Ren",
+        "Jian Sun",
+    ]
     assert first.extra == {
-        "dblp_key": "conf/vldb/Ley09",
-        "dblp_pids": ["l/MichaelLey", "00/1234-1"],
+        "dblp_key": "conf/cvpr/HeZRS16",
+        "dblp_pids": ["34/7659", "95/3760-5", "147/5182", "68/4942-1"],
     }
-    assert (first.year, first.venue, first.work_type) == (2009, "VLDB", "article")
-    assert first.provenance.upstream_id == "conf/vldb/Ley09"
+    assert (first.year, first.venue, first.work_type) == (2016, "CVPR", "article")
+    assert first.provenance.upstream_id == "conf/cvpr/HeZRS16"
 
-    # One author is an object, not a list; a venue can be a list; no DOI leaves the url.
+    # A single author comes as an object, not a list.
     assert [a.name for a in second.authors] == ["Michael Ley"]
-    assert second.venue == "SPIRE, Workshop"
-    assert second.ids == [Identifier("url", normalize_url("https://dblp.org/rec/conf/spire/Ley02"))]
+    assert second.extra["dblp_pids"] == ["00/1"]
+    assert second.ids[0] == Identifier("doi", "10.1007/3-540-45735-6_1")
+
+
+def test_dblp_record_without_doi_or_authors_and_with_venue_list() -> None:
+    """@spec SRC-20: no DOI leaves the record url; a venue list is joined."""
+    info = {"title": "T.", "venue": ["A", "B"], "year": "2001", "key": "conf/x/Y01"}
+    record = _work_record({"info": info}, "dblp", datetime(2026, 1, 1, tzinfo=UTC))
+    assert record.ids == [Identifier("url", normalize_url("https://dblp.org/rec/conf/x/Y01"))]
+    assert (record.venue, record.year, record.authors) == ("A, B", 2001, [])
 
 
 @pytest.mark.parametrize(
@@ -86,6 +100,8 @@ async def test_dblp_search_maps_hits(harness_for: Any, fixtures_of: Any) -> None
         ("Journal Articles", "article"),
         ("Conference and Workshop Papers", "article"),
         ("Informal and Other Publications", "preprint"),
+        ("Informal Publications", "preprint"),
+        ("Editorship", "book"),
         ("Books and Theses", "book"),
         ("Parts in Books or Collections", "book-chapter"),
         ("Data and Artifacts", "dataset"),

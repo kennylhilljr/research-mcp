@@ -1,13 +1,13 @@
 {
   "result": {
-    "query": "dblp*",
+    "query": "qqxzzyvvnonexistentterm*",
     "status": {
       "@code": "200",
       "text": "OK"
     },
     "time": {
       "@unit": "msecs",
-      "text": "12.34"
+      "text": "0.08"
     },
     "completions": {
       "@total": "0",
