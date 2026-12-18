@@ -558,6 +558,22 @@ class CredentialService:
             # The failed call used the credential: an invalid key in use notifies at once.
             await self._change(name, last_result=detail_code, last_used_at=self._clock.now())
 
+    # @spec HLTH-1, HLTH-33
+    async def on_used(self, name: str, at: datetime) -> None:
+        """A real call attached the credential, whatever its outcome (429, timeout, 5xx
+        included): ``last_used_at`` follows it and never moves back (LLD-health-v3 5.3).
+
+        A credential the cache holds no value for was not attached, so it is not marked
+        (an optional key that is not set, for example)."""
+        if self._secrets.get(name) is None:
+            return
+        async with self._mutex:
+            await self._load()
+            row = self._rows.get(name)
+            if row is not None and row.last_used_at is not None and row.last_used_at >= at:
+                return
+            await self._change(name, last_used_at=at.astimezone(UTC))
+
     # @spec HLTH-21, HLTH-25
     async def on_quota(self, source: str, remaining: str | None) -> None:
         """A quota reading (GitHub ``/rate_limit``, the SerpAPI account endpoint, Brave's

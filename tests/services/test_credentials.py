@@ -508,3 +508,66 @@ async def test_newest_call_in_a_batch_decides_validity(store: StateStore) -> Non
     await health.on_calls([call(200, None, 2), call(401, "auth_failed", 3)])
     row = await store.credential_get("GITHUB_TOKEN")
     assert row is not None and (row.state, row.last_result) == ("invalid", "auth_failed")
+
+
+def _github_call(
+    status: int | None, code: str | None, seconds: int, op: str = "get_json"
+) -> CallRecord:
+    return CallRecord(
+        ts=NOW + timedelta(seconds=seconds),
+        source="github",
+        op=op,
+        status=status,
+        error_code=code,
+        latency_ms=20,
+        bytes=0,
+        rl_remaining=None,
+        rl_reset=None,
+        cred_expires_at=None,
+        correlation_id=None,
+        attempt=1,
+    )
+
+
+async def test_any_real_call_records_last_used(store: StateStore) -> None:
+    """@spec HLTH-1, HLTH-33: every real call of a source sets ``last_used_at`` of the
+    credential it attaches, including a 429, a timeout and a 5xx (LLD-health-v3 5.3); a
+    probe record in the batch does not, and a later batch with an older call never moves
+    it back."""
+    h = Harness(store)
+    await h.service.sync()
+    health = health_for(h)
+    await health.load()
+
+    async def used() -> datetime | None:
+        row = await store.credential_get("GITHUB_TOKEN")
+        assert row is not None
+        return row.last_used_at
+
+    assert await used() is None
+    await health.on_calls([_github_call(429, "rate_limited", 5)])
+    assert await used() == NOW + timedelta(seconds=5)
+    await health.on_calls([_github_call(None, "timeout", 10), _github_call(503, "http_5xx", 20)])
+    assert await used() == NOW + timedelta(seconds=20)
+    await health.on_calls([_github_call(500, "http_5xx", 30, op="probe")])
+    assert await used() == NOW + timedelta(seconds=20)
+    await health.on_calls([_github_call(429, "rate_limited", 15)])
+    assert await used() == NOW + timedelta(seconds=20)
+    row = await store.credential_get("GITHUB_TOKEN")
+    assert row is not None and row.last_result is None and row.last_validated_at is None
+
+
+async def test_unset_credential_is_not_marked_used(
+    store: StateStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """@spec HLTH-1, HLTH-33: a call that could not attach the credential (no value cached) leaves
+    ``last_used_at`` unset."""
+    h = Harness(store)
+    await h.service.sync()
+    health = health_for(h)
+    await health.load()
+    real_get = h.cache.get
+    monkeypatch.setattr(h.cache, "get", lambda n: None if n == "GITHUB_TOKEN" else real_get(n))
+    await health.on_calls([_github_call(429, "rate_limited", 5)])
+    row = await store.credential_get("GITHUB_TOKEN")
+    assert row is not None and row.last_used_at is None
