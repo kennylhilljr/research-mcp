@@ -304,7 +304,15 @@ class CredentialService:
         async with self._mutex:
             await self._load()
             now = self._clock.now()
-            if await self._keychain_locked(now):
+            locked, recovered = await self._keychain_locked(now)
+            if locked:
+                await self._mark_locked(now)
+                return
+        if recovered:
+            # Outside the lock: the app's reload callback calls ``on_reload``, which takes it.
+            await self._reload()
+        async with self._mutex:
+            if recovered and self._cache_locked():
                 await self._mark_locked(now)
                 return
             self._locked_since = None
@@ -316,23 +324,21 @@ class CredentialService:
             self._secrets.state(n) is SecretState.LOCKED for n in self._users if n != GOOGLE_SIGNIN
         )
 
-    async def _keychain_locked(self, now: datetime) -> bool:
-        """One direct read of ``DAEMON_TOKEN`` an hour (every sync while locked), and the
-        cache states for the rest. When the direct read works again after a lock, the
-        cache is reloaded so the daemon has the values (LLD-health-v3 5.7)."""
+    async def _keychain_locked(self, now: datetime) -> tuple[bool, bool]:
+        """``(locked, recovered)`` from one direct read of ``DAEMON_TOKEN`` an hour (every
+        sync while locked) and the cache states for the rest. ``recovered`` means the
+        direct read works again after a lock, so the cache must be reloaded to give the
+        daemon its values (LLD-health-v3 5.7)."""
         cached = self._cache_locked()
         due = self._direct_read_at is None or now - self._direct_read_at >= DIRECT_READ_INTERVAL
         if not (due or cached or self._locked_since is not None):
-            return False
+            return False, False
         self._direct_read_at = now
         token_ref = SecretRef.parse(self._settings.server.token)
         state, _ = await anyio.to_thread.run_sync(self._provider.get, token_ref)
         if state is SecretState.LOCKED:
-            return True
-        if cached or self._locked_since is not None:
-            await self._reload()
-            return self._cache_locked()
-        return False
+            return True, False
+        return False, cached or self._locked_since is not None
 
     async def _mark_locked(self, now: datetime) -> None:
         since = self._locked_since or now

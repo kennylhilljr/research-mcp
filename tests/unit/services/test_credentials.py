@@ -154,8 +154,11 @@ class Harness:
 
     def build(self) -> CredentialService:
         async def reload() -> list[str]:
+            # As ``app.reload_credentials`` does: reload, then the port ``on_reload``.
             self.reloads += 1
-            return self.cache.reload()
+            changed = self.cache.reload()
+            await service.on_reload(changed)
+            return changed
 
         async def emit(event: HealthEvent) -> None:
             self.events.append(event)
@@ -163,7 +166,7 @@ class Harness:
         async def run_probes(sources: list[str]) -> None:
             self.probed.append(sources)
 
-        return CredentialService(
+        service = CredentialService(
             self.store,
             self.cache,
             self.provider,
@@ -174,6 +177,7 @@ class Harness:
             emit,
             run_probes,
         )
+        return service
 
 
 @pytest.fixture
