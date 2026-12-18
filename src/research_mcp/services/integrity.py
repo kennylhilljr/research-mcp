@@ -295,7 +295,7 @@ class IntegrityService:
     ) -> _Check:
         """Check one DOI and write the stored status. ``before_write`` gets the work id and
         whether it is newly retracted before the status is written, so a recheck job can
-        store its cursor first: an interruption then repeats a report, never loses one."""
+        store its summary first: an interruption then repeats a report, never loses one."""
         notices: list[IntegrityNotice] = []
         conflict: Conflict | None = None
         checked = False
@@ -408,10 +408,15 @@ class IntegrityService:
         job_id = await self._jobs.submit(JobKind.INTEGRITY_RECHECK, {})
         return await self._jobs.status(job_id)
 
-    async def _recheck_page(self, after: str | None, before_write: _BeforeWrite) -> str | None:
+    async def _recheck_page(
+        self,
+        after: str | None,
+        before_write: _BeforeWrite,
+        written: Callable[[str], Awaitable[None]] | None = None,
+    ) -> str | None:
         """Check one page of cached works after ``after`` and return the last work id, or
         ``None`` when no page is left. ``before_write`` runs for each work before its status
-        is written."""
+        is written and ``written`` after it."""
         if self._cache is None:
             return None
         work_ids = await self._cache.cached_work_ids(after=after, limit=PAGE_SIZE)
@@ -422,24 +427,31 @@ class IntegrityService:
             row = await self._cache.work_get(work_id)
             if row is not None:
                 await self._check_doi(work_id, _doi_from_csl(row), row, sources, before_write)
+            if written is not None:
+                await written(work_id)
         return work_ids[-1]
 
     async def _recheck_job(self, ctx: JobContext) -> JsonValue:
         """The ``integrity_recheck`` handler: pages of 50, resumable from ``jobs.cursor``.
 
-        The cursor holds the last work id and the summary so far, and is stored before each
-        work's status is written, so a resumed job still reports every work it found newly
-        retracted before it stopped.
+        The cursor holds the last finished work id and the summary so far. A newly retracted
+        work enters the summary, still under the previous work id, before its status is
+        written; the cursor moves past a work only after its write. A job stopped in between
+        re-checks that work on resume, so it neither leaves the status stale nor drops the
+        report.
         """
         state = _RecheckCursor.load(ctx.cursor)
 
         async def note(work_id: str, retracted: bool) -> None:
-            state.after = work_id
-            if retracted:
+            if retracted and work_id not in state.newly_retracted:
                 state.newly_retracted.append(work_id)
+                await ctx.checkpoint(state.dump())
+
+        async def written(work_id: str) -> None:
+            state.after = work_id
             await ctx.checkpoint(state.dump())
 
-        while (last := await self._recheck_page(state.after, note)) is not None:
+        while (last := await self._recheck_page(state.after, note, written)) is not None:
             state.after = last
             state.pages += 1
             await ctx.checkpoint(state.dump())

@@ -515,8 +515,9 @@ class CrashingContext(ResumedContext):
 
 
 async def test_recheck_interrupted_mid_page_loses_no_retraction(cache_db: Database) -> None:
-    """@spec SRCH-33: the cursor is stored before each work's status is written, so a job
-    stopped mid-page and resumed still reports the work it found newly retracted."""
+    """@spec SRCH-33: a job stopped after a newly retracted work enters its summary but before
+    the status is written re-checks that work on resume: the status is written and the work
+    is reported once."""
     async with cache_db.write() as conn:
         await insert_work(conn, "w1", doi="10.1000/rw.only", status="ok")
         await insert_work(conn, "w2", doi="10.1000/clean")
@@ -526,15 +527,18 @@ async def test_recheck_interrupted_mid_page_loses_no_retraction(cache_db: Databa
 
     with pytest.raises(RuntimeError):
         await service._recheck_job(cast(Any, crashed))
-    assert json.loads(crashed.checkpoints[0])["newly_retracted"] == ["w1"]
+    assert json.loads(crashed.checkpoints[0]) == {
+        "after": None,
+        "pages": 0,
+        "newly_retracted": ["w1"],
+    }
     assert await stored_status(cache_db, "w1") == ("ok", None)  # stopped before the write
-    asked = len(http.calls)
 
     resumed = ResumedContext(crashed.cursor)
     result = await service._recheck_job(cast(Any, resumed))
 
     assert result == {"pages": 1, "newly_retracted": ["w1"]}
-    assert all("rw.only" not in url for _, url in http.calls[asked:])
+    assert await stored_status(cache_db, "w1") == ("retracted", NOW.isoformat())
     assert await stored_status(cache_db, "w2") == ("ok", NOW.isoformat())
 
 
