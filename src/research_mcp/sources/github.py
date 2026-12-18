@@ -34,7 +34,8 @@ ADAPTER_VERSION = "1"
 _HOST = "api.github.com"
 _SEARCH_URL = f"https://{_HOST}/search/repositories"
 _REPOS_URL = f"https://{_HOST}/repos"
-_PROBE_REPO = "octocat/hello-world"
+# GitHub's rate-limit endpoint costs no quota (LLD-health-v3 5.7).
+_RATE_LIMIT_URL = f"https://{_HOST}/rate_limit"
 
 
 # @spec SRC-20
@@ -177,20 +178,36 @@ class GithubAdapter:
     async def updates(self, ident: Identifier) -> Sequence[BaseModel]:
         return []
 
+    # @spec HLTH-21
     async def probe(self) -> ProbeResult:
+        """``GET /rate_limit``, which costs no quota: a 401 is an invalid token, and
+        ``resources.core`` gives ``quota_remaining`` as ``<left>/<limit>`` (LLD-health-v3
+        5.7), which the health service hands to ``CredentialService.on_probe``."""
         started = self.ctx.clock.now()
         try:
-            data = await self._fetch_repo(_PROBE_REPO)
+            data: Any = await self.ctx.http.get_json(_RATE_LIMIT_URL, source=self.spec.id)
         except HttpError as exc:
             return ProbeResult(ok=False, latency_ms=0, shape_ok=False, detail_code=exc.code.value)
         elapsed = self.ctx.clock.now() - started
-        try:
-            shape_ok = bool((data or {}).get("full_name")) and bool((data or {}).get("id"))
-        except (KeyError, TypeError):
-            shape_ok = False
+        quota = _core_quota(data)
         return ProbeResult(
-            ok=True, latency_ms=int(elapsed.total_seconds() * 1000), shape_ok=bool(shape_ok)
+            ok=True,
+            latency_ms=int(elapsed.total_seconds() * 1000),
+            shape_ok=quota is not None,
+            quota_remaining=quota,
         )
+
+
+def _core_quota(data: Any) -> str | None:
+    """``<left>/<limit>`` from ``resources.core`` of a ``/rate_limit`` reply, else None."""
+    resources = data.get("resources") if isinstance(data, dict) else None
+    core = resources.get("core") if isinstance(resources, dict) else None
+    if not isinstance(core, dict):
+        return None
+    left, limit = core.get("remaining"), core.get("limit")
+    if not all(isinstance(v, int) and not isinstance(v, bool) for v in (left, limit)):
+        return None
+    return f"{left}/{limit}"
 
 
 ADAPTER = GithubAdapter
