@@ -68,13 +68,15 @@ OSASCRIPT_LINES = (
 
 # Section 4: a click-through path is under /ui/ with no query and no fragment.
 _UI_PATH = re.compile(r"^/ui/[A-Za-z0-9/_.\-]*$")
-# A URL is cut at its first ? or # (HLTH-FR-34): one with a scheme, or a bare host name
-# followed by a path. The cut ends at white space, a closing parenthesis or a quote.
-_URL_TAIL = re.compile(
-    r"((?:\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s?#]*)"
-    r"|(?:\b(?:[A-Za-z0-9\-]+\.)+[A-Za-z]{2,}(?::\d+)?/[^\s?#]*))"
-    r"[?#][^\s)>\"']*"
+# A URL is cut at its first ? or # (HLTH-FR-34): a token with ``://``, or a bare host
+# name or address (``localhost``, ``a.b``) with an optional port and path. Each token is
+# matched from its start with possessive groups, so the cost is linear in the text.
+_TOKEN = re.compile(r"\S+")
+_BARE_HOST = re.compile(
+    r"(?:localhost|(?:[A-Za-z0-9\-]++\.)++[A-Za-z0-9\-]++)(?::\d++)?(?:/[^?#]*+)?"
 )
+_LEADING = "([<{\"'"
+_QUERY_END = ")>\"'"
 _LOOPBACK_NAMES = frozenset({"localhost"})
 
 # Unresolved items for the digest (5.8): states that are not a problem.
@@ -119,10 +121,12 @@ class SystemNotifier:
         try:
             return await asyncio.wait_for(proc.wait(), NOTIFIER_TIMEOUT_S)
         except TimeoutError:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-            await proc.wait()
             return -1
+        finally:
+            if proc.returncode is None:  # timed out or cancelled: never leave the child
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                await asyncio.shield(proc.wait())
 
 
 class WebhookPayload(BaseModel):
@@ -157,7 +161,23 @@ def safe_ui_path(path: str | None) -> str:
 
 def strip_url_queries(text: str) -> str:
     """Cut every URL in ``text`` at its first ``?`` or ``#`` (HLTH-FR-34)."""
-    return _URL_TAIL.sub(r"\1", text)
+    return _TOKEN.sub(_cut_token, text)
+
+
+def _cut_token(match: re.Match[str]) -> str:
+    token = match.group(0)
+    marks = [i for i in (token.find("?"), token.find("#")) if i > 0]
+    if not marks:
+        return token
+    cut = min(marks)
+    head = token[:cut]
+    if "://" not in head and not _BARE_HOST.fullmatch(head.lstrip(_LEADING)):
+        return token
+    rest = token[cut:]
+    end = next((i for i, c in enumerate(rest) if c in _QUERY_END), len(rest))
+    if end <= 1:
+        return token  # a bare "?" ends a sentence; there is no query to cut
+    return token[:cut] + rest[end:]
 
 
 def parse_quiet_hours(text: str) -> tuple[time, time] | None:
@@ -552,6 +572,7 @@ class NotifyService:
         until = self._clock.now() + timedelta(days=days)
         return await self._store.notification_snooze(notification_id, until)
 
+    # @spec HLTH-35
     async def banners(self) -> list[NotificationRow]:
         """Active, unacknowledged and unsnoozed notices, newest first. "Active" comes from
         ``active_keys`` (``HealthService.active_keys()``, 5.8); with no key source wired the

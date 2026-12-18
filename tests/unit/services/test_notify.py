@@ -7,6 +7,8 @@ from __future__ import annotations
 import asyncio
 import json
 import shlex
+import sys
+import time as time_module
 from collections.abc import AsyncIterator, Callable, Iterable
 from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
@@ -21,10 +23,12 @@ from research_mcp.platform.http import HttpClient
 from research_mcp.platform.redact import Redactor
 from research_mcp.platform.secrets import Secret, SecretRef
 from research_mcp.platform.stores import STATE_MIGRATIONS, Database, Migrator, StateStore
+from research_mcp.services import notify as notify_module
 from research_mcp.services.health_eval import HealthEvent
 from research_mcp.services.notify import (
     WEBHOOK_SOURCE,
     NotifyService,
+    SystemNotifier,
     in_quiet_hours,
     osascript_argv,
     parse_quiet_hours,
@@ -312,6 +316,17 @@ async def test_webhook_refused_or_failing_never_raises(store: StateStore) -> Non
     assert await store.notification_by_dedupe_key("k:failing") is not None
 
 
+async def test_system_notifier_runs_without_a_shell(monkeypatch: pytest.MonkeyPatch) -> None:
+    """@spec HLTH-32: the real notifier runs the argv as a list, reports the exit code, and
+    kills a child that outlives the timeout."""
+    runner = SystemNotifier()
+    assert await runner.run([sys.executable, "-c", "raise SystemExit(3)"]) == 3
+    assert await runner.run([sys.executable, "-c", "pass", "; exit 9"]) == 0
+    assert await runner.run(["/nonexistent/terminal-notifier"]) == 127
+    monkeypatch.setattr(notify_module, "NOTIFIER_TIMEOUT_S", 0.2)
+    assert await runner.run([sys.executable, "-c", "import time; time.sleep(30)"]) == -1
+
+
 # HLTH-33: quiet hours
 
 
@@ -442,6 +457,16 @@ async def test_text_has_no_secret_or_url_query(store: StateStore) -> None:
     )
     assert strip_url_queries("(at https://x.org/a?k=v).") == "(at https://x.org/a)."
     assert strip_url_queries("host.example.org:8080/p#frag") == "host.example.org:8080/p"
+    assert strip_url_queries("example.com?token=abc") == "example.com"
+    assert strip_url_queries("localhost:8765/ui/?t=1 and 127.0.0.1:8765/x?t=2") == (
+        "localhost:8765/ui/ and 127.0.0.1:8765/x"
+    )
+    assert strip_url_queries("Is it down? Yes. Really?") == "Is it down? Yes. Really?"
+    assert strip_url_queries('url="https://x.org/a?k=v"') == 'url="https://x.org/a"'
+    long_text = "a." * 20_000 + "?x=1"
+    started = time_module.perf_counter()
+    strip_url_queries(long_text)
+    assert time_module.perf_counter() - started < 1.0  # linear, not quadratic
 
 
 async def test_concurrent_duplicates_store_and_send_once(store: StateStore) -> None:
