@@ -1,0 +1,140 @@
+{
+  "result": {
+    "query": "Deep* Residual* Learning* for* Image* Recognition*",
+    "status": {
+      "@code": "200",
+      "text": "OK"
+    },
+    "time": {
+      "@unit": "msecs",
+      "text": "52.21"
+    },
+    "completions": {
+      "@total": "1",
+      "@computed": "1",
+      "@sent": "1",
+      "c": {
+        "@sc": "5",
+        "@dc": "5",
+        "@oc": "5",
+        "@id": "73530811",
+        "text": "recognition"
+      }
+    },
+    "hits": {
+      "@total": "5",
+      "@computed": "5",
+      "@sent": "3",
+      "@first": "0",
+      "hit": [
+        {
+          "@score": "6",
+          "@id": "2525274",
+          "info": {
+            "authors": {
+              "author": [
+                {
+                  "@pid": "221/9096",
+                  "text": "Radhia Ferjaoui"
+                },
+                {
+                  "@pid": "220/0481",
+                  "text": "Mohamed Ali Cherni"
+                },
+                {
+                  "@pid": "323/8597",
+                  "text": "Fathia Abidi"
+                },
+                {
+                  "@pid": "323/8580",
+                  "text": "Asma Zidi"
+                }
+              ]
+            },
+            "title": "Deep Residual Learning based on ResNet50 for COVID-19 Recognition in Lung CT Images.",
+            "venue": "CoDIT",
+            "pages": "407-412",
+            "year": "2022",
+            "type": "Conference and Workshop Papers",
+            "access": "closed",
+            "key": "conf/codit/FerjaouiCAZ22",
+            "doi": "10.1109/CODIT55151.2022.9804094",
+            "ee": "https://doi.org/10.1109/CoDIT55151.2022.9804094",
+            "url": "https://dblp.org/rec/conf/codit/FerjaouiCAZ22"
+          },
+          "url": "URL#2525274"
+        },
+        {
+          "@score": "6",
+          "@id": "4768199",
+          "info": {
+            "authors": {
+              "author": [
+                {
+                  "@pid": "54/3512-5",
+                  "text": "Abhishek Verma 0005"
+                },
+                {
+                  "@pid": "185/0806",
+                  "text": "Hussam Qassim"
+                },
+                {
+                  "@pid": "200/8246",
+                  "text": "David Feinzimer"
+                }
+              ]
+            },
+            "title": "Residual squeeze CNDS deep learning CNN model for very large scale places image recognition.",
+            "venue": "UEMCON",
+            "pages": "463-469",
+            "year": "2017",
+            "type": "Conference and Workshop Papers",
+            "access": "closed",
+            "key": "conf/uemcom/VermaQF17",
+            "doi": "10.1109/UEMCON.2017.8248975",
+            "ee": "https://doi.org/10.1109/UEMCON.2017.8248975",
+            "url": "https://dblp.org/rec/conf/uemcom/VermaQF17"
+          },
+          "url": "URL#4768199"
+        },
+        {
+          "@score": "6",
+          "@id": "4977328",
+          "info": {
+            "authors": {
+              "author": [
+                {
+                  "@pid": "34/7659",
+                  "text": "Kaiming He"
+                },
+                {
+                  "@pid": "95/3760-5",
+                  "text": "Xiangyu Zhang 0005"
+                },
+                {
+                  "@pid": "147/5182",
+                  "text": "Shaoqing Ren"
+                },
+                {
+                  "@pid": "68/4942-1",
+                  "text": "Jian Sun 0001"
+                }
+              ]
+            },
+            "title": "Deep Residual Learning for Image Recognition.",
+            "venue": "CVPR",
+            "pages": "770-778",
+            "year": "2016",
+            "type": "Conference and Workshop Papers",
+            "access": "closed",
+            "key": "conf/cvpr/HeZRS16",
+            "doi": "10.1109/CVPR.2016.90",
+            "ee": "https://doi.org/10.1109/CVPR.2016.90",
+            "url": "https://dblp.org/rec/conf/cvpr/HeZRS16"
+          },
+          "url": "URL#4977328"
+        }
+      ]
+    }
+  }
+}

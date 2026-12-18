@@ -1,0 +1,71 @@
+{
+  "total": 2,
+  "data": [
+    {
+      "lens_id": "016-415-367-427-662",
+      "jurisdiction": "US",
+      "doc_number": "10000001",
+      "kind": "B2",
+      "date_published": "2018-06-19",
+      "year_published": 2018,
+      "biblio": {
+        "invention_title": [
+          {
+            "text": "Electrode material for a lithium ion battery",
+            "lang": "en"
+          },
+          {
+            "text": "Elektrodenmaterial",
+            "lang": "de"
+          }
+        ],
+        "parties": {
+          "inventors": [
+            {
+              "sequence": 1,
+              "extracted_name": {
+                "value": "DOE JANE"
+              }
+            },
+            {
+              "sequence": 2,
+              "extracted_name": {
+                "value": "ROE RICHARD"
+              }
+            }
+          ],
+          "applicants": [
+            {
+              "extracted_name": {
+                "value": "EXAMPLE BATTERY CORP"
+              }
+            }
+          ]
+        }
+      },
+      "abstract": [
+        {
+          "text": "An electrode material for a lithium ion battery is described.",
+          "lang": "en"
+        }
+      ]
+    },
+    {
+      "lens_id": "100-200-300-400-500",
+      "jurisdiction": "EP",
+      "doc_number": "3000000",
+      "kind": "A1",
+      "date_published": "2016-03-23",
+      "biblio": {
+        "invention_title": [
+          {
+            "text": "Verfahren zur Herstellung einer Batterie",
+            "lang": "de"
+          }
+        ],
+        "parties": {}
+      }
+    }
+  ],
+  "results": 2
+}
