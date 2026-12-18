@@ -1,0 +1,54 @@
+{
+  "protocolSection": {
+    "identificationModule": {
+      "nctId": "NCT04280705",
+      "briefTitle": "Adaptive COVID-19 Treatment Trial (ACTT)",
+      "officialTitle": "Adaptive COVID-19 Treatment Trial (ACTT) (official)"
+    },
+    "statusModule": {
+      "overallStatus": "COMPLETED",
+      "startDateStruct": {
+        "date": "2020-02-21",
+        "type": "ACTUAL"
+      },
+      "studyFirstPostDateStruct": {
+        "date": "2020-02-21",
+        "type": "ACTUAL"
+      }
+    },
+    "sponsorCollaboratorsModule": {
+      "leadSponsor": {
+        "name": "National Institute of Allergy and Infectious Diseases (NIAID)",
+        "class": "NIH"
+      }
+    },
+    "descriptionModule": {
+      "briefSummary": "An adaptive, randomized, double-blind, placebo-controlled trial."
+    },
+    "designModule": {
+      "studyType": "INTERVENTIONAL",
+      "phases": [
+        "PHASE3"
+      ]
+    },
+    "contactsLocationsModule": {
+      "overallOfficials": [
+        {
+          "name": "Principal Investigator Name",
+          "affiliation": "Example Institute",
+          "role": "PRINCIPAL_INVESTIGATOR"
+        }
+      ]
+    },
+    "referencesModule": {
+      "references": [
+        {
+          "pmid": "32445440",
+          "type": "RESULT",
+          "citation": "Beigel JH, et al. Remdesivir for the Treatment of Covid-19. N Engl J Med. 2020."
+        }
+      ]
+    }
+  },
+  "hasResults": true
+}
