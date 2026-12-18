@@ -44,7 +44,7 @@ async def test_dblp_search_maps_hits(harness_for: Any, fixtures_of: Any) -> None
     harness = harness_for(source)
     harness.serve(fixtures_of(source)["search_ok"])
 
-    page = await harness.adapter.search(SearchRequest(query="resnet", limit=2, cursor="0"))
+    page = await harness.adapter.search(SearchRequest(query="resnet", limit=3, cursor="0"))
 
     request = harness.requests[0]
     assert request.method == "GET"
@@ -52,14 +52,17 @@ async def test_dblp_search_maps_hits(harness_for: Any, fixtures_of: Any) -> None
     assert dict(request.url.params) == {
         "q": "resnet",
         "format": "json",
-        "h": "2",
+        "h": "3",
         "f": "0",
         "app": f"research-mcp_{__version__}",
     }
     assert page.total == 5
-    assert page.next_cursor == "2"
+    assert page.next_cursor == "3"
 
-    first, second = page.records
+    keys = [record.provenance.upstream_id for record in page.records]
+    assert keys == ["conf/codit/FerjaouiCAZ22", "conf/uemcom/VermaQF17", "conf/cvpr/HeZRS16"]
+    assert [a.name for a in page.records[1].authors][0] == "Abhishek Verma"
+    first = page.records[2]
     assert first.ids == [
         Identifier("doi", "10.1109/cvpr.2016.90"),
         Identifier("url", normalize_url("https://dblp.org/rec/conf/cvpr/HeZRS16")),
@@ -79,11 +82,6 @@ async def test_dblp_search_maps_hits(harness_for: Any, fixtures_of: Any) -> None
     }
     assert (first.year, first.venue, first.work_type) == (2016, "CVPR", "article")
     assert first.provenance.upstream_id == "conf/cvpr/HeZRS16"
-
-    # A single author comes as an object, not a list.
-    assert [a.name for a in second.authors] == ["Michael Ley"]
-    assert second.extra["dblp_pids"] == ["00/1"]
-    assert second.ids[0] == Identifier("doi", "10.1007/3-540-45735-6_1")
 
 
 def test_dblp_record_without_doi_or_authors_and_with_venue_list() -> None:
@@ -118,13 +116,18 @@ def test_dblp_types_map_to_search_work_types(dblp_type: str, work_type: str) -> 
 
 
 async def test_dblp_last_page_has_no_cursor(harness_for: Any, fixtures_of: Any) -> None:
-    """@spec SRC-20: the page that reaches dblp's total has no next cursor."""
+    """@spec SRC-20: the page that reaches dblp's total has no next cursor; one author maps."""
     source = _registered()
     harness = harness_for(source)
     harness.serve(fixtures_of(source)["get_ok"])
     page = await harness.adapter.search(SearchRequest(query="dblp", limit=10))
     assert page.total == 1
     assert page.next_cursor is None
+    # A single author comes as an object, not a list.
+    (record,) = page.records
+    assert [a.name for a in record.authors] == ["Michael Ley"]
+    assert record.extra["dblp_pids"] == ["00/1"]
+    assert record.ids[0] == Identifier("doi", "10.1007/3-540-45735-6_1")
 
 
 async def test_dblp_probe_asks_for_one_hit(harness_for: Any, fixtures_of: Any) -> None:
