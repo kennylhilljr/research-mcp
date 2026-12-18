@@ -1,7 +1,8 @@
 """Cross-source search: selection, fan-out, merge, ranking and the combined cursor.
 
-LLD-search-v2 5.4. Search recording is an injected port whose default does nothing; M0
-writes no ``searches`` row (M0-plan-v4 section 2.2, row M0-13; SRCH-34 wires it in M1).
+LLD-search-v2 5.4; the ``web`` fallback chain and site sets: LLD-sources-v3 5.8 and 5.9.
+Search recording is an injected port whose default does nothing; M0 writes no
+``searches`` row (M0-plan-v4 section 2.2, row M0-13; SRCH-34 wires it in M1).
 """
 
 import hashlib
@@ -23,10 +24,11 @@ from research_mcp.core.models import (
     SearchRequest,
     Work,
 )
-from research_mcp.services.works import group, merge, run_sources
+from research_mcp.services.works import Answer, group, merge, run_sources
 from research_mcp.settings import Settings
 from research_mcp.sources.base import Capability, SourceAdapter
-from research_mcp.sources.registry import SourceRegistry
+from research_mcp.sources.registry import Selected, SourceRegistry
+from research_mcp.sources.sitequery import resolve_site_set
 
 RRF_K = 60
 MULTI_SOURCE_BOOST = 0.1
@@ -61,6 +63,9 @@ _WORK_TYPE_PREFIXES = (
 )
 # Filters no source or merged work can express yet; they are reported, not silently dropped.
 UNSUPPORTED_FILTERS = ("provider", "repository")
+# The warning prefix for a source that dropped site-set domains (LLD-sources-v3 5.8); the
+# ``search`` tool sets the envelope's ``truncated`` from it.
+SITE_SET_TRUNCATED = "site_set_truncated"
 
 RecordSearch = Callable[[SearchRequest, FederatedResult, int], Awaitable[None]]
 
@@ -137,9 +142,96 @@ def _binding(req: SearchRequest, explicit: list[str] | None, groups: Sequence[st
         "filters": req.filters.model_dump(mode="json"),
         "sources": explicit,
         "groups": list(groups),
+        "site_set": req.site_set,
     }
     body = json.dumps(scope, separators=(",", ":"), sort_keys=True).encode()
     return hashlib.sha256(body).hexdigest()[:32]
+
+
+def _triage(
+    selected: Sequence[Selected],
+    in_chain: set[str],
+    slots: dict[str, str | None] | None,
+    answered_before: str | None,
+) -> tuple[dict[str, SourceStatus], list[Selected]]:
+    """The statuses of sources that will not be called, and the non-chain sources to run.
+
+    A source out of the cursor is exhausted (``empty``), unless it is a chain source and
+    another one answered the chain on an earlier page (``not_needed``).
+    """
+    statuses: dict[str, SourceStatus] = {}
+    runnable: list[Selected] = []
+    for item in selected:
+        if item.skip is not None:
+            statuses[item.source] = item.skip
+        elif slots is not None and item.source not in slots:
+            passed_over = item.source in in_chain and answered_before not in (None, item.source)
+            statuses[item.source] = SourceStatus(
+                source=item.source, state="not_needed" if passed_over else "empty"
+            )
+        elif item.source not in in_chain:
+            runnable.append(item)
+    return statuses, runnable
+
+
+async def _run_chain(
+    links: Sequence[Selected],
+    call: Callable[[SourceAdapter], Awaitable[SearchPage]],
+    deadline: float,
+    answers: dict[str, Answer[SearchPage]],
+    failures: dict[str, SourceStatus],
+) -> list[str]:
+    """Run the ``web`` fallback chain one source at a time until one returns a record.
+
+    Fills ``answers``, and ``failures`` with the status of every link that has no answer:
+    its error, ``timeout`` when the deadline passed before it was reached (it is never
+    called), or ``not_needed`` after the answering link. Returns the answering source, if
+    any, as a one-item list (LLD-sources-v3 5.9).
+    """
+    for index, item in enumerate(links):
+        remaining = deadline - anyio.current_time()
+        if remaining <= 0:
+            for late in links[index:]:
+                failures[late.source] = SourceStatus(
+                    source=late.source,
+                    state="timeout",
+                    latency_ms=0,
+                    error_code=ErrorCode.UPSTREAM_TIMEOUT,
+                )
+            return []
+        found, failed = await run_sources([item], call, remaining)
+        failures.update(failed)
+        answer = found.get(item.source)
+        if answer is not None:
+            answers[item.source] = answer
+            if answer.value.records:
+                for later in links[index + 1 :]:
+                    failures[later.source] = SourceStatus(source=later.source, state="not_needed")
+                return [item.source]
+    return []
+
+
+def _warnings(
+    req: SearchRequest,
+    pages: Sequence[tuple[str, SearchPage]],
+    kept: Sequence[Work],
+    selected: Sequence[Selected],
+) -> list[str]:
+    warnings = filter_warnings(req.filters)
+    # A source whose whole page failed the filters is named, so an agent can tell
+    # "nothing matched" from "this source cannot express the filter" (for example
+    # Crossref reports no open access locations, so ``oa_only`` removes all of it).
+    surviving = {source for work in kept for source in work.found_in}
+    warnings += [
+        f"filter_excluded_all:{source}"
+        for source, answer in pages
+        if answer.records and source not in surviving
+    ]
+    warnings += [f"{SITE_SET_TRUNCATED}:{source}" for source, answer in pages if answer.truncated]
+    if req.site_set is not None and not any(item.adapter.spec.group == "web" for item in selected):
+        # [assumption] Only web sources restrict by site; say so rather than ignore it.
+        warnings.append("filter_not_applied:site_set")
+    return warnings
 
 
 class FederationService:
@@ -156,26 +248,50 @@ class FederationService:
         self._cursor_key = cursor_key
         self._record_search = record_search
 
-    def _slots(self, cursor: str | None, binding: str) -> dict[str, str | None] | None:
-        """Each pending source's own cursor; ``None`` on the first page.
+    def _slots(
+        self, cursor: str | None, binding: str
+    ) -> tuple[dict[str, str | None] | None, str | None]:
+        """Each pending source's own cursor (``None`` on the first page), and the ``web``
+        source that answered the fallback chain on an earlier page, if any.
 
         A source absent from the cursor is exhausted. One present with ``None`` failed or
         was skipped before it returned a page, so it starts again from its first page.
         """
         if cursor is None:
-            return None
+            return None, None
         payload = decode_cursor(cursor, self._cursor_key)
         slots = payload.get("s")
-        if payload.get("q") != binding or not isinstance(slots, dict):
+        answered = payload.get("w")
+        if (
+            payload.get("q") != binding
+            or not isinstance(slots, dict)
+            or not (answered is None or isinstance(answered, str))
+        ):
             raise ToolError(ErrorCode.INVALID_ARGUMENT, "Invalid cursor")
         own: dict[str, str | None] = {}
         for source, value in slots.items():
             if value is not None and not isinstance(value, str):
                 raise ToolError(ErrorCode.INVALID_ARGUMENT, "Invalid cursor")
             own[source] = value
-        return own
+        return own, answered
 
-    # @spec SRCH-1, SRCH-2, SRCH-3, SRCH-6, SRCH-7, SRCH-8, SRCH-37
+    def _chain(self, selected: Sequence[Selected]) -> list[Selected]:
+        """The selected ``web`` sources that run as a fallback chain, in ``web.order``.
+
+        Empty under strategy ``all``. A web source that ``web.order`` does not list is not
+        part of the chain and fans out with the other sources (LLD-sources-v3 7).
+        """
+        if self._settings.web.strategy != "fallback":
+            return []
+        order = {
+            item.source: index for index, item in enumerate(self._registry.web_chain("fallback"))
+        }
+        web = [
+            item for item in selected if item.adapter.spec.group == "web" and item.source in order
+        ]
+        return sorted(web, key=lambda item: order[item.source])
+
+    # @spec SRCH-1, SRCH-2, SRCH-3, SRCH-6, SRCH-7, SRCH-8, SRCH-37, SRC-30
     async def search(
         self,
         req: SearchRequest,
@@ -184,37 +300,61 @@ class FederationService:
         *,
         per_source_limit: int = 10,
     ) -> FederatedResult:
-        """One page of merged, ranked works with exactly one status per selected source."""
+        """One page of merged, ranked works with exactly one status per selected source.
+
+        ``req.site_set`` is resolved to its domains before any source is called, so an
+        unknown set is ``invalid_argument`` with no call (SRC-FR-22). Under
+        ``web.strategy = "fallback"`` the selected ``web`` sources run one at a time in
+        ``web.order`` while every other source fans out in parallel, all inside the one
+        deadline; the first web source with a record ends the chain and the rest report
+        ``not_needed``, so a page costs one paid query (LLD-sources-v3 5.9).
+        """
         started = anyio.current_time()
         federation = self._settings.federation
+        if req.site_set is not None:
+            domains = resolve_site_set(req.site_set, self._settings.site_sets)
+            req = req.model_copy(update={"site_domains": domains})
         explicit = None if sources == "auto" else list(sources)
         binding = _binding(req, explicit, groups)
-        slots = self._slots(req.cursor, binding)
+        slots, answered_before = self._slots(req.cursor, binding)
         selected = self._registry.select(groups or None, Capability.SEARCH, req.filters, explicit)
-        statuses: dict[str, SourceStatus] = {}
-        runnable = []
-        for item in selected:
-            if item.skip is not None:
-                statuses[item.source] = item.skip
-            elif slots is not None and item.source not in slots:
-                statuses[item.source] = SourceStatus(source=item.source, state="empty")
-            else:
-                runnable.append(item)
+        chain = self._chain(selected)
+        in_chain = {item.source for item in chain}
+        statuses, runnable = _triage(selected, in_chain, slots, answered_before)
+        links = [item for item in chain if item.source not in statuses]
 
         async def search(adapter: SourceAdapter) -> SearchPage:
             limit = min(per_source_limit, adapter.spec.max_page_size)
             cursor = None if slots is None else slots[adapter.spec.id]
             return await adapter.search(req.model_copy(update={"limit": limit, "cursor": cursor}))
 
-        answers, failures = await run_sources(runnable, search, federation.deadline_s)
+        deadline = anyio.current_time() + federation.deadline_s
+        answers: dict[str, Answer[SearchPage]] = {}
+        failures: dict[str, SourceStatus] = {}
+        answered: list[str] = []
+
+        async def fan_out() -> None:
+            found, failed = await run_sources(runnable, search, federation.deadline_s)
+            answers.update(found)
+            failures.update(failed)
+
+        async def run_chain() -> None:
+            answered.extend(await _run_chain(links, search, deadline, answers, failures))
+
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(fan_out)
+            tasks.start_soon(run_chain)
         statuses.update(failures)
+        winner = answered[0] if answered else None
         pages: list[tuple[str, SearchPage]] = []
         next_slots: dict[str, JsonValue] = {}
         for item in selected:
+            # Once a chain source answers, the next pages go to it alone (one paid query).
+            pending = winner is None or item.source not in in_chain or item.source == winner
             answer = answers.get(item.source)
             if answer is None:
                 # Failed or skipped: still pending, from the cursor it had. Exhausted stays out.
-                if slots is None or item.source in slots:
+                if pending and (slots is None or item.source in slots):
                     next_slots[item.source] = None if slots is None else slots[item.source]
                 continue
             count = len(answer.value.records)
@@ -225,37 +365,32 @@ class FederationService:
                 latency_ms=answer.latency_ms,
             )
             pages.append((item.source, answer.value))
-            if answer.value.next_cursor is not None:
+            if pending and answer.value.next_cursor is not None:
                 next_slots[item.source] = answer.value.next_cursor
         # Adapters push what they can upstream; every filter is enforced here on the merged
         # works, so a source that ignores a filter cannot leak non-matching results.
         ranked = rank(pages, fuzzy=federation.fuzzy_merge)
         kept = [work for work in ranked if matches(work, req.filters)]
-        works = kept[: req.limit]
-        warnings = filter_warnings(req.filters)
-        # A source whose whole page failed the filters is named, so an agent can tell
-        # "nothing matched" from "this source cannot express the filter" (for example
-        # Crossref reports no open access locations, so ``oa_only`` removes all of it).
-        surviving = {source for work in kept for source in work.found_in}
-        warnings += [
-            f"filter_excluded_all:{source}"
-            for source, answer in pages
-            if answer.records and source not in surviving
-        ]
         # [assumption] Only a source with more pages keeps the listing open, so a source
         # that keeps failing cannot hold a cursor open by itself.
         more = any(isinstance(value, str) for value in next_slots.values())
         result = FederatedResult(
-            works=works,
+            works=kept[: req.limit],
             statuses=[statuses[item.source] for item in selected],
-            warnings=warnings,
-            next_cursor=encode_cursor({"q": binding, "s": next_slots}, self._cursor_key)
+            warnings=_warnings(req, pages, kept, selected),
+            next_cursor=self._encode(binding, next_slots, winner or answered_before)
             if more
             else None,
         )
         if federation.record_searches:
             await self._record(req, result, int((anyio.current_time() - started) * 1000))
         return result
+
+    def _encode(self, binding: str, slots: dict[str, JsonValue], answered: str | None) -> str:
+        payload: dict[str, JsonValue] = {"q": binding, "s": slots}
+        if answered is not None:
+            payload["w"] = answered
+        return encode_cursor(payload, self._cursor_key)
 
     async def _record(self, req: SearchRequest, result: FederatedResult, latency_ms: int) -> None:
         try:

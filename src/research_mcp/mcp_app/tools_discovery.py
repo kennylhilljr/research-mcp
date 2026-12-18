@@ -19,6 +19,7 @@ from research_mcp.core.errors import ErrorCode, ToolError
 from research_mcp.core.ids import Identifier
 from research_mcp.core.models import Author, SearchFilters, SearchRequest, Work
 from research_mcp.mcp_app.server import Services, tool_boundary
+from research_mcp.services.federation import SITE_SET_TRUNCATED
 from research_mcp.sources.base import GROUPS
 from research_mcp.sources.registry import SourceView, unknown_group_message
 
@@ -46,6 +47,8 @@ WorkType = Literal[
 SourceId = Annotated[str, Field(min_length=1, max_length=64)]
 GroupName = Annotated[str, Field(min_length=1, max_length=32)]
 FilterText = Annotated[str, Field(min_length=1, max_length=200)]
+# Site-set names match ``[a-z0-9_]{1,40}`` (LLD-sources-v3 3.2); any other name is unknown.
+SiteSetName = Annotated[str, Field(min_length=1, max_length=40)]
 
 
 def read_only(open_world: bool) -> ToolAnnotations:
@@ -107,13 +110,14 @@ def register(mcp: "FastMCP", services: Services) -> None:
     """Register the M0 tools, each with all four annotations and ``@tool_boundary``."""
     boundary = tool_boundary(services)
 
-    # @spec SRCH-20, SRCH-22
+    # @spec SRCH-20, SRCH-22, SRC-30
     @mcp.tool(annotations=read_only(open_world=True))
     @boundary
     async def search(
         query: Annotated[str, Field(min_length=1, max_length=500)],
         sources: Literal["auto"] | Annotated[list[SourceId], Field(max_length=20)] = "auto",
         groups: Annotated[list[GroupName], Field(max_length=len(GROUPS))] = [],  # noqa: B006 - the SDK validates into a new list per call
+        site_set: SiteSetName | None = None,
         year_from: Annotated[int, Field(ge=1800, le=2100)] | None = None,
         year_to: Annotated[int, Field(ge=1800, le=2100)] | None = None,
         work_type: WorkType | None = None,
@@ -137,7 +141,9 @@ def register(mcp: "FastMCP", services: Services) -> None:
             )
         except ValidationError as exc:
             raise ToolError(ErrorCode.INVALID_ARGUMENT, "Invalid search filters") from exc
-        request = SearchRequest(query=query, filters=filters, limit=limit, cursor=cursor)
+        request = SearchRequest(
+            query=query, filters=filters, limit=limit, cursor=cursor, site_set=site_set
+        )
         result = await services.federation.search(
             request, sources, groups, per_source_limit=per_source_limit
         )
@@ -147,6 +153,8 @@ def register(mcp: "FastMCP", services: Services) -> None:
             source_status=result.statuses,
             warnings=result.warnings,
             next_cursor=result.next_cursor,
+            # A web source that dropped site-set domains truncates the answer (5.8).
+            truncated=any(w.startswith(f"{SITE_SET_TRUNCATED}:") for w in result.warnings),
         )
 
     # @spec SRCH-23, SEC-22
