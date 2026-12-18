@@ -1,0 +1,351 @@
+"""The credential service over the real HTTP client and adapters, with a mock upstream.
+
+GitHub's expiry header and ``/rate_limit`` reply update the credential (HLTH-21), and the
+metered web sources are validated through their free endpoints (HLTH-25). Every request
+goes to an ``httpx.MockTransport``; every secret is a fake made for these tests.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator, Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from research_mcp.core.models import CallRecord
+from research_mcp.platform.http import HttpClient
+from research_mcp.platform.secrets import FakeProvider, SecretCache, SecretRef
+from research_mcp.platform.stores import (
+    STATE_MIGRATIONS,
+    Database,
+    Migrator,
+    SourceHealthRow,
+    StateStore,
+)
+from research_mcp.services.credentials import (
+    GOOGLE_SIGNIN,
+    CredentialService,
+    github_rate_limit_quota,
+    metered_probe_due,
+    parse_expiry_header,
+    validation_kind,
+)
+from research_mcp.services.health_eval import HealthEvent
+from research_mcp.settings import Settings, SourceSettings
+from research_mcp.sources.base import SourceAdapter, SourceContext, SourceSpec
+from research_mcp.sources.registry import SourceRegistry
+from research_mcp.testing.clock import FakeClock, FakeSleeper
+
+NOW = datetime(2026, 10, 27, 12, tzinfo=UTC)
+MODULES = [
+    f"research_mcp.sources.{m}"
+    for m in ("github", "serpapi", "brave_search", "google_pse", "vertex_search")
+]
+# Generated for these tests; not real credentials.
+VALUES = {
+    "DAEMON_TOKEN": "daemon-test-token-5c1e",
+    "GITHUB_TOKEN": "ghp_testtoken0000000000000000000000a1b2",
+    "SERPAPI_API_KEY": "serp-test-key-9f8e7d",
+    "BRAVE_SEARCH_API_KEY": "brave-test-key-44aa",
+    "GOOGLE_DEVKNOWLEDGE_API_KEY": "AIzaTestKey000000000000000000000000",
+    "GOOGLE_SIGNIN": "ya29.test-access-token-0f3b9c",
+}
+VERTEX = {"instance_of": "vertex_search", "project": "demo-project", "engine_id": "docs-engine"}
+REPO = {"id": 1, "full_name": "octocat/Hello-World", "name": "Hello-World"}
+
+
+class OfflineSettings(Settings):
+    """Settings from keyword arguments only: no config file, no environment."""
+
+    @classmethod
+    def settings_customise_sources(
+        cls, settings_cls: Any, init_settings: Any, **rest: Any
+    ) -> tuple[Any, ...]:
+        return (init_settings,)
+
+
+class Sink:
+    def __init__(self) -> None:
+        self.records: list[CallRecord] = []
+
+    def record(self, call: CallRecord) -> None:
+        self.records.append(call)
+
+
+Handler = Callable[[httpx.Request], httpx.Response]
+
+
+class Upstream:
+    """Routes each request by host and path to a scripted reply and records it."""
+
+    def __init__(self) -> None:
+        self.routes: dict[tuple[str, str], Handler] = {}
+        self.requests: list[httpx.Request] = []
+
+    def on(self, host: str, path: str, handler: Handler) -> None:
+        self.routes[(host, path)] = handler
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        handler = self.routes.get((request.url.host, request.url.path))
+        return handler(request) if handler else httpx.Response(404, stream=WireBody(b"{}"))
+
+
+class WireBody(httpx.AsyncByteStream):
+    """A body that arrives unread, as from a network transport."""
+
+    def __init__(self, content: bytes) -> None:
+        self.content = content
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self.content
+
+    async def aclose(self) -> None:
+        return None
+
+
+def reply(body: Any, status: int = 200, headers: dict[str, str] | None = None) -> Handler:
+    return lambda request: httpx.Response(
+        status,
+        stream=WireBody(json.dumps(body).encode()),
+        headers={"content-type": "application/json", **(headers or {})},
+    )
+
+
+class Harness:
+    def __init__(self, store: StateStore) -> None:
+        self.clock = FakeClock(NOW)
+        self.settings = OfflineSettings(
+            sources={
+                "serpapi": SourceSettings(enabled=True),
+                "brave_search": SourceSettings(enabled=True),
+                "google_pse": SourceSettings(enabled=True, cx="0123456789abcdef0:test"),
+                "vertex_docs": SourceSettings(**VERTEX),
+            }
+        )
+        self.upstream = Upstream()
+        self.sink = Sink()
+        self.registry = SourceRegistry(
+            self.settings,
+            self._context,
+            has_credential=lambda n: True,
+            has_extra=lambda e: True,
+            clock=self.clock,
+            modules=MODULES,
+        )
+        names = {n for s in self.registry.all() if s.spec.auth for n in s.spec.auth.secrets}
+        by_source = {s.spec.id: s.spec.auth.secrets[0] for s in self.registry.all() if s.spec.auth}
+        refs = {n: SecretRef("keychain", n, f"research-mcp/{n}") for n in names}
+        refs["DAEMON_TOKEN"] = SecretRef.parse(self.settings.server.token)
+        self.provider = FakeProvider(VALUES)
+        self.cache = SecretCache(self.provider, refs, by_source)
+        self.cache.load()
+        self.http = HttpClient(
+            self.registry,
+            self.cache,
+            self.sink,
+            self.clock,
+            FakeSleeper(self.clock),
+            None,
+            transport=httpx.MockTransport(self.upstream),
+        )
+        self.events: list[HealthEvent] = []
+        self.store = store
+
+        async def reload() -> list[str]:
+            return self.cache.reload()
+
+        async def emit(event: HealthEvent) -> None:
+            self.events.append(event)
+
+        async def run_probes(sources: list[str]) -> None:
+            return None
+
+        self.service = CredentialService(
+            store,
+            self.cache,
+            self.provider,
+            self.registry,
+            self.clock,
+            self.settings,
+            reload,
+            emit,
+            run_probes,
+        )
+
+    def _context(self, spec: SourceSpec) -> SourceContext:
+        registered = self.registry.get(spec.id)
+        assert registered is not None
+        return SourceContext(
+            http=self.http,
+            mcp=None,
+            settings=registered.settings,
+            clock=self.clock,
+            contact_email=None,
+        )
+
+    def adapter(self, source: str) -> Any:
+        registered = self.registry.get(source)
+        assert registered is not None
+        adapter: SourceAdapter = registered.adapter_cls(
+            registered.spec, self._context(registered.spec)
+        )
+        return adapter
+
+    def spec(self, source: str) -> SourceSpec:
+        registered = self.registry.get(source)
+        assert registered is not None
+        return registered.spec
+
+
+@pytest.fixture
+async def store(tmp_path: Path) -> AsyncIterator[StateStore]:
+    db = Database(tmp_path / "state.db")
+    await db.open(Migrator(STATE_MIGRATIONS))
+    yield StateStore(db)
+    await db.close()
+
+
+async def test_github_expiry_header_and_rate_limit_update(store: StateStore) -> None:
+    """@spec HLTH-21: GitHub's expiry header on a call and the /rate_limit reply update
+    expires_at and the quota."""
+    h = Harness(store)
+    await h.service.sync()
+    await store.source_health_put(SourceHealthRow(source="github", state="ok", updated_at=NOW))
+    expiry = NOW + timedelta(days=13)
+    h.upstream.on(
+        "api.github.com",
+        "/repos/octocat/hello-world",
+        reply(REPO, headers={"github-authentication-token-expiration": "2026-11-09 12:00:00 UTC"}),
+    )
+    h.upstream.on(
+        "api.github.com",
+        "/rate_limit",
+        reply({"resources": {"core": {"limit": 5000, "remaining": 4200, "reset": 1}}}),
+    )
+    result = await h.adapter("github").probe()
+    assert result.ok
+    [record] = [r for r in h.sink.records if r.source == "github"]
+    # What HealthService.on_calls forwards (LLD-health-v3 5.3).
+    when = parse_expiry_header(record.cred_expires_at)
+    assert when == expiry
+    await h.service.on_expiry_header("GITHUB_TOKEN", when)
+    row = await store.credential_get("GITHUB_TOKEN")
+    assert row is not None and row.expires_at == expiry
+    view = h.service.evaluate("GITHUB_TOKEN")
+    assert (view.state, view.days_left) == ("expiring_soon", 13)
+    [event] = [e for e in h.events if e.kind == "credential_expiring"]
+    assert event.dedupe_key == "credential_expiring:GITHUB_TOKEN:2026-11-09:14"
+    assert event.severity == "warning"
+
+    # /rate_limit is free: the quota follows it, on the source row too.
+    payload = await h.http.get_json("https://api.github.com/rate_limit", source="github")
+    assert h.upstream.requests[-1].headers["authorization"].startswith("Bearer ")
+    quota = github_rate_limit_quota(payload)
+    assert quota == "4200/5000"
+    await h.service.on_quota("github", quota)
+    health = await store.source_health_get("github")
+    assert health is not None and health.quota_remaining == "4200/5000"
+    assert health.updated_at == NOW  # a quota reading is not a state change
+
+    # A renewed token moves the expiry; a low quota then shows once the expiry is far.
+    await h.service.on_expiry_header("GITHUB_TOKEN", NOW + timedelta(days=90))
+    await h.service.on_quota("github", "120/5000")
+    assert h.service.evaluate("GITHUB_TOKEN").state == "quota_low"
+    assert [e.dedupe_key for e in h.events if e.kind == "quota_low"] == [
+        "quota_low:github:20261027T120000Z"
+    ]
+
+
+def test_expiry_header_formats() -> None:
+    """@spec HLTH-21: the header's text forms parse to UTC; nonsense is ignored."""
+    assert parse_expiry_header("2026-11-09 12:00:00 UTC") == datetime(2026, 11, 9, 12, tzinfo=UTC)
+    assert parse_expiry_header("2026-11-09 07:00:00 -0500") == datetime(2026, 11, 9, 12, tzinfo=UTC)
+    assert parse_expiry_header("2026-11-09T12:00:00Z") == datetime(2026, 11, 9, 12, tzinfo=UTC)
+    assert parse_expiry_header("soon") is None
+    assert parse_expiry_header(None) is None
+    assert github_rate_limit_quota({"resources": {}}) is None
+    assert github_rate_limit_quota({"resources": {"core": {"limit": True, "remaining": 1}}}) is None
+
+
+async def test_metered_validation_uses_free_methods(store: StateStore) -> None:
+    """@spec HLTH-25: SerpAPI and Vertex validate through free endpoints (account.json,
+    engine metadata); Brave and Programmable Search probe at most once per 24 h."""
+    h = Harness(store)
+    await h.service.sync()
+    assert validation_kind(h.spec("serpapi")) == "free"
+    assert validation_kind(h.spec("vertex_docs")) == "free"
+    assert validation_kind(h.spec("brave_search")) == "metered"
+    assert validation_kind(h.spec("google_pse")) == "metered"
+
+    # SerpAPI: the account endpoint, never search.json; searches left set the quota.
+    h.upstream.on("serpapi.com", "/account.json", reply({"total_searches_left": 0}))
+    await h.service.on_probe("serpapi", await h.adapter("serpapi").probe())
+    assert [r.url.path for r in h.upstream.requests] == ["/account.json"]
+    assert h.service.evaluate("SERPAPI_API_KEY").state == "quota_low"
+    h.upstream.on("serpapi.com", "/account.json", reply({"error": "Invalid API key."}, 401))
+    await h.service.on_probe("serpapi", await h.adapter("serpapi").probe())
+    row = await store.credential_get("SERPAPI_API_KEY")
+    assert row is not None and (row.state, row.last_result) == ("invalid", "auth_failed")
+    h.upstream.on("serpapi.com", "/account.json", reply({"total_searches_left": 240}))
+    await h.service.on_probe("serpapi", await h.adapter("serpapi").probe())
+    row = await store.credential_get("SERPAPI_API_KEY")
+    assert row is not None and row.last_result == "ok" and row.last_validated_at is not None
+
+    # Vertex: GET the engine resource (no query cost) validates the sign-in.
+    engine = (
+        "/v1/projects/demo-project/locations/global/collections/default_collection"
+        "/engines/docs-engine"
+    )
+    name = engine.removeprefix("/v1/")
+    h.upstream.on("discoveryengine.googleapis.com", engine, reply({"name": name}))
+    result = await h.adapter("vertex_docs").probe()
+    assert result.ok and result.shape_ok
+    await h.service.on_probe("vertex_docs", result)
+    assert h.upstream.requests[-1].method == "GET"
+    assert h.upstream.requests[-1].url.path == engine
+    signin = await store.credential_get(GOOGLE_SIGNIN)
+    assert signin is not None and signin.last_result == "ok"
+    await h.service.on_auth_result(GOOGLE_SIGNIN, "PERMISSION_DENIED", ok=False)
+    signin = await store.credential_get(GOOGLE_SIGNIN)
+    assert signin is not None and (signin.state, signin.last_result) == (
+        "invalid",
+        "PERMISSION_DENIED",
+    )
+    searches = [r for r in h.upstream.requests if "search" in r.url.path.rsplit("/", 1)[-1]]
+    assert searches == []
+
+    # Metered probes run at most once per 24 hours; free ones at their cadence.
+    last = NOW - timedelta(hours=23)
+    for source in ("brave_search", "google_pse"):
+        assert not metered_probe_due(h.spec(source), last, NOW)
+        assert metered_probe_due(h.spec(source), NOW - timedelta(hours=24), NOW)
+        assert metered_probe_due(h.spec(source), None, NOW)
+    assert metered_probe_due(h.spec("serpapi"), last, NOW)
+
+
+async def test_brave_rate_limit_headers_update_quota(store: StateStore) -> None:
+    """@spec HLTH-25: Brave's rate-limit headers on a call update the quota."""
+    h = Harness(store)
+    await h.service.sync()
+    h.upstream.on(
+        "api.search.brave.com",
+        "/res/v1/web/search",
+        reply(
+            {"web": {"results": [{"url": "https://example.org/", "title": "t"}]}},
+            headers={"x-ratelimit-limit": "1, 2000", "x-ratelimit-remaining": "0, 150"},
+        ),
+    )
+    result = await h.adapter("brave_search").probe()
+    assert result.ok
+    [record] = [r for r in h.sink.records if r.source == "brave_search"]
+    assert record.rl_remaining == "0, 150/1, 2000"
+    await h.service.on_quota("brave_search", record.rl_remaining)
+    # 150 of the monthly 2000 left is 7.5%, below 10%.
+    assert h.service.evaluate("BRAVE_SEARCH_API_KEY").state == "quota_low"
+    await h.service.on_quota("brave_search", "0, 1500/1, 2000")
+    assert h.service.evaluate("BRAVE_SEARCH_API_KEY").state == "unknown_expiry"
