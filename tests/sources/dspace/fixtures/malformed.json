@@ -1,0 +1,21 @@
+{
+  "type": "discover",
+  "_embedded": {
+    "searchResult": {
+      "_embedded": {
+        "objects": [
+          {
+            "type": "discover",
+            "_embedded": {
+              "indexableObject": {
+                "uuid": "3baaa87a-d4dc-4175-b7eb-84ee679391fa",
+                "type": "item",
+                "metadata": "dc.title=broken"
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

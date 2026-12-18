@@ -1,0 +1,150 @@
+{
+  "id": null,
+  "scope": null,
+  "query": "%2210.5555%2Fconformance.1%22",
+  "appliedFilters": [],
+  "sort": {
+    "by": "score",
+    "order": "DESC"
+  },
+  "configuration": "default",
+  "type": "discover",
+  "_links": {
+    "self": {
+      "href": "https://dspace.invalid/server/api/discover/search/objects?query=%2210.5555%2Fconformance.1%22&dsoType=ITEM&page=0&size=20"
+    }
+  },
+  "_embedded": {
+    "searchResult": {
+      "_embedded": {
+        "objects": [
+          {
+            "hitHighlights": {},
+            "type": "discover",
+            "_links": {
+              "indexableObject": {
+                "href": "https://dspace.invalid/server/api/core/items/0f1e2d3c-4b5a-4968-8776-655443322110"
+              }
+            },
+            "_embedded": {
+              "indexableObject": {
+                "id": "0f1e2d3c-4b5a-4968-8776-655443322110",
+                "uuid": "0f1e2d3c-4b5a-4968-8776-655443322110",
+                "name": "Zero Trust Access Control for Research Networks",
+                "handle": "1721.1/123456",
+                "metadata": {
+                  "dc.contributor.author": [
+                    {
+                      "value": "Okafor, Ngozi",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ],
+                  "dc.date.issued": [
+                    {
+                      "value": "2021-11-30",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ],
+                  "dc.description.abstract": [
+                    {
+                      "value": "We study zero trust access control for research networks.",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ],
+                  "dc.identifier.doi": [
+                    {
+                      "value": "10.5555/conformance.1",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ],
+                  "dc.identifier.uri": [
+                    {
+                      "value": "https://hdl.handle.net/1721.1/123456",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ],
+                  "dc.relation.ispartof": [
+                    {
+                      "value": "Journal of Network Security",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ],
+                  "dc.title": [
+                    {
+                      "value": "Zero Trust Access Control for Research Networks",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ],
+                  "dc.type": [
+                    {
+                      "value": "Article",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ],
+                  "dspace.entity.type": [
+                    {
+                      "value": "Publication",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ]
+                },
+                "inArchive": true,
+                "discoverable": true,
+                "withdrawn": false,
+                "lastModified": "2024-01-02T13:26:21.804+00:00",
+                "entityType": "Publication",
+                "type": "item",
+                "_links": {
+                  "bundles": {
+                    "href": "https://dspace.invalid/server/api/core/items/0f1e2d3c-4b5a-4968-8776-655443322110/bundles"
+                  },
+                  "self": {
+                    "href": "https://dspace.invalid/server/api/core/items/0f1e2d3c-4b5a-4968-8776-655443322110"
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "_links": {
+        "self": {
+          "href": "https://dspace.invalid/server/api/discover/search/objects?query=%2210.5555%2Fconformance.1%22&dsoType=ITEM&page=0&size=20"
+        }
+      },
+      "page": {
+        "number": 0,
+        "size": 20,
+        "totalPages": 1,
+        "totalElements": 1
+      }
+    }
+  }
+}

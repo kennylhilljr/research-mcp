@@ -1,0 +1,313 @@
+{
+  "id": null,
+  "scope": null,
+  "query": "social%20security",
+  "appliedFilters": [],
+  "sort": {
+    "by": "score",
+    "order": "DESC"
+  },
+  "configuration": "default",
+  "type": "discover",
+  "_links": {
+    "self": {
+      "href": "https://dspace.invalid/server/api/discover/search/objects?query=social%20security&dsoType=ITEM&page=0&size=3"
+    }
+  },
+  "_embedded": {
+    "searchResult": {
+      "_embedded": {
+        "objects": [
+          {
+            "hitHighlights": {},
+            "type": "discover",
+            "_links": {
+              "indexableObject": {
+                "href": "https://dspace.invalid/server/api/core/items/3baaa87a-d4dc-4175-b7eb-84ee679391fa"
+              }
+            },
+            "_embedded": {
+              "indexableObject": {
+                "id": "3baaa87a-d4dc-4175-b7eb-84ee679391fa",
+                "uuid": "3baaa87a-d4dc-4175-b7eb-84ee679391fa",
+                "name": "The Equivalence of the Social Security’s Trust Fund Portfolio Allocation and Capital Income Tax Policy",
+                "handle": "20.500.14332/43842",
+                "metadata": {
+                  "dc.contributor.author": [
+                    {
+                      "value": "Smetters, Kent",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ],
+                  "dc.date.accessioned": [
+                    {
+                      "value": "2023-05-23T00:31:10Z",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ],
+                  "dc.date.issued": [
+                    {
+                      "value": "2001-07-01",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ],
+                  "dc.description.abstract": [
+                    {
+                      "value": "This paper proves that the stock-bond portfolio choice of the public social security trust fund is equivalent to the tax treatment of private capital income.",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ],
+                  "dc.identifier.uri": [
+                    {
+                      "value": "https://dspace.invalid/handle/20.500.14332/43842",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ],
+                  "dc.source.journal": [
+                    {
+                      "value": "Pension Research Council Working Papers",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ],
+                  "dc.title": [
+                    {
+                      "value": "The Equivalence of the Social Security’s Trust Fund Portfolio Allocation and Capital Income Tax Policy",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ],
+                  "dc.type": [
+                    {
+                      "value": "Working Paper",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ],
+                  "dspace.entity.type": [
+                    {
+                      "value": "Publication",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ]
+                },
+                "inArchive": true,
+                "discoverable": true,
+                "withdrawn": false,
+                "lastModified": "2024-01-02T13:26:21.804+00:00",
+                "entityType": "Publication",
+                "type": "item",
+                "_links": {
+                  "bundles": {
+                    "href": "https://dspace.invalid/server/api/core/items/3baaa87a-d4dc-4175-b7eb-84ee679391fa/bundles"
+                  },
+                  "self": {
+                    "href": "https://dspace.invalid/server/api/core/items/3baaa87a-d4dc-4175-b7eb-84ee679391fa"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "hitHighlights": {},
+            "type": "discover",
+            "_links": {
+              "indexableObject": {
+                "href": "https://dspace.invalid/server/api/core/items/9c0e7f4a-1b2d-4e5f-8a6b-7c8d9e0f1a2b"
+              }
+            },
+            "_embedded": {
+              "indexableObject": {
+                "id": "9c0e7f4a-1b2d-4e5f-8a6b-7c8d9e0f1a2b",
+                "uuid": "9c0e7f4a-1b2d-4e5f-8a6b-7c8d9e0f1a2b",
+                "name": "The Evolution of Business:   Cultivating Flourishing for Organizations",
+                "handle": "20.500.14332/38959",
+                "metadata": {
+                  "dc.contributor.author": [
+                    {
+                      "value": "Rivera, Ana",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    },
+                    {
+                      "value": "Chen, Wei",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 1
+                    }
+                  ],
+                  "dc.date.issued": [
+                    {
+                      "value": "2019-05",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ],
+                  "dc.identifier.doi": [
+                    {
+                      "value": "https://doi.org/10.1234/EXAMPLE.2019.81",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ],
+                  "dc.identifier.uri": [
+                    {
+                      "value": "https://dspace.invalid/handle/20.500.14332/38959",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ],
+                  "dc.title": [
+                    {
+                      "value": "The Evolution of Business:   Cultivating Flourishing for Organizations",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ],
+                  "dc.type": [
+                    {
+                      "value": "Dissertation/Thesis",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ],
+                  "dspace.entity.type": [
+                    {
+                      "value": "Publication",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ]
+                },
+                "inArchive": true,
+                "discoverable": true,
+                "withdrawn": false,
+                "lastModified": "2024-01-02T13:26:21.804+00:00",
+                "entityType": "Publication",
+                "type": "item",
+                "_links": {
+                  "bundles": {
+                    "href": "https://dspace.invalid/server/api/core/items/9c0e7f4a-1b2d-4e5f-8a6b-7c8d9e0f1a2b/bundles"
+                  },
+                  "self": {
+                    "href": "https://dspace.invalid/server/api/core/items/9c0e7f4a-1b2d-4e5f-8a6b-7c8d9e0f1a2b"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "hitHighlights": {},
+            "type": "discover",
+            "_links": {
+              "indexableObject": {
+                "href": "https://dspace.invalid/server/api/core/items/5d6e7f80-9a0b-4c1d-8e2f-3a4b5c6d7e8f"
+              }
+            },
+            "_embedded": {
+              "indexableObject": {
+                "id": "5d6e7f80-9a0b-4c1d-8e2f-3a4b5c6d7e8f",
+                "uuid": "5d6e7f80-9a0b-4c1d-8e2f-3a4b5c6d7e8f",
+                "name": "Smetters, Kent",
+                "handle": "20.500.14332/90001",
+                "metadata": {
+                  "person.familyName": [
+                    {
+                      "value": "Smetters",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ],
+                  "person.givenName": [
+                    {
+                      "value": "Kent",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ],
+                  "dc.title": [
+                    {
+                      "value": "Smetters, Kent",
+                      "language": null,
+                      "authority": null,
+                      "confidence": -1,
+                      "place": 0
+                    }
+                  ]
+                },
+                "inArchive": true,
+                "discoverable": true,
+                "withdrawn": false,
+                "lastModified": "2024-01-02T13:26:21.804+00:00",
+                "entityType": "Person",
+                "type": "item",
+                "_links": {
+                  "bundles": {
+                    "href": "https://dspace.invalid/server/api/core/items/5d6e7f80-9a0b-4c1d-8e2f-3a4b5c6d7e8f/bundles"
+                  },
+                  "self": {
+                    "href": "https://dspace.invalid/server/api/core/items/5d6e7f80-9a0b-4c1d-8e2f-3a4b5c6d7e8f"
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "_links": {
+        "self": {
+          "href": "https://dspace.invalid/server/api/discover/search/objects?query=social%20security&dsoType=ITEM&page=0&size=3"
+        }
+      },
+      "page": {
+        "number": 0,
+        "size": 3,
+        "totalPages": 542,
+        "totalElements": 1626
+      }
+    }
+  }
+}
