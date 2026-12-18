@@ -1,0 +1,9 @@
+{
+  "hits": {
+    "hits": [],
+    "total": 0
+  },
+  "links": {
+    "self": "https://zenodo.org/api/records?page=1&q=research&size=10"
+  }
+}

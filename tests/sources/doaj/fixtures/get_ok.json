@@ -1,0 +1,62 @@
+{
+  "total": 1,
+  "page": 1,
+  "pageSize": 1,
+  "timestamp": "2026-12-18T00:48:54Z",
+  "query": "open access",
+  "results": [
+    {
+      "id": "00112604e8994b1e9ffbb58d521aa4b2",
+      "created_date": "2026-07-28T17:11:40Z",
+      "last_updated": "2026-07-28T17:11:40Z",
+      "bibjson": {
+        "title": "Enhancing Psychiatry Training Using an Agentic AI Simulated Consultation Tool: Prospective Cohort Study",
+        "year": "2026",
+        "month": "7",
+        "abstract": "\n   Background: residents must demonstrate\n consultation skills. ",
+        "identifier": [
+          {
+            "id": "2369-3762",
+            "type": "eissn"
+          },
+          {
+            "id": "10.2196/88580",
+            "type": "doi"
+          }
+        ],
+        "author": [
+          {
+            "name": "Alice Rueda"
+          },
+          {
+            "name": "Niloy Roy",
+            "orcid_id": "http://orcid.org/0009-0009-3199-6983"
+          }
+        ],
+        "journal": {
+          "title": "JMIR Medical Education",
+          "publisher": "JMIR Publications",
+          "issns": [
+            "2369-3762"
+          ],
+          "license": [
+            {
+              "type": "CC BY"
+            }
+          ]
+        },
+        "keywords": [
+          "medical education",
+          "simulation"
+        ],
+        "link": [
+          {
+            "type": "fulltext",
+            "url": "https://mededu.jmir.org/2026/1/e88580",
+            "content_type": "HTML"
+          }
+        ]
+      }
+    }
+  ]
+}
