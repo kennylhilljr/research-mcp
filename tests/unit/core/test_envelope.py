@@ -23,7 +23,10 @@ def test_envelope():
 
 
 def test_source_states_budget_exhausted_and_not_needed():
-    """@spec PLAT-30: Source states include budget_exhausted and not_needed."""
+    """@spec PLAT-30: Source states include budget_exhausted and not_needed.
+
+    The retired skipped_budget state is absent from the schema and rejected on construction.
+    """
     budget_exhausted = ToolResult[list[str]](
         data=[], source_status=[SourceStatus(source="arxiv", state="budget_exhausted")]
     )
@@ -41,6 +44,10 @@ def test_source_states_budget_exhausted_and_not_needed():
     state_enum = source_status_schema["properties"]["state"]["enum"]
     assert "budget_exhausted" in state_enum
     assert "not_needed" in state_enum
+    assert "skipped_budget" not in state_enum
+
+    with pytest.raises(ValidationError):
+        SourceStatus(source="arxiv", state="skipped_budget")
 
 
 def test_errors():
