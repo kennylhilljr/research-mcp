@@ -1,7 +1,7 @@
 """``check_integrity``: retractions, corrections and expressions of concern (LLD-search-v4 5.10).
 
 The real ``crossref_updates`` and ``openalex`` adapters run against golden upstream bodies served
-by an in-memory HTTP port, so the whole path from a Crossref ``update-to`` entry (including a
+by an in-memory HTTP port, so the whole path from a Crossref ``updated-by`` entry (including a
 Retraction Watch record) and OpenAlex ``is_retracted`` to the reported status is checked.
 Nothing reaches the network.
 """
@@ -66,7 +66,7 @@ def _update(kind: str, doi: str, day: tuple[int, int, int], **extra: Any) -> dic
 def _crossref(doi: str, *updates: dict[str, Any]) -> dict[str, Any]:
     message: dict[str, Any] = {"DOI": doi, "title": ["A work"], "type": "journal-article"}
     if updates:
-        message["update-to"] = list(updates)
+        message["updated-by"] = list(updates)
     return {"status": "ok", "message-type": "work", "message": message}
 
 
@@ -83,8 +83,7 @@ def _openalex(doi: str, number: int, retracted: bool) -> dict[str, Any]:
 
 # Golden fixtures: the upstream bodies of each DOI, and the finding they must produce. The
 # Retraction Watch entries carry Crossref's "source": "retraction-watch" and a "record-id".
-# They sit in "update-to", the field the crossref_updates adapter reads today; a real article
-# lists its notices in "updated-by" (test_recorded_retraction_watch_response, issue #75).
+# They sit in "updated-by", where Crossref lists an article's notices (issue #75).
 RW = {"source": "retraction-watch", "record-id": 41723}
 GOLDEN: list[dict[str, Any]] = [
     {
@@ -578,10 +577,6 @@ RECORDED_CROSSREF: dict[str, Any] = {
 }
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="crossref_updates reads update-to, not updated-by (issue #75, M1-13 scope)",
-)
 async def test_recorded_retraction_watch_response() -> None:
     """@spec SRCH-33: a recorded Crossref response whose Retraction Watch records sit in
     updated-by is reported as retracted with both notices."""

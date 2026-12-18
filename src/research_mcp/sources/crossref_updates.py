@@ -2,8 +2,13 @@
 (LLD-sources-v3 5.1; PRD-sources-v5 SRC-20, catalog row 37; LLD-search-v3 5.10). Serves only
 ``Capability.UPDATES``, over the same ``works/{doi}`` endpoint as ``crossref.py``, mapped to
 the shared ``UpdateNotice`` model the integrity service reads (including the Retraction Watch
-records Crossref folds into ``update-to``), rather than the scholarly adapter's own ad hoc
-``CrossrefUpdate`` type.
+records Crossref folds in), rather than the scholarly adapter's own ad hoc ``CrossrefUpdate``
+type.
+
+Crossref links a work and its notices in both directions: the original article lists its
+notices in ``updated-by``, and each notice lists the article it amends in ``update-to``. This
+adapter reports the notices that amend the work it is asked about, so it reads ``updated-by``
+only; reading ``update-to`` would report a retraction notice as itself retracted (issue #75).
 """
 
 from __future__ import annotations
@@ -36,7 +41,7 @@ _HOST = "api.crossref.org"
 _WORKS_URL = f"https://{_HOST}/works"
 _PROBE_DOI = "10.1037/0003-066x.59.1.29"
 
-# Crossref's "update-to" entry "type" values that are an integrity notice, mapped to the
+# Crossref's "updated-by" entry "type" values that are an integrity notice, mapped to the
 # shared UpdateNotice.kind literal; a type outside this map (for example "new_version") is
 # not reported here [assumption: LLD-search-v3 5.10 names only retractions and corrections].
 _KIND_MAP: dict[str, Literal["retraction", "correction", "expression_of_concern"]] = {
@@ -102,7 +107,7 @@ def _notice(entry: Any, source_id: str) -> UpdateNotice | None:
 
 
 class CrossrefUpdatesAdapter:
-    """Translates Crossref's ``update-to`` field; it sleeps, retries and reads secrets never."""
+    """Translates Crossref's ``updated-by`` field; it sleeps, retries and reads secrets never."""
 
     def __init__(self, spec: SourceSpec, ctx: SourceContext) -> None:
         self.spec = spec
@@ -151,8 +156,17 @@ class CrossrefUpdatesAdapter:
         if data is None:
             return []
         message = data["message"]
-        notices = (_notice(entry, self.spec.id) for entry in message.get("update-to", []))
-        return [notice for notice in notices if notice is not None]
+        # Crossref sends "updated-by": null for a work with no notices, and may list the same
+        # notice twice (a publisher record and a Retraction Watch record); report it once.
+        notices: list[UpdateNotice] = []
+        seen: set[tuple[str, Identifier | None]] = set()
+        for entry in message.get("updated-by") or []:
+            notice = _notice(entry, self.spec.id)
+            if notice is None or (notice.kind, notice.related) in seen:
+                continue
+            seen.add((notice.kind, notice.related))
+            notices.append(notice)
+        return notices
 
     async def probe(self) -> ProbeResult:
         started: datetime = self.ctx.clock.now()
