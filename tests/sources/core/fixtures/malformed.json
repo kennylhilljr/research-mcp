@@ -1,0 +1,10 @@
+{
+  "totalHits": 1,
+  "limit": 10,
+  "offset": 0,
+  "results": [
+    {
+      "title": "A work without its id"
+    }
+  ]
+}

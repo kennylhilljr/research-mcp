@@ -1,0 +1,92 @@
+{
+  "data": [
+    {
+      "id": "10.5061/dryad.8515",
+      "type": "dois",
+      "attributes": {
+        "doi": "10.5061/DRYAD.8515",
+        "titles": [
+          {
+            "title": "Data from: Sharing detailed research data is associated with increased citation rate"
+          }
+        ],
+        "creators": [
+          {
+            "name": "Piwowar, Heather A.",
+            "nameType": "Personal",
+            "givenName": "Heather A.",
+            "familyName": "Piwowar",
+            "nameIdentifiers": [
+              {
+                "nameIdentifier": "https://orcid.org/0000-0003-1613-5981",
+                "nameIdentifierScheme": "ORCID",
+                "schemeUri": "https://orcid.org"
+              }
+            ]
+          },
+          {
+            "name": "Vision, Todd J.",
+            "nameType": "Personal",
+            "givenName": "Todd J.",
+            "familyName": "Vision",
+            "nameIdentifiers": []
+          }
+        ],
+        "publisher": "Dryad",
+        "publicationYear": 2013,
+        "types": {
+          "resourceTypeGeneral": "Dataset",
+          "resourceType": "Dataset"
+        },
+        "descriptions": [
+          {
+            "description": "Data underlying a study of the citation advantage of shared data.",
+            "descriptionType": "Abstract"
+          }
+        ],
+        "url": "https://datadryad.org/stash/dataset/doi:10.5061/dryad.8515"
+      }
+    },
+    {
+      "id": "10.5281/zenodo.1234567",
+      "type": "dois",
+      "attributes": {
+        "doi": "10.5281/zenodo.1234567",
+        "titles": [
+          {
+            "title": "research-tools: a toolkit   for reproducible analysis"
+          }
+        ],
+        "creators": [
+          {
+            "name": "Example Lab",
+            "nameType": "Organizational"
+          }
+        ],
+        "publisher": {
+          "name": "Zenodo"
+        },
+        "publicationYear": "2021",
+        "types": {
+          "resourceTypeGeneral": "Software"
+        },
+        "descriptions": [
+          {
+            "description": "Release notes.",
+            "descriptionType": "Other"
+          }
+        ],
+        "url": "https://zenodo.org/record/1234567"
+      }
+    }
+  ],
+  "meta": {
+    "total": 42,
+    "totalPages": 21,
+    "page": 1
+  },
+  "links": {
+    "self": "https://api.datacite.org/dois?query=research&page[number]=1&page[size]=2",
+    "next": "https://api.datacite.org/dois?query=research&page[number]=2&page[size]=2"
+  }
+}

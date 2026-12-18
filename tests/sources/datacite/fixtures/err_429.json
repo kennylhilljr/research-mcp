@@ -1,0 +1,15 @@
+{
+  "status": 429,
+  "headers": {
+    "Retry-After": "2",
+    "Content-Type": "application/json"
+  },
+  "body": {
+    "errors": [
+      {
+        "status": "429",
+        "title": "Too many requests"
+      }
+    ]
+  }
+}

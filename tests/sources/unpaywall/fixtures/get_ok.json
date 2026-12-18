@@ -1,0 +1,53 @@
+{
+  "doi": "10.7717/peerj.4375",
+  "doi_url": "https://doi.org/10.7717/peerj.4375",
+  "title": "The state of OA: a large-scale analysis of the prevalence and impact of open access articles",
+  "genre": "journal-article",
+  "is_oa": true,
+  "oa_status": "gold",
+  "journal_name": "PeerJ",
+  "published_date": "2018-02-13",
+  "year": 2018,
+  "z_authors": [
+    {
+      "given": "Heather",
+      "family": "Piwowar",
+      "ORCID": "http://orcid.org/0000-0003-1613-5981",
+      "sequence": "first"
+    },
+    {
+      "given": "Jason",
+      "family": "Priem",
+      "sequence": "additional"
+    }
+  ],
+  "best_oa_location": {
+    "url": "https://peerj.com/articles/4375.pdf",
+    "url_for_pdf": "https://peerj.com/articles/4375.pdf",
+    "url_for_landing_page": "https://doi.org/10.7717/peerj.4375",
+    "license": "cc-by",
+    "version": "publishedVersion",
+    "host_type": "publisher",
+    "is_best": true
+  },
+  "oa_locations": [
+    {
+      "url": "https://peerj.com/articles/4375.pdf",
+      "url_for_pdf": "https://peerj.com/articles/4375.pdf",
+      "url_for_landing_page": "https://doi.org/10.7717/peerj.4375",
+      "license": "cc-by",
+      "version": "publishedVersion",
+      "host_type": "publisher",
+      "is_best": true
+    },
+    {
+      "url": "https://europepmc.org/articles/pmc5815332",
+      "url_for_pdf": null,
+      "url_for_landing_page": "https://europepmc.org/articles/pmc5815332",
+      "license": null,
+      "version": "publishedVersion",
+      "host_type": "repository",
+      "is_best": false
+    }
+  ]
+}
