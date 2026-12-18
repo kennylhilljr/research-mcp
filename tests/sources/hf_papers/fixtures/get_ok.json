@@ -1,0 +1,20 @@
+{
+  "id": "2312.00752",
+  "authors": [
+    {
+      "_id": "656d3f168fb1ddf0d5549a5c",
+      "name": "Albert Gu",
+      "hidden": false
+    },
+    {
+      "_id": "656d3f168fb1ddf0d5549a5d",
+      "name": "Tri Dao",
+      "hidden": false
+    }
+  ],
+  "publishedAt": "2023-12-01T18:01:34.000Z",
+  "title": "Mamba: Linear-Time Sequence Modeling with Selective State Spaces",
+  "summary": "Foundation models, now powering most of the exciting applications in deep\nlearning, are almost universally based on the Transformer architecture and its\ncore attention module. Many subquadratic-time architectures such as linear\nattention, gated convolution and recurrent models, and structured state space\nmodels (SSMs) have been developed to address Transformers' computational\ninefficiency on long ...",
+  "upvotes": 152,
+  "githubRepo": "https://github.com/state-spaces/mamba"
+}

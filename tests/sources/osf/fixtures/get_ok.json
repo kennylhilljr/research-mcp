@@ -1,0 +1,129 @@
+{
+  "data": {
+    "id": "3ar8e_v5",
+    "type": "preprints",
+    "attributes": {
+      "date_created": "2026-12-03T13:03:53.467592",
+      "date_published": "2026-12-03T16:15:02.081296",
+      "doi": null,
+      "title": "Dissociable Effects of Sleep and Memory Suppression on Emotional Memory Processing",
+      "description": "The ability to retrieve memories of adverse events without fully reinstating their associated emotional charge is a hallmark of an adaptive memory system. This decoupling of emotional reactivity from episodic memory has been linked to two key processes: memory suppression during wakefulness and memory consolidation during sleep. Yet, the combined influences of wakeful suppression and ...",
+      "tags": [
+        "emotional memory",
+        "emotional reactivity",
+        "memory suppression",
+        "Sleep"
+      ],
+      "version": 5,
+      "is_latest_version": true
+    },
+    "relationships": {
+      "provider": {
+        "links": {
+          "related": {
+            "href": "https://api.osf.io/v2/providers/preprints/psyarxiv/",
+            "meta": {}
+          }
+        },
+        "data": {
+          "id": "psyarxiv",
+          "type": "preprint-providers"
+        }
+      },
+      "primary_file": {
+        "links": {
+          "related": {
+            "href": "https://api.osf.io/v2/files/6b1169ff89599cc717f01e2d/",
+            "meta": {}
+          }
+        },
+        "data": {
+          "id": "6b1169ff89599cc717f01e2d",
+          "type": "files"
+        }
+      }
+    },
+    "embeds": {
+      "bibliographic_contributors": {
+        "data": [
+          {
+            "id": "3ar8e_v5-zx8wj",
+            "type": "contributors",
+            "attributes": {
+              "index": 0,
+              "bibliographic": true,
+              "unregistered_contributor": null
+            },
+            "embeds": {
+              "users": {
+                "data": {
+                  "id": "zx8wj",
+                  "type": "users",
+                  "attributes": {
+                    "full_name": "Anna Klets",
+                    "given_name": "Anna",
+                    "family_name": "Klets"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "id": "3ar8e_v5-cewz2",
+            "type": "contributors",
+            "attributes": {
+              "index": 1,
+              "bibliographic": true,
+              "unregistered_contributor": null
+            },
+            "embeds": {
+              "users": {
+                "data": {
+                  "id": "cewz2",
+                  "type": "users",
+                  "attributes": {
+                    "full_name": "Marcus Harrington",
+                    "given_name": "Marcus",
+                    "family_name": "Harrington"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "id": "3ar8e_v5-unreg",
+            "type": "contributors",
+            "attributes": {
+              "index": 2,
+              "bibliographic": true,
+              "unregistered_contributor": "A. N. Other"
+            },
+            "embeds": {
+              "users": {
+                "errors": [
+                  {
+                    "detail": "Not found."
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "links": {
+          "meta": {
+            "total": 3
+          }
+        }
+      }
+    },
+    "links": {
+      "self": "https://api.osf.io/v2/preprints/3ar8e_v5/",
+      "html": "https://osf.io/preprints/psyarxiv/3ar8e_v5/",
+      "preprint_doi": "https://doi.org/10.31234/osf.io/3ar8e_v5",
+      "iri": "https://osf.io/3ar8e"
+    }
+  },
+  "meta": {
+    "version": "2.0"
+  }
+}

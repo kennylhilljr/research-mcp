@@ -1,0 +1,42 @@
+{
+  "messages": [
+    {
+      "status": "ok",
+      "category": "all"
+    }
+  ],
+  "collection": [
+    {
+      "title": "Isolation and characterization of SARS-CoV-2 from the first US COVID-19 patient",
+      "authors": "Harcourt, J.; Tamin, A.; Lu, X.; Kamili, S.",
+      "author_corresponding": "Natalie J. Thornburg",
+      "author_corresponding_institution": "Centers for Disease Control and Prevention",
+      "doi": "10.1101/2020.03.02.972935",
+      "date": "2020-03-03",
+      "version": "1",
+      "type": "new results",
+      "license": "cc0",
+      "category": "microbiology",
+      "jatsxml": "https://www.biorxiv.org/content/early/2020/03/03/2020.03.02.972935.source.xml",
+      "abstract": "The etiologic agent of the outbreak of pneumonia in Wuhan China was identified as severe acute respiratory syndrome associated coronavirus 2 (SARS-CoV-2) in January, 2020. The first US patient was diagnosed by the State of Washington and the US Centers for Disease Control and Prevention on January 20, 2020. We isolated virus from nasopharyngeal and oropharyngeal specimens, and characterized the ...",
+      "published": "NA",
+      "server": "bioRxiv"
+    },
+    {
+      "title": "Isolation and characterization of SARS-CoV-2 from the first US COVID-19 patient",
+      "authors": "Harcourt, J.; Tamin, A.; Lu, X.; Kamili, S.",
+      "author_corresponding": "Natalie J. Thornburg",
+      "author_corresponding_institution": "Centers for Disease Control and Prevention",
+      "doi": "10.1101/2020.03.02.972935",
+      "date": "2020-03-07",
+      "version": "2",
+      "type": "new results",
+      "license": "cc0",
+      "category": "microbiology",
+      "jatsxml": "https://www.biorxiv.org/content/early/2020/03/07/2020.03.02.972935.source.xml",
+      "abstract": "The etiologic agent of the outbreak of pneumonia in Wuhan China was identified as severe acute respiratory syndrome associated coronavirus 2 (SARS-CoV-2) in January, 2020. The first US patient was diagnosed by the State of Washington and the US Centers for Disease Control and Prevention on January 20, 2020. We isolated virus from nasopharyngeal and oropharyngeal specimens, and characterized the ...",
+      "published": "NA",
+      "server": "bioRxiv"
+    }
+  ]
+}

@@ -1,0 +1,80 @@
+{
+  "status": "ok",
+  "message-type": "work-list",
+  "message-version": "1.0.0",
+  "message": {
+    "facets": {},
+    "total-results": 10803,
+    "items": [
+      {
+        "DOI": "10.2139/ssrn.1153969",
+        "title": [
+          "Stochastic Processes in Finance and Behavioral Finance"
+        ],
+        "author": [
+          {
+            "ORCID": "https://orcid.org/0000-0003-4521-8890",
+            "authenticated-orcid": true,
+            "given": "Matjaz",
+            "family": "Steinbacher",
+            "sequence": "first"
+          }
+        ],
+        "issued": {
+          "date-parts": [
+            [
+              2008
+            ]
+          ]
+        },
+        "posted": {
+          "date-parts": [
+            [
+              2008
+            ]
+          ]
+        },
+        "abstract": "<jats:p>In the paper, we put the foundations for studying asset pricing and finance as a stochastic and behavioral process. In such process, preferences and psychology of agents represent the most important factor in the decision-making of people. Individuals have their own ways of acquiring the information they need, how to deal with them and how to make predictions and decisions. People usually ...",
+        "type": "posted-content",
+        "group-title": "SSRN"
+      },
+      {
+        "DOI": "10.2139/ssrn.3297121",
+        "title": [
+          "Behavioral Finance. Una introducción a los conceptos y aplicaciones (Behavioral Finance. An Introduction to Concepts and Applications)"
+        ],
+        "author": [
+          {
+            "ORCID": "https://orcid.org/0000-0002-5692-8911",
+            "authenticated-orcid": true,
+            "given": "Diego A.",
+            "family": "Agudelo",
+            "sequence": "first"
+          }
+        ],
+        "issued": {
+          "date-parts": [
+            [
+              2019
+            ]
+          ]
+        },
+        "posted": {
+          "date-parts": [
+            [
+              2019
+            ]
+          ]
+        },
+        "abstract": "<jats:p>&lt;p&gt;&lt;span&gt;Este artículo ofrece una introducción a &lt;i&gt;Behavioral Finance&lt;/i&gt;, dirigida a estudiantes y profesionales en Finanzas, que se enfoca en los sesgos cognitivos más frecuentes en decisiones financieras. Se parte de una revisión de los principales factores sicológicos que explican los sesgos cognitivos, y se explican los principales sesgos, incluyendo aquellos ...",
+        "type": "posted-content",
+        "group-title": "SSRN"
+      }
+    ],
+    "items-per-page": 2,
+    "query": {
+      "start-index": 0,
+      "search-terms": "behavioral finance"
+    }
+  }
+}

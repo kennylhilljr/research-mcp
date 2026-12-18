@@ -1,0 +1,69 @@
+[
+  {
+    "paper": {
+      "id": "2410.15959",
+      "authors": [
+        {
+          "_id": "675a520b5fefab8749491a8f",
+          "name": "Zhi Hou",
+          "hidden": false
+        },
+        {
+          "_id": "675a520b5fefab8749491a90",
+          "name": "Tianyi Zhang",
+          "hidden": false
+        },
+        {
+          "_id": "675a520b5fefab8749491a91",
+          "name": "Yuwen Xiong",
+          "hidden": false
+        },
+        {
+          "_id": "675a520b5fefab8749491a92",
+          "name": "Hengjun Pu",
+          "hidden": false
+        }
+      ],
+      "publishedAt": "2024-10-21T12:43:54.000Z",
+      "title": "Diffusion Transformer Policy",
+      "summary": "Recent large visual-language action models pretrained on diverse robot\ndatasets have demonstrated the potential for generalizing to new environments\nwith a few in-domain data. However, those approaches usually predict\ndiscretized or continuous actions by a small action head, which limits the\nability in handling diverse action spaces. In contrast, we model the continuous\naction with a large ...",
+      "upvotes": 0
+    },
+    "title": "Diffusion Transformer Policy",
+    "publishedAt": "2024-10-21T08:43:54.000Z"
+  },
+  {
+    "paper": {
+      "id": "2504.06803",
+      "authors": [
+        {
+          "_id": "6841439e9f977a0731fb7a95",
+          "name": "Wangbo Zhao",
+          "hidden": false
+        },
+        {
+          "_id": "6841439e9f977a0731fb7a96",
+          "name": "Yizeng Han",
+          "hidden": false
+        },
+        {
+          "_id": "6841439e9f977a0731fb7a97",
+          "name": "Jiasheng Tang",
+          "hidden": false
+        },
+        {
+          "_id": "6841439e9f977a0731fb7a98",
+          "name": "Kai Wang",
+          "hidden": false
+        }
+      ],
+      "publishedAt": "2025-04-09T11:48:37.000Z",
+      "title": "DyDiT++: Dynamic Diffusion Transformers for Efficient Visual Generation",
+      "summary": "Diffusion Transformer (DiT), an emerging diffusion model for visual\ngeneration, has demonstrated superior performance but suffers from substantial\ncomputational costs. Our investigations reveal that these costs primarily stem\nfrom the static inference paradigm, which inevitably introduces\nredundant computation in certain diffusion timesteps and spatial\nregions. To overcome this inefficiency, we ...",
+      "upvotes": 2,
+      "githubRepo": "https://github.com/alibaba-damo-academy/DyDiT"
+    },
+    "title": "DyDiT++: Dynamic Diffusion Transformers for Efficient Visual Generation",
+    "publishedAt": "2025-04-09T07:48:37.000Z"
+  }
+]

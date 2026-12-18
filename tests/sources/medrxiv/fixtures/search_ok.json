@@ -1,0 +1,90 @@
+{
+  "messages": [
+    {
+      "status": "ok",
+      "category": "all"
+    }
+  ],
+  "collection": [
+    {
+      "title": "Data-Based Analysis, Modelling and Forecasting of the novel Coronavirus (2019-nCoV) outbreak",
+      "authors": "Anastassopoulou, C.; Russo, L.; Tsakris, A.; Siettos, C.",
+      "author_corresponding": "Constantinos Siettos",
+      "author_corresponding_institution": "University of Naples Federico II",
+      "doi": "10.1101/2020.02.11.20022186",
+      "date": "2020-02-13",
+      "version": "1",
+      "type": "PUBLISHAHEADOFPRINT",
+      "license": "cc_by_nc_nd",
+      "category": "infectious diseases",
+      "jatsxml": "https://www.medrxiv.org/content/early/2020/02/13/2020.02.11.20022186.source.xml",
+      "abstract": "Since the first suspected case of coronavirus disease-2019 (COVID-19) on December 1st, 2019, in Wuhan, Hubei Province, China, a total of 40,235 confirmed cases and 909 deaths have been reported in China up to February 10, 2020, evoking fear locally and internationally. Here, based on the publicly available epidemiological data for Hubei, China from January 11 to February 10, 2020, we provide ...",
+      "published": "10.1371/journal.pone.0230405",
+      "server": "medRxiv"
+    },
+    {
+      "title": "Data-Based Analysis, Modelling and Forecasting of the novel Coronavirus (2019-nCoV) outbreak",
+      "authors": "Anastassopoulou, C.; Russo, L.; Tsakris, A.; Siettos, C.",
+      "author_corresponding": "Constantinos Siettos",
+      "author_corresponding_institution": "University of Naples Federico II",
+      "doi": "10.1101/2020.02.11.20022186",
+      "date": "2020-02-25",
+      "version": "2",
+      "type": "PUBLISHAHEADOFPRINT",
+      "license": "cc_by_nc_nd",
+      "category": "infectious diseases",
+      "jatsxml": "https://www.medrxiv.org/content/early/2020/02/25/2020.02.11.20022186.source.xml",
+      "abstract": "Since the first suspected case of coronavirus disease-2019 (COVID-19) on December 1st, 2019, in Wuhan, Hubei Province, China, a total of 40,235 confirmed cases and 909 deaths have been reported in China up to February 10, 2020, evoking fear locally and internationally. Here, based on the publicly available epidemiological data for Hubei, China from January 11 to February 10, 2020, we provide ...",
+      "published": "10.1371/journal.pone.0230405",
+      "server": "medRxiv"
+    },
+    {
+      "title": "Data-Based Analysis, Modelling and Forecasting of the COVID-19 outbreak",
+      "authors": "Anastassopoulou, C.; Russo, L.; Tsakris, A.; Siettos, C.",
+      "author_corresponding": "Constantinos Siettos",
+      "author_corresponding_institution": "University of Naples Federico II",
+      "doi": "10.1101/2020.02.11.20022186",
+      "date": "2020-03-03",
+      "version": "3",
+      "type": "PUBLISHAHEADOFPRINT",
+      "license": "cc_by_nc_nd",
+      "category": "infectious diseases",
+      "jatsxml": "https://www.medrxiv.org/content/early/2020/03/03/2020.02.11.20022186.source.xml",
+      "abstract": "Since the first suspected case of coronavirus disease-2019 (COVID-19) on December 1st, 2019, in Wuhan, Hubei Province, China, a total of 40,235 confirmed cases and 909 deaths have been reported in China up to February 10, 2020, evoking fear locally and internationally. Here, based on the publicly available epidemiological data for Hubei, China from January 11 to February 10, 2020, we provide ...",
+      "published": "10.1371/journal.pone.0230405",
+      "server": "medRxiv"
+    },
+    {
+      "title": "Data-Based Analysis, Modelling and Forecasting of the COVID-19 outbreak",
+      "authors": "Anastassopoulou, C.; Russo, L.; Tsakris, A.; Siettos, C.",
+      "author_corresponding": "Constantinos Siettos",
+      "author_corresponding_institution": "University of Naples Federico II",
+      "doi": "10.1101/2020.02.11.20022186",
+      "date": "2020-03-06",
+      "version": "4",
+      "type": "PUBLISHAHEADOFPRINT",
+      "license": "cc_by_nc_nd",
+      "category": "infectious diseases",
+      "jatsxml": "https://www.medrxiv.org/content/early/2020/03/06/2020.02.11.20022186.source.xml",
+      "abstract": "Since the first suspected case of coronavirus disease-2019 (COVID-19) on December 1st, 2019, in Wuhan, Hubei Province, China, a total of 40,235 confirmed cases and 909 deaths have been reported in China up to February 10, 2020, evoking fear locally and internationally. Here, based on the publicly available epidemiological data for Hubei, China from January 11 to February 10, 2020, we provide ...",
+      "published": "10.1371/journal.pone.0230405",
+      "server": "medRxiv"
+    },
+    {
+      "title": "Data-Based Analysis, Modelling and Forecasting of the COVID-19 outbreak",
+      "authors": "Anastassopoulou, C.; Russo, L.; Tsakris, A.; Siettos, C.",
+      "author_corresponding": "Constantinos Siettos",
+      "author_corresponding_institution": "University of Naples Federico II",
+      "doi": "10.1101/2020.02.11.20022186",
+      "date": "2020-03-12",
+      "version": "5",
+      "type": "PUBLISHAHEADOFPRINT",
+      "license": "cc_by_nc_nd",
+      "category": "infectious diseases",
+      "jatsxml": "https://www.medrxiv.org/content/early/2020/03/12/2020.02.11.20022186.source.xml",
+      "abstract": "Since the first suspected case of coronavirus disease-2019 (COVID-19) on December 1st, 2019, in Wuhan, Hubei Province, China, a total of 40,235 confirmed cases and 909 deaths have been reported in China up to February 10, 2020, evoking fear locally and internationally. Here, based on the publicly available epidemiological data for Hubei, China from January 11 to February 10, 2020, we provide ...",
+      "published": "10.1371/journal.pone.0230405",
+      "server": "medRxiv"
+    }
+  ]
+}
