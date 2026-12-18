@@ -3,22 +3,27 @@ row 29: "Crossref prefix 10.6028 plus CSRC pages").
 
 The generic conformance checks run in
 ``tests/sources/test_conformance.py::test_conformance_passes[nist]``. This file covers the
-prefix filter on search and get, the title and subtitle join, the JATS-free abstract and
-the NIST PDF as a full-text candidate.
+prefix filter on search and get, the title and subtitle join, the JATS-free abstract, the
+NIST PDF as a full-text candidate, and ``get`` of a CSRC publication page with its
+withdrawn and superseded status (pages trimmed from csrc.nist.gov under ``csrc/``).
 """
 
 from __future__ import annotations
 
 import json
+from datetime import date
+from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 
+from research_mcp.core.errors import ErrorCode, HttpError
 from research_mcp.core.ids import Identifier
 from research_mcp.core.models import SearchFilters, SearchRequest
 from research_mcp.settings import SourceSettings
 from research_mcp.sources.base import Capability
-from research_mcp.sources.nist import ADAPTER, NIST_PREFIX, SPEC
+from research_mcp.sources.nist import ADAPTER, NIST_PREFIX, SPEC, csrc_page
 from research_mcp.sources.registry import RegisteredSource
 
 
@@ -29,12 +34,13 @@ def _registered() -> RegisteredSource:
 
 
 def test_nist_spec() -> None:
-    """@spec SRC-20: nist is a free standards source over Crossref."""
+    """@spec SRC-20: nist is a free standards source over Crossref and CSRC pages."""
     assert SPEC.id == "nist"
     assert SPEC.group == "standards"
     assert SPEC.auth is None
     assert SPEC.capabilities == {Capability.SEARCH, Capability.GET, Capability.FULLTEXT}
-    assert SPEC.hosts == {"api.crossref.org"}
+    assert SPEC.hosts == {"api.crossref.org", "csrc.nist.gov"}
+    assert SPEC.id_schemes == {"doi", "url"}
     assert NIST_PREFIX == "10.6028"
 
 
@@ -106,3 +112,76 @@ async def test_nist_search_drops_items_outside_the_prefix(harness_for: Any) -> N
     )
     page = await harness.adapter.search(SearchRequest(query="x"))
     assert [record.title for record in page.records] == ["Kept"]
+
+
+CSRC = Path(__file__).parent / "csrc"
+
+
+def _serve_html(harness: Any, name: str) -> None:
+    body = (CSRC / name).read_bytes()
+    harness.respond = lambda request: httpx.Response(
+        200,
+        headers={"content-type": "text/html; charset=utf-8"},
+        stream=httpx.ByteStream(body),
+    )
+
+
+async def test_nist_get_reads_a_csrc_page(harness_for: Any) -> None:
+    """@spec SRC-20: get of a CSRC page maps its citation tags, DOI and PDF."""
+    harness = harness_for(_registered())
+    _serve_html(harness, "sp-800-207.html")
+    page = "https://csrc.nist.gov/pubs/sp/800/207/final"
+    record = await harness.adapter.get(Identifier("url", page))
+
+    assert str(harness.requests[0].url) == page
+    assert record is not None
+    assert record.ids == [Identifier("url", page), Identifier("doi", "10.6028/nist.sp.800-207")]
+    assert record.title == "Zero Trust Architecture"
+    assert record.authors[0].name == "Scott Rose"
+    assert record.published_at == date(2020, 8, 11)
+    assert record.abstract is not None and record.abstract.startswith("Zero trust")
+    assert record.extra["status"] == "final"
+    assert record.extra["report_number"] == "NIST Special Publication (SP) 800-207"
+    candidates = await harness.adapter.fulltext_candidates(record)
+    assert [c.location.url for c in candidates] == [
+        "https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-207.pdf"
+    ]
+
+
+async def test_nist_get_reports_a_withdrawn_csrc_page(harness_for: Any) -> None:
+    """@spec SRC-20: a withdrawn CSRC publication says so and names its successor."""
+    harness = harness_for(_registered())
+    _serve_html(harness, "sp-800-63-3.html")
+    record = await harness.adapter.get(
+        Identifier("url", "https://csrc.nist.gov/pubs/sp/800/63/3/final")
+    )
+
+    assert record is not None
+    assert record.extra["status"] == "withdrawn"
+    assert record.extra["superseded_by"] == ["https://csrc.nist.gov/pubs/sp/800/63/3/upd1/final"]
+    assert record.extra["supersedes"] == ["https://csrc.nist.gov/pubs/sp/800/63/2/final"]
+    # No DOI tag and no download link on this page.
+    assert [ident.scheme for ident in record.ids] == ["url"]
+    assert record.oa_locations == []
+
+
+async def test_nist_get_ignores_a_url_outside_csrc(harness_for: Any) -> None:
+    """@spec SRC-20: a url that is not a CSRC publication page is not asked for."""
+    harness = harness_for(_registered())
+    assert await harness.adapter.get(Identifier("url", "https://example.org/pubs/x")) is None
+    assert await harness.adapter.get(Identifier("url", "https://csrc.nist.gov/news")) is None
+    assert harness.requests == []
+    assert csrc_page(Identifier("url", "https://csrc.nist.gov/pubs/sp/800/207/final/")) == (
+        "https://csrc.nist.gov/pubs/sp/800/207/final"
+    )
+
+
+async def test_nist_csrc_page_without_a_title_is_upstream_error(harness_for: Any) -> None:
+    """@spec SRC-20: a CSRC page without citation tags is a malformed body, not a crash."""
+    harness = harness_for(_registered())
+    harness.respond = lambda request: httpx.Response(
+        200, headers={"content-type": "text/html"}, stream=httpx.ByteStream(b"<html></html>")
+    )
+    with pytest.raises(HttpError) as caught:
+        await harness.adapter.get(Identifier("url", "https://csrc.nist.gov/pubs/sp/800/1/final"))
+    assert caught.value.code is ErrorCode.UPSTREAM_ERROR
