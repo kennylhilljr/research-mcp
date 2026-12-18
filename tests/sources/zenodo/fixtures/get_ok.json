@@ -1,0 +1,66 @@
+{
+  "hits": {
+    "hits": [
+      {
+        "id": 7867357,
+        "recid": "7867357",
+        "doi": "10.5281/zenodo.7867357",
+        "conceptdoi": "10.5281/zenodo.7867356",
+        "metadata": {
+          "title": "Knowledge of Formative Assessment Practices of Teachers in Public Senior Secondary Schools",
+          "doi": "10.5281/zenodo.7867357",
+          "publication_date": "2023-04-26",
+          "description": "<p>This study assessed knowledge of formative<br>\nassessment practices &amp; outcomes.</p>",
+          "access_right": "open",
+          "creators": [
+            {
+              "name": "Osumah, Obaze Agbonluae",
+              "affiliation": null
+            },
+            {
+              "name": "Asekomhe, Theresa Ikhianotse",
+              "affiliation": null,
+              "orcid": "0000-0002-1825-0097"
+            }
+          ],
+          "keywords": [
+            "Formative Assessment"
+          ],
+          "resource_type": {
+            "title": "Journal article",
+            "type": "publication",
+            "subtype": "article"
+          },
+          "license": {
+            "id": "cc-by-4.0"
+          }
+        },
+        "links": {
+          "self": "https://zenodo.org/api/records/7867357",
+          "self_html": "https://zenodo.org/records/7867357"
+        },
+        "files": [
+          {
+            "key": "data.csv",
+            "size": 100,
+            "links": {
+              "self": "https://zenodo.org/api/records/7867357/files/data.csv/content"
+            }
+          },
+          {
+            "key": "article.pdf",
+            "size": 707233,
+            "links": {
+              "self": "https://zenodo.org/api/records/7867357/files/article.pdf/content"
+            }
+          }
+        ],
+        "status": "published"
+      }
+    ],
+    "total": 1
+  },
+  "links": {
+    "self": "https://zenodo.org/api/records?page=1&q=recid%3A7867357&size=1"
+  }
+}

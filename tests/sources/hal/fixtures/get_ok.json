@@ -1,0 +1,35 @@
+{
+  "response": {
+    "numFound": 1,
+    "start": 0,
+    "numFoundExact": true,
+    "docs": [
+      {
+        "halId_s": "hal-05119693",
+        "docType_s": "ART",
+        "title_s": [
+          "Formative Assessment in Kurikulum Merdeka for Ornamental Drawing Lessons in Secondary School"
+        ],
+        "authFullName_s": [
+          "Pangeran Paita Yunus",
+          "Fachri Ramadhan"
+        ],
+        "authLastName_s": [
+          "Yunus",
+          "Ramadhan"
+        ],
+        "producedDate_s": "2024-06-17",
+        "producedDateY_i": 2024,
+        "abstract_s": [
+          "This study aims to identify the form of formative assessment instruments used by teachers."
+        ],
+        "doiId_s": "10.9734/ajess/2024/v50i71459",
+        "uri_s": "https://hal.science/hal-05119693v1",
+        "journalTitle_s": "Asian Journal of Education and Social Studies",
+        "fileMain_s": "https://hal.science/hal-05119693/document",
+        "openAccess_bool": true,
+        "licence_s": "http://creativecommons.org/licenses/by/"
+      }
+    ]
+  }
+}

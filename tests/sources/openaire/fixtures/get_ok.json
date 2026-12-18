@@ -1,0 +1,70 @@
+{
+  "header": {
+    "numFound": 1,
+    "maxScore": 1.0,
+    "queryTime": 12,
+    "page": 1,
+    "pageSize": 1
+  },
+  "results": [
+    {
+      "id": "doi_dedup___::ef63a4a82fbdf8a9221a755d69842de0",
+      "type": "publication",
+      "mainTitle": "Handbook of  Formative Assessment",
+      "publicationDate": "2010-04-02",
+      "publisher": "Routledge",
+      "authors": [
+        {
+          "fullName": "Gregory J. Cizek",
+          "name": "Gregory",
+          "surname": "Cizek",
+          "rank": 2,
+          "pid": null
+        },
+        {
+          "fullName": "Heidi Andrade",
+          "name": "Heidi",
+          "surname": "Andrade",
+          "rank": 1,
+          "pid": null
+        }
+      ],
+      "descriptions": [
+        "Foundations, methods and practice of formative assessment."
+      ],
+      "pids": [
+        {
+          "scheme": "doi",
+          "value": "10.4324/9780203874851"
+        }
+      ],
+      "bestAccessRight": {
+        "code": "c_abf2",
+        "label": "OPEN",
+        "scheme": "http://vocabularies.coar-repositories.org/documentation/access_rights/"
+      },
+      "container": null,
+      "instances": [
+        {
+          "type": "Book",
+          "urls": [
+            "https://doi.org/10.4324/9780203874851"
+          ],
+          "accessRight": {
+            "label": "CLOSED"
+          }
+        },
+        {
+          "type": "Book",
+          "urls": [
+            "https://repository.example.edu/handle/123/456"
+          ],
+          "accessRight": {
+            "label": "OPEN"
+          },
+          "license": "CC BY"
+        }
+      ]
+    }
+  ]
+}
