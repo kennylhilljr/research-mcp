@@ -68,17 +68,18 @@ OSASCRIPT_LINES = (
 
 # Section 4: a click-through path is under /ui/ with no query and no fragment.
 _UI_PATH = re.compile(r"^/ui/[A-Za-z0-9/_.\-]*$")
-# A URL is cut at its first ? or # (HLTH-FR-34): one with a scheme (or ``mailto:``), or a
-# bare host name or address with an optional port and path, starting anywhere a host name
-# cannot continue (after ``=``, ``"``, ``(`` and so on). The query runs to the end of the
-# token; only a trailing run of closing marks and sentence punctuation is kept. Starts
-# are boundaries only, the groups are possessive and the path is bounded, so a long or
-# hostile text costs linear time.
-_URL_QUERY = re.compile(
-    r"(?<![A-Za-z0-9.\-])"
-    r"((?:[A-Za-z][A-Za-z0-9+.\-]*+://|mailto:)[^\s?#]{0,2048}+"
-    r"|(?:localhost|[A-Za-z0-9\-]++(?:\.[A-Za-z0-9\-]++)++\.?)(?::\d++)?(?:/[^\s?#]{0,2048}+)?)"
-    r"([?#]\S+)"
+# A URL is cut at its first ? or # (HLTH-FR-34). Each whitespace token is scanned once:
+# at each ? or #, the span since the previous mark is a URL when it holds ``://`` or
+# ``mailto:``, or ends in a bare host name or address (with an optional port and path)
+# that starts where a host name cannot continue (after ``=``, ``"``, ``(`` and so on).
+# The query then runs to the end of the token; only a trailing run of closing marks and
+# sentence punctuation is kept. Spans are disjoint and each host try stops at the first
+# character that is not a host character, so the cost is linear in the text.
+_TOKEN = re.compile(r"\S+")
+_MARK = re.compile(r"[?#]")
+_HOST_START = re.compile(r"(?<![A-Za-z0-9.\-])[A-Za-z0-9\-]")
+_BARE_URL = re.compile(
+    r"(?:localhost|[A-Za-z0-9\-]++(?:\.[A-Za-z0-9\-]++)++\.?)(?::\d++)?(?:/[^?#]*+)?"
 )
 _PAIRS = {"(": ")", "[": "]", "{": "}", "<": ">"}
 _TRAILING = re.compile(r"[)\]}>\"'.,;:!]*$")
@@ -166,15 +167,36 @@ def safe_ui_path(path: str | None) -> str:
 
 def strip_url_queries(text: str) -> str:
     """Cut every URL in ``text`` at its first ``?`` or ``#`` (HLTH-FR-34)."""
-    return _URL_QUERY.sub(_cut_query, text)
+    return _TOKEN.sub(_cut_token, text)
 
 
-def _cut_query(match: re.Match[str]) -> str:
-    query = match.group(2)
+def _is_url(span: str) -> bool:
+    if "://" in span or "mailto:" in span:
+        return True
+    for start in _HOST_START.finditer(span):
+        found = _BARE_URL.match(span, start.start())
+        if found is not None and found.end() == len(span):
+            return True
+    return False
+
+
+def _cut_token(match: re.Match[str]) -> str:
+    token = match.group(0)
+    begin = 0
+    for mark in _MARK.finditer(token):
+        at = mark.start()
+        if at > 0 and _is_url(token[begin:at]):
+            return token[:at] + _kept(token[at:])
+        begin = at + 1
+    return token
+
+
+def _kept(query: str) -> str:
+    """The trailing closers and punctuation of ``query`` that do not close a mark opened
+    inside it (``?k=[REDACTED])`` keeps only the ``)``)."""
     tail = _TRAILING.search(query)
-    if tail is None or tail.start() <= 1:
-        return match.group(1)
-    # A closing mark whose opener is inside the query (``?k=[REDACTED]``) goes with it.
+    if tail is None:
+        return ""
     opened = {c: query.count(o, 0, tail.start()) for o, c in _PAIRS.items()}
     kept = []
     for char in tail.group(0):
@@ -182,7 +204,7 @@ def _cut_query(match: re.Match[str]) -> str:
             opened[char] -= 1
         else:
             kept.append(char)
-    return match.group(1) + "".join(kept)
+    return "".join(kept)
 
 
 def parse_quiet_hours(text: str) -> tuple[time, time] | None:

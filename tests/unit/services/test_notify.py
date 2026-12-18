@@ -475,12 +475,18 @@ async def test_text_has_no_secret_or_url_query(store: StateStore) -> None:
         ("mailto:a@b.com?subject=x", "mailto:a@b.com"),
         ("example.com.?t=1", "example.com."),
         ("(https://x.org/a?k=[REDACTED])", "(https://x.org/a)"),
+        ("(see https://x.org/a?)", "(see https://x.org/a)"),
+        ("https://x.org/a#token=abc", "https://x.org/a"),
+        ("https://x.org/" + "a/" * 1100 + "?token=abc", "https://x.org/" + "a/" * 1100),
+        ("x.org/" + "a/" * 1100 + "?token=abc", "x.org/" + "a/" * 1100),
+        ("https://x.org/" + "a" * 2100 + "#token=abc", "https://x.org/" + "a" * 2100),
     ):
         assert strip_url_queries(leaky) == cut, leaky
-    started = time_module.perf_counter()
-    for long_text in ("a." * 20_000 + "?x=1", "x://," * 10_000 + "?x=1", "a,b" * 20_000):
+    hostile = ("a." * 50_000 + "?x=1", "a://" * 50_000 + "?x=1", "a,b?" * 50_000)
+    for long_text in hostile:
+        started = time_module.perf_counter()
         strip_url_queries(long_text)
-    assert time_module.perf_counter() - started < 1.0  # linear, not quadratic
+        assert time_module.perf_counter() - started < 1.0, long_text[:8]  # linear time
 
 
 async def test_concurrent_duplicates_store_and_send_once(store: StateStore) -> None:
