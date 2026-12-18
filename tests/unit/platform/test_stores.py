@@ -6,6 +6,7 @@ import asyncio
 import re
 import sqlite3
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -17,10 +18,14 @@ from research_mcp.platform.stores import (
     CACHE_MIGRATIONS,
     STATE_MIGRATIONS,
     CacheStore,
+    CallRollupRow,
+    CredentialRow,
     Database,
     JobRow,
     MigrationError,
     Migrator,
+    NotificationRow,
+    SearchRow,
     SourceHealthRow,
     StateStore,
 )
@@ -528,3 +533,397 @@ def test_naive_datetimes_are_rejected() -> None:
     """Stored times are UTC: a naive datetime is refused."""
     with pytest.raises(ValueError, match="timezone"):
         SourceHealthRow(source="arxiv", state="ok", updated_at=datetime(2026, 1, 1))
+
+
+# StateStore and CacheStore methods M1 adds (M1-31; LLD-health-v3 3, 5.3 to 5.8;
+# LLD-search-v3 3, 5.9 to 5.11)
+
+
+def m1_call(
+    source: str,
+    at: datetime,
+    *,
+    op: str = "search",
+    status: int | None = 200,
+    error_code: str | None = None,
+    latency_ms: int = 10,
+) -> CallRecord:
+    return call(source, 0).model_copy(
+        update={
+            "ts": at,
+            "op": op,
+            "status": status,
+            "error_code": error_code,
+            "latency_ms": latency_ms,
+        }
+    )
+
+
+async def record(store: StateStore, *calls: CallRecord) -> None:
+    for c in calls:
+        store.record_call(c)
+    await store.flush()
+
+
+def search_row(search_id: str) -> SearchRow:
+    return SearchRow(
+        search_id=search_id,
+        ts=T0,
+        query_hash="ab" * 32,
+        query_len=17,
+        sources_json='["arxiv", "crossref"]',
+        statuses_json='[{"source": "arxiv", "state": "ok"}]',
+        latency_ms=420,
+        filters_json='{"year_from": 2020}',
+    )
+
+
+def notification(notification_id: str, *, ts: datetime = T0, held: bool = False) -> NotificationRow:
+    return NotificationRow(
+        notification_id=notification_id,
+        ts=ts,
+        kind="source_down",
+        severity="critical",
+        subject="arXiv is down",
+        body="Five calls failed in 15 minutes.",
+        ui_path="/sources/arxiv",
+        channels_json=f'{{"held": {"true" if held else "false"}, "delivered": [], "failed": []}}',
+        dedupe_key=f"source_down:arxiv:{notification_id}",
+    )
+
+
+def credential(name: str, **fields: object) -> CredentialRow:
+    return CredentialRow.model_validate(
+        {
+            "name": name,
+            "service": f"research-mcp/{name}",
+            "required_by": '["github"]',
+            "state": "ok",
+            "updated_at": T0,
+            **fields,
+        }
+    )
+
+
+async def test_search_put_writes_one_row_without_query_text(state_db: Database) -> None:
+    """search_put stores the hash, length, sources, statuses, latency and filters; a repeated
+    search_id is refused rather than overwritten (LLD-search-v3 5.11)."""
+    store = StateStore(state_db)
+    row = search_row("01J00000000000000000000001")
+    await store.search_put(row)
+    assert await store.search_get(row.search_id) == row
+    assert await store.search_get("missing") is None
+    with pytest.raises(sqlite3.IntegrityError):
+        await store.search_put(row.model_copy(update={"query_len": 3}))
+    assert await store.search_get(row.search_id) == row
+    async with state_db.read() as conn:
+        cur = await conn.execute("SELECT filters_json FROM searches")
+        assert await cur.fetchall() == [('{"year_from": 2020}',)]
+    default = SearchRow.model_validate(
+        {**search_row("x").model_dump(exclude={"filters_json"}), "search_id": "y"}
+    )
+    assert default.filters_json == "{}"
+
+
+async def test_health_reads_of_calls(state_db: Database) -> None:
+    """The last N non-probe calls newest first, a time window, the last 2xx non-probe call and
+    the per-source count since a time (LLD-health-v3 5.4, 5.5; SRC-29)."""
+    store = StateStore(state_db)
+    at = [T0 + timedelta(minutes=m) for m in range(6)]
+    await record(
+        store,
+        m1_call("arxiv", at[0]),
+        m1_call("arxiv", at[1], status=500, error_code="upstream_5xx"),
+        m1_call("arxiv", at[2], op="probe"),
+        m1_call("arxiv", at[3], status=204),
+        m1_call("arxiv", at[4], status=429, error_code="rate_limited"),
+        m1_call("crossref", at[5]),
+        m1_call("crossref", at[0] - timedelta(days=1)),
+    )
+
+    recent = await store.calls_recent("arxiv", 3)
+    assert [c.ts for c in recent] == [at[4], at[3], at[1]]
+    assert all(c.op != "probe" for c in await store.calls_recent("arxiv"))
+    with_probes = await store.calls_recent("arxiv", 2, include_probes=True)
+    assert [c.ts for c in with_probes] == [at[4], at[3]]
+    assert [c.op for c in await store.calls_recent("arxiv", 5, include_probes=True)].count(
+        "probe"
+    ) == 1
+    with pytest.raises(ValueError, match="limit"):
+        await store.calls_recent("arxiv", 0)
+
+    window = await store.calls_window("arxiv", at[1], at[4])
+    assert [c.ts for c in window] == [at[3], at[1]]
+    assert [c.ts for c in await store.calls_window("arxiv", at[1], include_probes=True)] == [
+        at[4],
+        at[3],
+        at[2],
+        at[1],
+    ]
+    assert await store.calls_window("pubmed", T0) == []
+
+    last = await store.call_last_success("arxiv")
+    assert last is not None
+    assert (last.ts, last.status, last.op) == (at[3], 204, "search")
+    assert await store.call_last_success("arxiv", since=at[4]) is None
+    assert await store.call_last_success("pubmed") is None
+
+    assert await store.call_counts_since(T0) == {"arxiv": 5, "crossref": 1}
+    assert await store.call_counts_since(at[0] - timedelta(days=2)) == {"arxiv": 5, "crossref": 2}
+    assert await store.call_counts_since(at[5] + timedelta(seconds=1)) == {}
+
+
+async def test_call_rollups_and_pruning(state_db: Database) -> None:
+    """calls_unrolled lists the completed (hour, source) pairs without a rollup row;
+    call_rollup_put is INSERT OR REPLACE; prune_telemetry removes old calls only from rolled-up
+    hours and old rollups (LLD-health-v3 5.3; HLTH-FR-1)."""
+    store = StateStore(state_db)
+    h9, h10, h11 = (T0 + timedelta(hours=n) for n in range(3))
+    await record(
+        store,
+        m1_call("arxiv", h9 + timedelta(minutes=5)),
+        m1_call("arxiv", h9 + timedelta(minutes=59, seconds=59, microseconds=5)),
+        m1_call("crossref", h9 + timedelta(minutes=30)),
+        m1_call("arxiv", h10 + timedelta(minutes=1)),
+        m1_call("arxiv", h11 + timedelta(minutes=1)),
+    )
+    now = h11 + timedelta(minutes=5)
+    assert await store.calls_unrolled(now) == [(h9, "arxiv"), (h9, "crossref"), (h10, "arxiv")]
+
+    first = CallRollupRow(hour=h9, source="arxiv", calls=2, errors=0, p50_ms=10, p95_ms=10)
+    await store.call_rollup_put([first])
+    await store.call_rollup_put([first.model_copy(update={"calls": 3})])
+    assert await store.calls_unrolled(now) == [(h9, "crossref"), (h10, "arxiv")]
+    assert [r.calls for r in await store.call_rollup_list(h9)] == [3]
+    await store.call_rollup_put([])
+    with pytest.raises(ValueError, match="minute 0"):
+        await store.call_rollup_put([first.model_copy(update={"hour": h9 + timedelta(minutes=1)})])
+
+    old = CallRollupRow(hour=h9 - timedelta(days=400), source="arxiv", calls=1)
+    await store.call_rollup_put([old, CallRollupRow(hour=h10, source="arxiv", calls=1)])
+    assert [r.hour for r in await store.call_rollup_list(old.hour, h10)] == [old.hour, h9]
+    assert [r.hour for r in await store.call_rollup_list(h10, source="arxiv")] == [h10]
+    assert await store.call_rollup_list(h10, source="crossref") == []
+
+    # Every call before h11 is old enough; crossref's hour is not rolled up, so it stays.
+    pruned = await store.prune_telemetry(calls_before=h11, rollups_before=h9 - timedelta(days=1))
+    assert pruned == (3, 1)
+    assert await store.call_counts_since(h9 - timedelta(days=1)) == {"arxiv": 1, "crossref": 1}
+    assert [r.hour for r in await store.call_rollup_list(old.hour)] == [h9, h10]
+    assert await store.prune_telemetry(calls_before=h11, rollups_before=old.hour) == (0, 0)
+
+
+async def test_credentials_hold_metadata_only(state_db: Database) -> None:
+    """credential_put upserts one metadata row per name; the row type has no field that can
+    hold a credential value and refuses unknown fields (LLD-health-v3 5.7; HLTH-43)."""
+    store = StateStore(state_db)
+    gh = credential("GITHUB_TOKEN", fingerprint="0a1b2c3d", expires_at=T0 + timedelta(days=30))
+    await store.credential_put(gh)
+    adc = credential("GOOGLE_SIGNIN", service="gcloud_adc", account="owner@example.com")
+    await store.credential_put(adc)
+    assert await store.credential_get("GITHUB_TOKEN") == gh
+    assert [c.name for c in await store.credential_list()] == ["GITHUB_TOKEN", "GOOGLE_SIGNIN"]
+    assert await store.credential_get("missing") is None
+
+    later = T0 + timedelta(hours=1)
+    updated = await store.credential_update(
+        "GITHUB_TOKEN", state="invalid", last_result="auth_failed", updated_at=later
+    )
+    assert (updated.state, updated.last_result, updated.updated_at) == (
+        "invalid",
+        "auth_failed",
+        later,
+    )
+    assert await store.credential_get("GITHUB_TOKEN") == updated
+    await store.credential_put(gh)
+    assert await store.credential_get("GITHUB_TOKEN") == gh
+
+    with pytest.raises(ValueError, match="value"):
+        await store.credential_update("GITHUB_TOKEN", value="ghp_secret")
+    with pytest.raises(ValueError, match="name"):
+        await store.credential_update("GITHUB_TOKEN", name="OTHER")
+    with pytest.raises(KeyError):
+        await store.credential_update("missing", state="ok")
+    with pytest.raises(ValueError, match="value"):
+        credential("X", value="ghp_secret")
+    assert not {"value", "secret", "token", "password"} & set(CredentialRow.columns())
+
+
+async def test_notifications_acknowledge_and_snooze(state_db: Database) -> None:
+    """Notifications are stored once per id, found by dedupe key, listed by time and held
+    flag, and carry their acknowledged and snoozed state (LLD-health-v3 5.8; HLTH-FR-35)."""
+    store = StateStore(state_db)
+    first = notification("n1")
+    held = notification("n2", ts=T0 + timedelta(minutes=1), held=True)
+    await store.notification_put(first)
+    await store.notification_put(held)
+    with pytest.raises(sqlite3.IntegrityError):
+        await store.notification_put(first)
+
+    assert await store.notification_get("n1") == first
+    assert await store.notification_get("missing") is None
+    assert await store.notification_by_dedupe_key(first.dedupe_key) == first
+    assert await store.notification_by_dedupe_key("nope") is None
+    assert [n.notification_id for n in await store.notification_list()] == ["n1", "n2"]
+    assert [n.notification_id for n in await store.notification_list(held=True)] == ["n2"]
+    assert [n.notification_id for n in await store.notification_list(held=False)] == ["n1"]
+    since = await store.notification_list(T0 + timedelta(seconds=1))
+    assert [n.notification_id for n in since] == ["n2"]
+
+    ack = await store.notification_acknowledge("n1", T0 + timedelta(hours=1))
+    assert ack.acknowledged_at == T0 + timedelta(hours=1)
+    snoozed = await store.notification_snooze("n2", T0 + timedelta(days=3))
+    assert snoozed.snoozed_until == T0 + timedelta(days=3)
+    released = await store.notification_update(
+        "n2", channels_json='{"held": false, "delivered": ["macos"], "failed": []}'
+    )
+    assert released.snoozed_until == T0 + timedelta(days=3)
+    assert await store.notification_get("n2") == released
+    assert [n.notification_id for n in await store.notification_list(held=True)] == []
+    with pytest.raises(KeyError):
+        await store.notification_acknowledge("missing", T0)
+    with pytest.raises(ValueError, match="dedupe"):
+        await store.notification_update("n1", dedupe_key_x="x")
+    with pytest.raises(ValueError, match="notification_id"):
+        await store.notification_update("n1", notification_id="n9")
+
+
+async def insert_work(conn: aiosqlite.Connection, work_id: str, *, status: str = "unknown") -> None:
+    await conn.execute(
+        "INSERT INTO works (work_id, work_type, title, title_key, csl_json, integrity_status,"
+        " created_at, updated_at) VALUES (?, 'article', 'T', 't', ?, ?, ?, ?)",
+        (work_id, f'{{"id": "{work_id}"}}', status, T0.isoformat(), T0.isoformat()),
+    )
+
+
+async def test_cache_works_are_empty_in_m1(cache_db: Database) -> None:
+    """With an empty cache (M1 creates no works rows) cite and integrity find nothing and
+    write nothing (M1-31 clarification)."""
+    store = CacheStore(cache_db)
+    assert await store.work_get("w1") is None
+    assert await store.work_by_identifier("doi", "10.1/x") is None
+    assert await store.work_integrity_set("w1", "retracted", T0) is None
+    assert await store.cached_work_ids() == []
+    async with cache_db.read() as conn:
+        cur = await conn.execute("SELECT count(*) FROM works")
+        assert await cur.fetchone() == (0,)
+
+
+async def test_cache_works_cite_and_integrity_columns(cache_db: Database) -> None:
+    """A work's csl_json is read by work id or identifier; integrity_status and
+    integrity_checked_at are written and the previous status returned; cached works are listed
+    in resumable pages (LLD-search-v3 5.9, 5.10)."""
+    async with cache_db.write() as conn:
+        for work_id in ("w1", "w2", "w3", "w4"):
+            await insert_work(conn, work_id)
+        await conn.execute(
+            "INSERT INTO identifiers VALUES ('doi', '10.1/x', 'DOI:10.1/X', 'w1', 'crossref', ?)",
+            (T0.isoformat(),),
+        )
+        await insert_document(conn, "d1", state="cached", work_id="w1")
+        await insert_document(conn, "d1b", state="pinned", work_id="w1")
+        await insert_document(
+            conn, "d3", state="archived", work_id="w3", archive_path="/a/2026/w3.pdf"
+        )
+        await insert_document(
+            conn, "d4", state="discarded", work_id="w4", discarded_at=T0.isoformat()
+        )
+    store = CacheStore(cache_db)
+
+    by_id = await store.work_get("w1")
+    assert by_id is not None
+    assert (by_id.csl_json, by_id.integrity_status, by_id.integrity_checked_at) == (
+        '{"id": "w1"}',
+        "unknown",
+        None,
+    )
+    assert await store.work_by_identifier("doi", "10.1/x") == by_id
+    assert await store.work_by_identifier("doi", "10.1/y") is None
+    assert await store.work_by_identifier("arxiv", "10.1/x") is None
+
+    assert await store.work_integrity_set("w1", "retracted", T0) == "unknown"
+    assert await store.work_integrity_set("w1", "retracted", T0 + timedelta(days=1)) == "retracted"
+    checked = await store.work_get("w1")
+    assert checked is not None
+    assert (checked.integrity_status, checked.integrity_checked_at) == (
+        "retracted",
+        T0 + timedelta(days=1),
+    )
+    async with cache_db.read() as conn:
+        cur = await conn.execute("SELECT csl_json, updated_at FROM works WHERE work_id = 'w1'")
+        assert await cur.fetchone() == ('{"id": "w1"}', T0.isoformat())
+
+    assert await store.cached_work_ids() == ["w1", "w3"]
+    assert await store.cached_work_ids(limit=1) == ["w1"]
+    assert await store.cached_work_ids(after="w1", limit=1) == ["w3"]
+    assert await store.cached_work_ids(after="w3") == []
+    with pytest.raises(ValueError, match="limit"):
+        await store.cached_work_ids(limit=0)
+
+
+async def test_m1_store_writes_are_serialized(state_db: Database) -> None:
+    """@spec PLAT-52: the M1 StateStore writes go through the one serialized writer, so many
+    concurrent writes all land and no two transactions overlap."""
+    store = StateStore(state_db)
+    active = 0
+    peak = 0
+    write = state_db.write
+
+    @asynccontextmanager
+    async def watched() -> AsyncIterator[aiosqlite.Connection]:
+        nonlocal active, peak
+        async with write() as conn:
+            active += 1
+            peak = max(peak, active)
+            try:
+                await asyncio.sleep(0)
+                yield conn
+            finally:
+                active -= 1
+
+    state_db.write = watched  # type: ignore[method-assign]
+    try:
+        await asyncio.gather(
+            *(store.search_put(search_row(f"s{i}")) for i in range(10)),
+            *(store.notification_put(notification(f"n{i}")) for i in range(10)),
+            *(store.credential_put(credential(f"C{i}")) for i in range(10)),
+            *(
+                store.call_rollup_put([CallRollupRow(hour=T0, source=f"src{i}", calls=i)])
+                for i in range(10)
+            ),
+        )
+    finally:
+        del state_db.write
+    assert peak == 1
+    async with state_db.read() as conn:
+        for table in ("searches", "notifications", "credentials", "call_rollups"):
+            cur = await conn.execute(f"SELECT count(*) FROM {table}")  # noqa: S608 (constants)
+            assert await cur.fetchone() == (10,), table
+
+
+async def test_m1_store_failed_write_rolls_back(state_db: Database) -> None:
+    """@spec PLAT-52: a failing M1 store write rolls its whole transaction back."""
+    store = StateStore(state_db)
+    rows = [
+        CallRollupRow(hour=T0, source="arxiv", calls=1),
+        CallRollupRow(hour=T0, source="crossref", calls=1),
+    ]
+
+    class Boom(Exception):
+        pass
+
+    original = state_db.write
+
+    @asynccontextmanager
+    async def failing() -> AsyncIterator[aiosqlite.Connection]:
+        async with original() as conn:
+            yield conn
+            raise Boom
+
+    state_db.write = failing  # type: ignore[method-assign]
+    try:
+        with pytest.raises(Boom):
+            await store.call_rollup_put(rows)
+    finally:
+        del state_db.write
+    assert await store.call_rollup_list(T0 - timedelta(days=1)) == []

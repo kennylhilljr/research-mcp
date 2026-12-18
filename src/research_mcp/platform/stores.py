@@ -320,6 +320,77 @@ class OutboxRow(_Row):
     payload_json: str
 
 
+class SearchRow(_Row):
+    """A row of ``state.db.searches`` (LLD-search-v3 3, 5.11). It holds no query text."""
+
+    search_id: str
+    ts: datetime
+    query_hash: str
+    query_len: int
+    sources_json: str
+    statuses_json: str
+    latency_ms: int | None = None
+    filters_json: str = "{}"
+
+
+class CallRollupRow(_Row):
+    """A row of ``state.db.call_rollups``: one source in one completed hour (LLD-health-v3 5.3)."""
+
+    hour: datetime
+    source: str
+    calls: int | None = None
+    errors: int | None = None
+    p50_ms: int | None = None
+    p95_ms: int | None = None
+
+
+class CredentialRow(_Row):
+    """A row of ``state.db.credentials``: metadata only, with no field that can hold a value
+    (LLD-health-v3 3, 5.7; HLTH-43). Unknown fields are refused."""
+
+    model_config = ConfigDict(frozen=True, defer_build=True, extra="forbid")
+
+    name: str
+    service: str
+    required_by: str
+    fingerprint: str | None = None
+    keychain_modified_at: datetime | None = None
+    expires_at: datetime | None = None
+    rotate_by: datetime | None = None
+    last_validated_at: datetime | None = None
+    last_result: str | None = None
+    state: str
+    last_used_at: datetime | None = None
+    updated_at: datetime
+    account: str | None = None
+
+
+class NotificationRow(_Row):
+    """A row of ``state.db.notifications`` with its acknowledged and snoozed state
+    (LLD-health-v3 3, 5.8)."""
+
+    notification_id: str
+    ts: datetime
+    kind: str
+    severity: str
+    subject: str
+    body: str
+    ui_path: str | None = None
+    channels_json: str
+    acknowledged_at: datetime | None = None
+    snoozed_until: datetime | None = None
+    dedupe_key: str
+
+
+class WorkCiteRow(_Row):
+    """The ``cache.db.works`` columns that cite and integrity read (LLD-search-v3 3, 5.9, 5.10)."""
+
+    work_id: str
+    csl_json: str
+    integrity_status: str
+    integrity_checked_at: datetime | None = None
+
+
 def _select(row: type[_Row], table: str) -> str:
     return f"SELECT {', '.join(row.columns())} FROM {table}"  # noqa: S608 (names are constants)
 
@@ -335,10 +406,40 @@ _INSERT_CALL = (
     f"INSERT INTO calls ({', '.join(_CALL_COLUMNS)}) "  # noqa: S608 (names are model fields)
     f"VALUES ({', '.join('?' for _ in _CALL_COLUMNS)})"
 )
+_SELECT_CALL = f"SELECT {', '.join(_CALL_COLUMNS)} FROM calls"  # noqa: S608 (model fields)
+# The start of the hour of a stored ``calls.ts``; stored times are UTC ISO text (_iso).
+_CALL_HOUR = "substr(calls.ts, 1, 13) || ':00:00+00:00'"
+_ROLLED_UP = (  # the call's (hour, source) has a call_rollups row
+    "EXISTS (SELECT 1 FROM call_rollups r WHERE r.source = calls.source "
+    "AND r.hour = substr(calls.ts, 1, 13) || ':00:00+00:00')"
+)
+_SELECT_UNROLLED = (
+    f"SELECT DISTINCT {_CALL_HOUR} AS h, source FROM calls "  # noqa: S608 (constants)
+    f"WHERE ts < ? AND NOT {_ROLLED_UP} ORDER BY h, source"
+)
+_PRUNE_CALLS = f"DELETE FROM calls WHERE ts < ? AND {_ROLLED_UP}"  # noqa: S608 (constants)
+_NOT_PROBE = " AND op <> 'probe'"
+# Documents in these states make their work part of the cache for ``ids="cache"``
+# (LLD-search-v3 5.10 step 4).
+CACHED_DOCUMENT_STATES = ("cached", "pinned", "expiring", "kept", "archived")
+_SELECT_CACHED_WORKS = (
+    "SELECT DISTINCT w.work_id FROM works w JOIN documents d ON d.work_id = w.work_id "  # noqa: S608
+    f"WHERE d.state IN ({', '.join('?' for _ in CACHED_DOCUMENT_STATES)}) AND w.work_id > ? "
+    "ORDER BY w.work_id LIMIT ?"
+)
+
+
+def _call(row: Iterable[Any]) -> CallRecord:
+    return CallRecord.model_validate(dict(zip(_CALL_COLUMNS, row, strict=True)))
+
+
+def _hour(value: datetime) -> datetime:
+    return value.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
 
 
 class StateStore:
-    """Typed access to ``state.db`` for the methods M0 needs (LLD-platform-v2 3.1)."""
+    """Typed access to ``state.db``: the M0 methods (LLD-platform-v3 3.1) and the M1 methods
+    for searches, call rollups and daily counts, credentials and notifications."""
 
     def __init__(self, db: Database) -> None:
         self.db = db
@@ -366,25 +467,7 @@ class StateStore:
 
     async def job_update(self, job_id: str, /, **fields: Any) -> JobRow:
         """Change the named columns of one job and return the new row."""
-        unknown = sorted(set(fields) - (set(JobRow.columns()) - {"job_id"}))
-        if unknown:
-            raise ValueError(f"not an updatable jobs column: {', '.join(unknown)}")
-        async with self.db.write() as conn:
-            cursor = await conn.execute(_select(JobRow, "jobs") + " WHERE job_id = ?", (job_id,))
-            found = await cursor.fetchone()
-            await cursor.close()
-            if found is None:
-                raise KeyError(job_id)
-            updated = JobRow.model_validate({**JobRow.from_db(found).model_dump(), **fields})
-            if fields:
-                assignments = ", ".join(f"{name} = ?" for name in fields)
-                values = [_to_db(getattr(updated, name)) for name in fields]
-                await _run(
-                    conn,
-                    f"UPDATE jobs SET {assignments} WHERE job_id = ?",  # noqa: S608 (checked names)
-                    (*values, job_id),
-                )
-        return updated
+        return await self._update(JobRow, "jobs", "job_id", job_id, fields)
 
     async def job_get(self, job_id: str) -> JobRow | None:
         rows = await self._fetch(JobRow, "jobs", " WHERE job_id = ?", (job_id,))
@@ -423,6 +506,237 @@ class StateStore:
                 conn, _insert(SourceHealthRow, "source_health", "INSERT OR REPLACE"), row.to_db()
             )
 
+    # Searches (LLD-search-v3 5.11; SRCH-FR-9)
+
+    async def search_put(self, row: SearchRow) -> None:
+        """Write one search record. A repeated ``search_id`` is refused, never overwritten."""
+        async with self.db.write() as conn:
+            await _run(conn, _insert(SearchRow, "searches"), row.to_db())
+
+    async def search_get(self, search_id: str) -> SearchRow | None:
+        rows = await self._fetch(SearchRow, "searches", " WHERE search_id = ?", (search_id,))
+        return rows[0] if rows else None
+
+    # Reads of ``calls`` for health (LLD-health-v3 5.3 to 5.5)
+
+    async def calls_recent(
+        self, source: str, limit: int = 20, *, include_probes: bool = False
+    ) -> list[CallRecord]:
+        """The newest ``limit`` calls of ``source``, newest first; probes left out by default."""
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+        where = " WHERE source = ?" + ("" if include_probes else _NOT_PROBE)
+        return await self._read_calls(
+            where + " ORDER BY ts DESC, rowid DESC LIMIT ?", (source, limit)
+        )
+
+    async def calls_window(
+        self,
+        source: str,
+        since: datetime,
+        until: datetime | None = None,
+        *,
+        include_probes: bool = False,
+    ) -> list[CallRecord]:
+        """The calls of ``source`` with ``since <= ts`` (and ``ts < until``), newest first.
+
+        The 15-minute window of the state rules and the rolling 24 hours of the source
+        detail both read through this (LLD-health-v3 5.5)."""
+        where = " WHERE source = ? AND ts >= ?"
+        params: list[Any] = [source, _iso(since)]
+        if until is not None:
+            where += " AND ts < ?"
+            params.append(_iso(until))
+        if not include_probes:
+            where += _NOT_PROBE
+        return await self._read_calls(where + " ORDER BY ts DESC, rowid DESC", params)
+
+    async def call_last_success(
+        self, source: str, since: datetime | None = None
+    ) -> CallRecord | None:
+        """The newest non-probe call of ``source`` with a 2xx status, the passive evidence that
+        lets a probe be skipped (LLD-health-v3 5.4; HLTH-FR-4)."""
+        where = " WHERE source = ? AND status BETWEEN 200 AND 299" + _NOT_PROBE
+        params: list[Any] = [source]
+        if since is not None:
+            where += " AND ts >= ?"
+            params.append(_iso(since))
+        found = await self._read_calls(where + " ORDER BY ts DESC, rowid DESC LIMIT 1", params)
+        return found[0] if found else None
+
+    async def call_counts_since(self, since: datetime) -> dict[str, int]:
+        """The number of calls per source with ``ts >= since``, probes included.
+
+        With ``since`` at local midnight this rebuilds ``source_health.calls_today``, the count
+        against ``sources.<id>.budget_cap`` (LLD-health-v3 3, 5.5; SRC-29)."""
+        async with self.db.read() as conn:
+            cursor = await conn.execute(
+                "SELECT source, count(*) FROM calls WHERE ts >= ? GROUP BY source ORDER BY source",
+                (_iso(since),),
+            )
+            found = await cursor.fetchall()
+            await cursor.close()
+        return {str(source): int(count) for source, count in found}
+
+    async def _read_calls(self, where: str, params: Sequence[Any]) -> list[CallRecord]:
+        async with self.db.read() as conn:
+            cursor = await conn.execute(_SELECT_CALL + where, params)
+            found = await cursor.fetchall()
+            await cursor.close()
+        return [_call(r) for r in found]
+
+    # Call rollups and pruning (LLD-health-v3 5.3; HLTH-FR-1)
+
+    async def calls_unrolled(self, before: datetime) -> list[tuple[datetime, str]]:
+        """Every ``(hour, source)`` that has calls before the hour of ``before`` and no
+        ``call_rollups`` row, oldest first: the work of one ``health_rollup`` run."""
+        async with self.db.read() as conn:
+            cursor = await conn.execute(_SELECT_UNROLLED, (_iso(_hour(before)),))
+            found = await cursor.fetchall()
+            await cursor.close()
+        return [(datetime.fromisoformat(h), str(source)) for h, source in found]
+
+    async def call_rollup_put(self, rows: Iterable[CallRollupRow]) -> None:
+        """Write rollup rows with ``INSERT OR REPLACE``, so a repeated hour is harmless."""
+        values = [_rollup_hour(row).to_db() for row in rows]
+        if values:
+            async with self.db.write() as conn:
+                await conn.executemany(
+                    _insert(CallRollupRow, "call_rollups", "INSERT OR REPLACE"), values
+                )
+
+    async def call_rollup_list(
+        self, since: datetime, until: datetime | None = None, *, source: str | None = None
+    ) -> list[CallRollupRow]:
+        """Rollup rows with ``since <= hour`` (and ``hour < until``), oldest first."""
+        where = " WHERE hour >= ?"
+        params: list[Any] = [_iso(since)]
+        if until is not None:
+            where += " AND hour < ?"
+            params.append(_iso(until))
+        if source is not None:
+            where += " AND source = ?"
+            params.append(source)
+        return await self._fetch(
+            CallRollupRow, "call_rollups", where + " ORDER BY hour, source", params
+        )
+
+    async def prune_telemetry(
+        self, calls_before: datetime, rollups_before: datetime
+    ) -> tuple[int, int]:
+        """Delete ``calls`` older than ``calls_before`` whose hour is rolled up, and
+        ``call_rollups`` older than ``rollups_before``; return both counts. A call in an hour
+        that is not rolled up yet is kept (LLD-health-v3 5.3)."""
+        async with self.db.write() as conn:
+            cursor = await conn.execute(_PRUNE_CALLS, (_iso(calls_before),))
+            calls = cursor.rowcount
+            await cursor.close()
+            cursor = await conn.execute(
+                "DELETE FROM call_rollups WHERE hour < ?", (_iso(rollups_before),)
+            )
+            rollups = cursor.rowcount
+            await cursor.close()
+        return calls, rollups
+
+    # Credentials: metadata rows only (LLD-health-v3 5.7; HLTH-43)
+
+    async def credential_put(self, row: CredentialRow) -> None:
+        async with self.db.write() as conn:
+            await _run(
+                conn, _insert(CredentialRow, "credentials", "INSERT OR REPLACE"), row.to_db()
+            )
+
+    async def credential_get(self, name: str) -> CredentialRow | None:
+        rows = await self._fetch(CredentialRow, "credentials", " WHERE name = ?", (name,))
+        return rows[0] if rows else None
+
+    async def credential_list(self) -> list[CredentialRow]:
+        return await self._fetch(CredentialRow, "credentials", " ORDER BY name")
+
+    async def credential_update(self, name: str, /, **fields: Any) -> CredentialRow:
+        """Change the named metadata columns of one credential and return the new row."""
+        return await self._update(CredentialRow, "credentials", "name", name, fields)
+
+    # Notifications (LLD-health-v3 5.8; HLTH-FR-30 to HLTH-FR-35)
+
+    async def notification_put(self, row: NotificationRow) -> None:
+        """Store one notification. A repeated ``notification_id`` is refused."""
+        async with self.db.write() as conn:
+            await _run(conn, _insert(NotificationRow, "notifications"), row.to_db())
+
+    async def notification_get(self, notification_id: str) -> NotificationRow | None:
+        rows = await self._fetch(
+            NotificationRow, "notifications", " WHERE notification_id = ?", (notification_id,)
+        )
+        return rows[0] if rows else None
+
+    async def notification_by_dedupe_key(self, dedupe_key: str) -> NotificationRow | None:
+        """The first stored notification with ``dedupe_key``: ``emit`` stops when one exists."""
+        rows = await self._fetch(
+            NotificationRow,
+            "notifications",
+            " WHERE dedupe_key = ? ORDER BY ts, notification_id LIMIT 1",
+            (dedupe_key,),
+        )
+        return rows[0] if rows else None
+
+    async def notification_list(
+        self, since: datetime | None = None, *, held: bool | None = None
+    ) -> list[NotificationRow]:
+        """Notifications oldest first, optionally from ``since`` and by the ``held`` flag of
+        ``channels_json``."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if since is not None:
+            clauses.append("ts >= ?")
+            params.append(_iso(since))
+        if held is not None:
+            clauses.append("coalesce(json_extract(channels_json, '$.held'), 0) = ?")
+            params.append(int(held))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        return await self._fetch(
+            NotificationRow, "notifications", where + " ORDER BY ts, notification_id", params
+        )
+
+    async def notification_acknowledge(self, notification_id: str, at: datetime) -> NotificationRow:
+        """Set ``acknowledged_at``; a missing id raises ``KeyError``."""
+        return await self.notification_update(notification_id, acknowledged_at=at)
+
+    async def notification_snooze(self, notification_id: str, until: datetime) -> NotificationRow:
+        """Set ``snoozed_until``; a missing id raises ``KeyError``. The service bounds the days."""
+        return await self.notification_update(notification_id, snoozed_until=until)
+
+    async def notification_update(self, notification_id: str, /, **fields: Any) -> NotificationRow:
+        """Change the named columns of one notification (for example ``channels_json`` once
+        the digest has delivered a held row) and return the new row."""
+        return await self._update(
+            NotificationRow, "notifications", "notification_id", notification_id, fields
+        )
+
+    async def _update[R: _Row](
+        self, row: type[R], table: str, key: str, value: str, fields: dict[str, Any]
+    ) -> R:
+        unknown = sorted(set(fields) - (set(row.columns()) - {key}))
+        if unknown:
+            raise ValueError(f"not an updatable {table} column: {', '.join(unknown)}")
+        select = _select(row, table) + f" WHERE {key} = ?"
+        async with self.db.write() as conn:
+            cursor = await conn.execute(select, (value,))
+            found = await cursor.fetchone()
+            await cursor.close()
+            if found is None:
+                raise KeyError(value)
+            updated = row.model_validate({**row.from_db(found).model_dump(), **fields})
+            if fields:
+                assignments = ", ".join(f"{name} = ?" for name in fields)
+                values = [_to_db(getattr(updated, name)) for name in fields]
+                await _run(
+                    conn,
+                    f"UPDATE {table} SET {assignments} WHERE {key} = ?",  # noqa: S608 (checked)
+                    (*values, value),
+                )
+        return updated
+
     async def _fetch[R: _Row](
         self, row: type[R], table: str, where: str, params: Sequence[Any] = ()
     ) -> list[R]:
@@ -430,7 +744,8 @@ class StateStore:
 
 
 class CacheStore:
-    """Typed access to ``cache.db``; M2 adds the ``services/*`` repositories."""
+    """Typed access to ``cache.db``: the outbox and the ``works`` columns that cite and
+    integrity use; M2 adds the ``services/*`` repositories."""
 
     def __init__(self, db: Database) -> None:
         self.db = db
@@ -449,6 +764,68 @@ class CacheStore:
         if ids:
             async with self.db.write() as conn:
                 await conn.executemany("DELETE FROM outbox WHERE outbox_id = ?", ids)
+
+    # The ``works`` columns of cite and integrity (LLD-search-v3 3, 5.9, 5.10). M1 creates no
+    # ``works`` rows (the cache component does in M2), so with an empty cache these find nothing.
+
+    async def work_get(self, work_id: str) -> WorkCiteRow | None:
+        """A work's ``csl_json`` and integrity columns by ``work_id``."""
+        rows = await _fetch_rows(self.db, WorkCiteRow, "works", " WHERE work_id = ?", (work_id,))
+        return rows[0] if rows else None
+
+    async def work_by_identifier(self, scheme: str, value: str) -> WorkCiteRow | None:
+        """The work an ``identifiers`` row points at; ``scheme`` and ``value`` are normalized
+        (``core.ids.parse_any``). Archived and discarded works are found the same way."""
+        columns = ", ".join(f"w.{name}" for name in WorkCiteRow.columns())
+        async with self.db.read() as conn:
+            cursor = await conn.execute(
+                f"SELECT {columns} FROM identifiers i JOIN works w "  # noqa: S608 (constants)
+                "ON w.work_id = i.work_id WHERE i.scheme = ? AND i.value = ?",
+                (scheme, value),
+            )
+            found = await cursor.fetchone()
+            await cursor.close()
+        return None if found is None else WorkCiteRow.from_db(found)
+
+    async def work_integrity_set(
+        self, work_id: str, status: str, checked_at: datetime
+    ) -> str | None:
+        """Write ``integrity_status`` and ``integrity_checked_at`` of one work and return the
+        status it had before, or ``None`` when there is no such row (nothing is written)."""
+        checked = _iso(checked_at)
+        async with self.db.write() as conn:
+            cursor = await conn.execute(
+                "SELECT integrity_status FROM works WHERE work_id = ?", (work_id,)
+            )
+            found = await cursor.fetchone()
+            await cursor.close()
+            if found is None:
+                return None
+            await _run(
+                conn,
+                "UPDATE works SET integrity_status = ?, integrity_checked_at = ? WHERE work_id = ?",
+                (status, checked, work_id),
+            )
+        return str(found[0])
+
+    async def cached_work_ids(self, after: str | None = None, limit: int = 50) -> list[str]:
+        """Ids of works with a document in a cached state, ascending and after ``after``: one
+        page of ``check_integrity`` with ``ids="cache"``, resumable from the last id."""
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+        async with self.db.read() as conn:
+            cursor = await conn.execute(
+                _SELECT_CACHED_WORKS, (*CACHED_DOCUMENT_STATES, after or "", limit)
+            )
+            found = await cursor.fetchall()
+            await cursor.close()
+        return [str(r[0]) for r in found]
+
+
+def _rollup_hour(row: CallRollupRow) -> CallRollupRow:
+    if row.hour != _hour(row.hour):
+        raise ValueError("a rollup hour starts at minute 0")
+    return row
 
 
 async def _fetch_rows[R: _Row](
