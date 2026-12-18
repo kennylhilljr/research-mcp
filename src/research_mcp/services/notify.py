@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Literal, Protocol
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from ulid import ULID
 
 from research_mcp.core.errors import ErrorCode, HttpError
@@ -68,8 +68,13 @@ OSASCRIPT_LINES = (
 
 # Section 4: a click-through path is under /ui/ with no query and no fragment.
 _UI_PATH = re.compile(r"^/ui/[A-Za-z0-9/_.\-]*$")
-# A URL with a scheme (or starting www.) is cut at its first ? or # (HLTH-FR-34).
-_URL_TAIL = re.compile(r"((?:\b[A-Za-z][A-Za-z0-9+.\-]*://|\bwww\.)[^\s?#]*)[?#]\S*")
+# A URL is cut at its first ? or # (HLTH-FR-34): one with a scheme, or a bare host name
+# followed by a path. The cut ends at white space, a closing parenthesis or a quote.
+_URL_TAIL = re.compile(
+    r"((?:\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s?#]*)"
+    r"|(?:\b(?:[A-Za-z0-9\-]+\.)+[A-Za-z]{2,}(?::\d+)?/[^\s?#]*))"
+    r"[?#][^\s)>\"']*"
+)
 _LOOPBACK_NAMES = frozenset({"localhost"})
 
 # Unresolved items for the digest (5.8): states that are not a problem.
@@ -122,6 +127,8 @@ class SystemNotifier:
 
 class WebhookPayload(BaseModel):
     """The webhook body ([contract v1](docs/contracts/health-status-and-webhook-v1.md))."""
+
+    model_config = ConfigDict(defer_build=True)  # nothing is built at import
 
     type: EventKind
     severity: Literal["info", "warning", "critical"]
@@ -290,7 +297,10 @@ class NotifyService:
         # ``sys.prefix`` is the venv root (cli.default_venv_root).
         self._executable = executable or Path(sys.prefix) / "bin" / "research-mcp"
         self._active_keys = active_keys
+        # Keys being delivered now: the lock covers only the dedupe check and this set, so
+        # a slow channel never blocks another notice (5.8 step 2).
         self._lock = asyncio.Lock()
+        self._pending: set[str] = set()
 
     # Text and time
 
@@ -313,11 +323,23 @@ class NotifyService:
         """Redact, dedupe, hold in quiet hours or deliver, then store (5.8). Returns the
         stored row, or ``None`` when a notice with this dedupe key already exists. A channel
         failure is recorded in ``channels_json`` and never raises."""
-        async with self._lock:
-            if await self._store.notification_by_dedupe_key(event.dedupe_key) is not None:
-                return None
+        if not await self._reserve(event.dedupe_key):
+            return None
+        try:
             hold = self.quiet_now() and not (event.install_critical or event.urgent)
             return await self._store_and_deliver(event, hold=hold)
+        finally:
+            self._pending.discard(event.dedupe_key)
+
+    async def _reserve(self, key: str) -> bool:
+        """Claim ``key`` unless it is stored or being delivered."""
+        async with self._lock:
+            if key in self._pending:
+                return False
+            if await self._store.notification_by_dedupe_key(key) is not None:
+                return False
+            self._pending.add(key)
+            return True
 
     async def _store_and_deliver(self, event: HealthEvent, *, hold: bool) -> NotificationRow:
         subject, body = self.clean(event.subject), self.clean(event.body)
@@ -366,7 +388,7 @@ class NotifyService:
     async def _send_macos(self, event: HealthEvent) -> bool:
         """``terminal-notifier`` if found, else (or when it fails) ``osascript`` once."""
         try:
-            tool = self._notifier.which("terminal-notifier")
+            tool = await asyncio.to_thread(self._notifier.which, "terminal-notifier")
             if tool is not None:
                 argv = terminal_notifier_argv(
                     tool,
@@ -380,7 +402,8 @@ class NotifyService:
                 if code == 0:
                     return True
                 _log.warning("notify.macos_failed", extra={"tool": "terminal-notifier", "rc": code})
-            osa = self._notifier.which("osascript") or "/usr/bin/osascript"
+            found = await asyncio.to_thread(self._notifier.which, "osascript")
+            osa = found or "/usr/bin/osascript"
             code = await self._notifier.run(osascript_argv(osa, event.subject, event.body))
             if code == 0:
                 return True
@@ -410,11 +433,12 @@ class NotifyService:
             return False
         try:
             webhook_policy(url)  # the scheme and host rule, before any byte is sent
-            payload = self.webhook_payload(event, now).model_dump(mode="json")
-            await self._http.post_json(url, source=WEBHOOK_SOURCE, json=payload)
         except ValueError:
             _log.warning("notify.webhook_failed", extra={"code": "bad_url"})
             return False
+        try:
+            payload = self.webhook_payload(event, now).model_dump(mode="json")
+            await self._http.post_json(url, source=WEBHOOK_SOURCE, json=payload)
         except HttpError as exc:
             status = exc.status or 0
             if exc.code is ErrorCode.UPSTREAM_ERROR and 200 <= status < 300:
@@ -436,41 +460,46 @@ class NotifyService:
         items, minus acknowledged and snoozed ones, at most 20 lines. It is sent even inside
         quiet hours. Nothing is sent when nothing is held or unresolved, or when today's
         digest exists. Afterwards held rows are no longer held (5.8)."""
-        async with self._lock:
-            now = self._clock.now()
-            key = f"digest:{self._local(now).date().isoformat()}"
-            if await self._store.notification_by_dedupe_key(key) is not None:
-                return None
-            rows = await self._store.notification_list()
-            dismissed = [r for r in rows if self._dismissed(r, now)]
-            held = [r for r in rows if _channels(r).get("held") is True]
-            lines = [f"[{r.severity}] {r.subject}" for r in held if r not in dismissed]
-            for item in await self._unresolved():
-                covered = [
-                    r
-                    for r in (*dismissed, *held)
-                    if r.ts >= item.since and r.dedupe_key.startswith(item.prefixes)
-                ]
-                if not covered:
-                    lines.append(item.line)
-            if not lines:
-                await self._release(held)
-                return None
-            count = len(lines)
-            if count > DIGEST_MAX_LINES:
-                lines = [*lines[: DIGEST_MAX_LINES - 1], f"and {count - DIGEST_MAX_LINES + 1} more"]
-            noun = "item" if count == 1 else "items"
-            event = HealthEvent(
-                "digest",
-                f"Daily digest: {count} unresolved {noun}",
-                "info",
-                DIGEST_UI_PATH,
-                key,
-                body="\n".join(lines),
-            )
-            row = await self._store_and_deliver(event, hold=False)
+        now = self._clock.now()
+        key = f"digest:{self._local(now).date().isoformat()}"
+        if not await self._reserve(key):
+            return None
+        try:
+            return await self._build_digest(key, now)
+        finally:
+            self._pending.discard(key)
+
+    async def _build_digest(self, key: str, now: datetime) -> NotificationRow | None:
+        rows = await self._store.notification_list()
+        dismissed = [r for r in rows if self._dismissed(r, now)]
+        held = [r for r in rows if _channels(r).get("held") is True]
+        lines = [f"[{r.severity}] {r.subject}" for r in held if r not in dismissed]
+        for item in await self._unresolved():
+            covered = [
+                r
+                for r in (*dismissed, *held)
+                if r.ts >= item.since and r.dedupe_key.startswith(item.prefixes)
+            ]
+            if not covered:
+                lines.append(item.line)
+        if not lines:
             await self._release(held)
-            return row
+            return None
+        count = len(lines)
+        if count > DIGEST_MAX_LINES:
+            lines = [*lines[: DIGEST_MAX_LINES - 1], f"and {count - DIGEST_MAX_LINES + 1} more"]
+        noun = "item" if count == 1 else "items"
+        event = HealthEvent(
+            "digest",
+            f"Daily digest: {count} unresolved {noun}",
+            "info",
+            DIGEST_UI_PATH,
+            key,
+            body="\n".join(lines),
+        )
+        row = await self._store_and_deliver(event, hold=False)
+        await self._release(held)
+        return row
 
     async def _release(self, held: Sequence[NotificationRow]) -> None:
         for row in held:

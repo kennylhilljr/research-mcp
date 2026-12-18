@@ -4,6 +4,7 @@ the webhook goes to an ``httpx.MockTransport``."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shlex
 from collections.abc import AsyncIterator, Callable, Iterable
@@ -436,6 +437,21 @@ async def test_text_has_no_secret_or_url_query(store: StateStore) -> None:
         assert "?" not in text
         assert "token=abc" not in text
     assert strip_url_queries("plain text? yes") == "plain text? yes"
+    assert strip_url_queries("see api.example.org/v1?token=abc now") == (
+        "see api.example.org/v1 now"
+    )
+    assert strip_url_queries("(at https://x.org/a?k=v).") == "(at https://x.org/a)."
+    assert strip_url_queries("host.example.org:8080/p#frag") == "host.example.org:8080/p"
+
+
+async def test_concurrent_duplicates_store_and_send_once(store: StateStore) -> None:
+    """@spec HLTH-30: the same event raised twice at once is delivered and stored once."""
+    notifier = FakeNotifier()
+    svc = service(store, FakeClock(DAY), notifier)
+    rows = await asyncio.gather(svc.emit(event()), svc.emit(event()))
+    assert sum(row is not None for row in rows) == 1
+    assert len(notifier.runs) == 1
+    assert len(await store.notification_list()) == 1
 
 
 # HLTH-35: acknowledged and snoozed state
