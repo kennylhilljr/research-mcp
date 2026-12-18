@@ -648,11 +648,26 @@ def test_merge_authors_rules() -> None:
         ]
     )
     assert joined.fuzzy and joined.found_in == ["openalex", "dblp"]
+    # Only a person identifier counts: a shared URL or other id does not merge.
+    assert (
+        len(
+            merge_authors(
+                [
+                    person("openalex", "Wei Wang", ("url", "https://lab.example/")),
+                    person("dblp", "Wei Wang", ("url", "https://lab.example/")),
+                ]
+            )
+        )
+        == 2
+    )
     # A single word name has no given-name initial, so it never merges on an id.
     assert (
         len(
             merge_authors(
-                [person("openalex", "Plato", ("x", "1")), person("dblp", "Plato", ("x", "1"))]
+                [
+                    person("openalex", "Plato", ("dblp_pid", "p/Plato")),
+                    person("dblp", "Plato", ("dblp_pid", "p/Plato")),
+                ]
             )
         )
         == 2

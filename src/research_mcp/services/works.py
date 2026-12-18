@@ -277,6 +277,9 @@ def to_csl(work: Work) -> dict[str, JsonValue]:
 
 
 AUTHOR_PRIORITY = ("orcid", "openalex", "dblp")
+# The identifiers a same-name merge may share (LLD-search-v3 5.8): an OpenAlex author id,
+# an ORCID iD or a dblp pid [assumption: the dblp pid scheme is named ``dblp_pid``].
+_PERSON_SCHEMES = frozenset({"openalex_author", "orcid", "dblp_pid"})
 # dblp tells homonyms apart with a four digit suffix, as in "Wei Wang 0001".
 _HOMONYM = re.compile(r"\s+\d{4}$")
 
@@ -345,8 +348,8 @@ def merge_authors(records: Sequence[AuthorRecord]) -> list[AuthorRecord]:
     """One record per person, in order of first appearance (LLD-search-v3 5.8).
 
     Records with the same ORCID iD merge. A record without one merges with another only
-    when the casefolded family name and given-name initial match and they share an
-    identifier (an OpenAlex author id, an ORCID iD or a dblp pid); such a merge is marked
+    when the casefolded family name and given-name initial match and they share an OpenAlex
+    author id, an ORCID iD or a dblp pid (no other identifier counts); such a merge is marked
     ``fuzzy``. Two different ORCID iDs never merge, and a name alone never merges.
     """
     sets = _UnionFind(len(records))
@@ -374,6 +377,8 @@ def merge_authors(records: Sequence[AuthorRecord]) -> list[AuthorRecord]:
         if name is None:
             continue
         for ident in record.ids:
+            if ident.scheme not in _PERSON_SCHEMES:
+                continue
             key = (name, ident.scheme, ident.value)
             owner = by_key.setdefault(key, index)
             if owner != index:
