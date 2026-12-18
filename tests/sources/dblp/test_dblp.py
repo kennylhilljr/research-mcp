@@ -1,5 +1,5 @@
-"""Tests for the dblp adapter (LLD-sources-v3 5.1, 5.3; PRD-sources-v5 SRC-20, catalog
-row 12).
+"""Tests for the dblp adapter (LLD-sources-v3 5.1, 5.3; PRD-sources-v6 SRC-20, catalog
+row 12; LLD-search-v5 5.8 for the author search).
 
 The generic checks (search_ok, search_empty, 429, 5xx, malformed, oversize, host policy,
 probe) run for dblp in ``tests/sources/test_conformance.py::test_conformance_passes[dblp]``.
@@ -8,13 +8,16 @@ This file covers the dblp mapping on top of that suite.
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from research_mcp.core.errors import ErrorCode, HttpError
 from research_mcp.core.ids import Identifier, normalize_url
-from research_mcp.core.models import SearchRequest
+from research_mcp.core.models import AuthorRecord, SearchRequest
 from research_mcp.settings import SourceSettings
 from research_mcp.sources.base import Capability
 from research_mcp.sources.dblp import ADAPTER, SPEC, _work_record
@@ -29,10 +32,11 @@ def _registered() -> RegisteredSource:
 
 
 def test_dblp_spec() -> None:
-    """@spec SRC-20: dblp is a keyless scholarly search source on its API host, on by default."""
+    """@spec SRC-20: dblp is a keyless scholarly source on its API host, on by default, that
+    serves search and authors (catalog row 12)."""
     assert SPEC.id == "dblp"
     assert SPEC.group == "scholarly"
-    assert SPEC.capabilities == frozenset({Capability.SEARCH})
+    assert SPEC.capabilities == frozenset({Capability.SEARCH, Capability.AUTHORS})
     assert SPEC.hosts == frozenset({"api.dblp.org"})
     assert SPEC.auth is None
     assert SPEC.enabled_by_default is True
@@ -138,3 +142,102 @@ async def test_dblp_probe_asks_for_one_hit(harness_for: Any, fixtures_of: Any) -
     result = await harness.adapter.probe()
     assert result.shape_ok is True
     assert [r.url.params["h"] for r in harness.requests] == ["1"]
+
+
+async def test_dblp_author_search_maps_people(harness_for: Any, fixtures_of: Any) -> None:
+    """@spec SRC-20: dblp's author search maps people to records with their dblp pid and
+    affiliations; the homonym number is not part of the name."""
+    source = _registered()
+    harness = harness_for(source)
+    harness.serve(fixtures_of(source)["authors_ok"])
+
+    found = await harness.adapter.search_authors("  Xiangyue Zhang ", None, 3)
+
+    (request,) = harness.requests
+    assert request.method == "GET"
+    assert str(request.url).startswith("https://api.dblp.org/v1/search/author/api?")
+    assert dict(request.url.params) == {
+        "q": "Xiangyue Zhang",
+        "format": "json",
+        "h": "3",
+        "f": "0",
+        "app": f"research-mcp_{__version__}",
+    }
+    assert all(isinstance(record, AuthorRecord) for record in found)
+    assert [(r.name, r.ids, r.affiliations) for r in found] == [
+        ("Xiangyue Zhang", [Identifier("dblp_pid", "250/1932")], []),
+        (
+            "Xiangyue Zhang",
+            [Identifier("dblp_pid", "250/1932-1")],
+            ["Northeastern University, Faculty of Robot Science and Engineering, Shenyang, China"],
+        ),
+        ("Xiangyue Zhang", [Identifier("dblp_pid", "250/1932-2")], ["University of Tokyo, Japan"]),
+    ]
+    assert {(r.orcid, r.works_count, tuple(r.found_in), r.fuzzy) for r in found} == {
+        (None, None, ("dblp",), False)
+    }
+
+
+async def test_dblp_author_search_empty(harness_for: Any, fixtures_of: Any) -> None:
+    """@spec SRC-20: an author search with no hits is an empty list, not an error."""
+    source = _registered()
+    harness = harness_for(source)
+    harness.serve(fixtures_of(source)["authors_empty"])
+    assert await harness.adapter.search_authors("qqxzzyvvnonexistentterm", None, 10) == []
+    assert len(harness.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("query", "orcid"),
+    [(None, None), ("   ", None), (None, "0000-0002-1825-0097"), ("Ada", "0000-0002-1825-0097")],
+)
+async def test_dblp_author_search_without_a_name_makes_no_call(
+    harness_for: Any, fixtures_of: Any, query: str | None, orcid: str | None
+) -> None:
+    """@spec SRC-20: dblp cannot look a person up by ORCID iD, so a lookup by iD (or no
+    name at all) finds nobody and makes no call."""
+    source = _registered()
+    harness = harness_for(source)
+    harness.serve(fixtures_of(source)["authors_ok"])
+    assert await harness.adapter.search_authors(query, orcid, 10) == []
+    assert harness.requests == []
+
+
+@pytest.mark.parametrize("fixture", ["err_429", "err_5xx"])
+async def test_dblp_author_search_errors(harness_for: Any, fixtures_of: Any, fixture: str) -> None:
+    """@spec SRC-20: a rate limit or a server error from the author search is the same
+    ``HttpError`` the publication search raises."""
+    source = _registered()
+    harness = harness_for(source)
+    harness.serve_error(fixtures_of(source)[fixture])
+    with pytest.raises(HttpError) as caught:
+        await harness.adapter.search_authors("Kaiming He", None, 10)
+    expected = ErrorCode.RATE_LIMITED if fixture == "err_429" else ErrorCode.UPSTREAM_ERROR
+    assert caught.value.code is expected
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"result": {}},
+        {"result": {"hits": {"hit": [{"info": {"author": "A B"}}]}}},
+        {"result": {"hits": {"hit": [{"info": {"author": "A B", "url": "https://x.org/1"}}]}}},
+        {
+            "result": {
+                "hits": {"hit": [{"info": {"author": " ", "url": "https://dblp.org/pid/1/2"}}]}
+            }
+        },
+        {"result": {"hits": {"hit": ["not an object"]}}},
+    ],
+)
+async def test_dblp_author_search_malformed(harness_for: Any, body: Any) -> None:
+    """@spec SRC-20: a malformed author search body is ``upstream_error``, never a parse
+    exception."""
+    source = _registered()
+    harness = harness_for(source)
+    harness.serve(
+        SimpleNamespace(content=json.dumps(body).encode(), content_type="application/json")
+    )
+    with pytest.raises(HttpError) as caught:
+        await harness.adapter.search_authors("A B", None, 10)
+    assert caught.value.code is ErrorCode.UPSTREAM_ERROR

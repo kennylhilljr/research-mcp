@@ -1,11 +1,15 @@
-"""The dblp adapter: the publication search API as JSON over https, no credential
-(LLD-sources-v3 5.1; PRD-sources-v5 SRC-20, catalog row 12: "bot protection from datacenter
-IPs; fine from the Mac"). Serves only ``Capability.SEARCH``. dblp serves automated clients
+"""The dblp adapter: the publication and author search APIs as JSON over https, no
+credential (LLD-sources-v3 5.1; PRD-sources-v6 SRC-20, catalog row 12: "bot protection from
+datacenter IPs; fine from the Mac"). Serves ``Capability.SEARCH`` and ``Capability.AUTHORS``
+(LLD-search-v5 5.8: the ``authors`` tool merges dblp's people by their dblp pid, the
+``dblp_pid`` identifier). dblp serves automated clients
 from ``api.dblp.org/v1`` only (the website sits behind a bot wall) and asks each client to
 name itself with ``app=<name>_<version>``, which also earns the higher rate below. A
 record's identifiers are its DOI when dblp lists one and always its dblp record page
 (``https://dblp.org/rec/<key>``) as a normalized ``url`` identifier; the dblp key and the
-author pids are kept in ``extra``.
+author pids are kept in ``extra``. An author found by ``search_authors`` has its pid (the
+path of its profile page ``https://dblp.org/pid/<pid>``) as its only identifier and the
+affiliations dblp notes for it; dblp's author search cannot look a person up by ORCID iD.
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ from research_mcp.core.errors import HttpError
 from research_mcp.core.ids import Identifier, normalize_doi, normalize_url
 from research_mcp.core.models import (
     Author,
+    AuthorRecord,
     CitationPage,
     FulltextCandidate,
     JsonValue,
@@ -39,6 +44,9 @@ ADAPTER_VERSION = "1"
 
 _HOST = "api.dblp.org"
 _SEARCH_URL = f"https://{_HOST}/v1/search/publ/api"
+_AUTHOR_SEARCH_URL = f"https://{_HOST}/v1/search/author/api"
+# The human profile page of a person; its path after this prefix is the person's pid.
+_PID_URL = re.compile(r"^https?://dblp\.org/pid/(?P<pid>[^?#]+)$")
 # The human record page, used as the record's identifier; the adapter never calls it.
 _RECORD_URL = "https://dblp.org/rec/"
 _APP = f"research-mcp_{__version__}"
@@ -70,7 +78,7 @@ def _spec() -> SourceSpec:
         id="dblp",
         title="dblp computer science bibliography",
         group="scholarly",
-        capabilities=frozenset({Capability.SEARCH}),
+        capabilities=frozenset({Capability.SEARCH, Capability.AUTHORS}),
         id_schemes=frozenset({"doi", "url"}),
         hosts=frozenset({_HOST}),
         auth=None,
@@ -152,8 +160,36 @@ def _work_record(hit: Any, source_id: str, retrieved_at: datetime) -> WorkRecord
     )
 
 
+def _affiliations(info: dict[str, Any]) -> list[str]:
+    notes = _as_list(_object(info.get("notes") or {}).get("note"))
+    return [
+        " ".join(_text(note).split())
+        for note in notes
+        if isinstance(note, dict) and note.get("@type") == "affiliation" and _text(note).strip()
+    ]
+
+
+def _author_record(hit: Any, source_id: str) -> AuthorRecord:
+    info = _object(_object(hit)["info"])
+    match = _PID_URL.match(str(info["url"]))
+    if match is None:
+        raise ValueError("dblp author hit has no profile url")
+    name = _HOMONYM.sub("", " ".join(_text(info["author"]).split()))
+    if not name:
+        raise ValueError("dblp author hit has no name")
+    return AuthorRecord(
+        name=name,
+        orcid=None,
+        ids=[Identifier("dblp_pid", match["pid"])],
+        affiliations=_affiliations(info),
+        works_count=None,
+        found_in=[source_id],
+    )
+
+
 class DblpAdapter:
-    """Translates the dblp publication search API; it sleeps, retries and reads no secret."""
+    """Translates the dblp publication and author search APIs; it sleeps, retries and reads
+    no secret."""
 
     def __init__(self, spec: SourceSpec, ctx: SourceContext) -> None:
         self.spec = spec
@@ -192,10 +228,22 @@ class DblpAdapter:
     ) -> CitationPage:
         return CitationPage(ids=[])
 
+    # @spec SRC-20
+    @translate_errors
     async def search_authors(
         self, query: str | None, orcid: str | None, limit: int
     ) -> Sequence[BaseModel]:
-        return []
+        """People by name. A lookup by ORCID iD finds nobody here, because dblp cannot
+        filter by iD and a name search would answer a different question."""
+        if orcid is not None or not query or not query.strip():
+            return []
+        hits = max(1, min(limit, self.spec.max_page_size))
+        params = {"q": query.strip(), "format": "json", "h": str(hits), "f": "0", "app": _APP}
+        data: Any = await self.ctx.http.get_json(
+            _AUTHOR_SEARCH_URL, source=self.spec.id, params=params
+        )
+        found = _as_list(_object(data["result"]["hits"]).get("hit"))
+        return [_author_record(hit, self.spec.id) for hit in found[:hits]]
 
     async def updates(self, ident: Identifier) -> Sequence[BaseModel]:
         return []
