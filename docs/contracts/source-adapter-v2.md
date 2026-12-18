@@ -71,7 +71,7 @@ Skip order (the first match wins): `disabled`; `unconfigured` (missing extra, th
 
 ### Fixtures (SRC-FR-8)
 
-Each adapter ships seven recorded fixtures in `tests/sources/<id>/fixtures/`: `search_ok`, `search_empty`, `get_ok`, `err_429` (status and headers as JSON, with `Retry-After`), `err_5xx`, `malformed`, `oversize.marker`. Fixtures contain no credential. The conformance suite runs eight checks against every registered adapter (LLD-sources v2 5.3).
+Each adapter ships seven recorded fixtures in `tests/sources/<id>/fixtures/`: `search_ok`, `search_empty`, `get_ok`, `err_429` (status and headers as JSON, with `Retry-After`), `err_5xx`, `malformed`, `oversize.marker`. An adapter whose `probe` reads a different endpoint from `get` also ships an optional `probe_ok`, which the probe check uses instead of `get_ok`. Fixtures contain no credential. The conformance suite runs eight checks against every registered adapter (LLD-sources v2 5.3).
 
 ## Errors
 
