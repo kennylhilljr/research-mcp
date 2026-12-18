@@ -52,7 +52,7 @@ class Daemon(httpx.AsyncBaseTransport):
 
 
 def ping(request_id: int = 1) -> types.JSONRPCMessage:
-    return types.JSONRPCMessage(types.JSONRPCRequest(jsonrpc="2.0", id=request_id, method="ping"))
+    return types.JSONRPCRequest(jsonrpc="2.0", id=request_id, method="ping")
 
 
 def make_shim(provider: FakeProvider, daemon: Daemon) -> Shim:
@@ -82,7 +82,7 @@ async def test_shim_reads_daemon_token_only_from_keychain(
 
     reply = await make_shim(provider, daemon).handle(ping())
 
-    assert reply is not None and isinstance(reply.root, types.JSONRPCResponse)
+    assert reply is not None and isinstance(reply, types.JSONRPCResponse)
     assert daemon.bearers == [f"Bearer {KEYCHAIN_TOKEN}"]
     assert keychain_reads(provider) == [
         ["/usr/bin/security", "find-generic-password", "-s", SERVICE, "-a", "tester", "-w"]
@@ -122,8 +122,8 @@ async def test_shim_has_no_fallback_when_keychain_has_no_token(
 
     reply = await make_shim(provider, daemon).handle(ping(3))
 
-    assert reply is not None and isinstance(reply.root, types.JSONRPCError)
-    assert reply.root.error.data == {"code": "auth_failed", "retryable": False}
+    assert reply is not None and isinstance(reply, types.JSONRPCError)
+    assert reply.error.data == {"code": "auth_failed", "retryable": False}
     assert daemon.bearers == []
     assert keychain_reads(provider)
 
@@ -139,7 +139,7 @@ async def test_shim_rereads_keychain_token_once_on_401() -> None:
     daemon.accepted = {ROTATED_TOKEN}
     reply = await shim.handle(ping(2))
 
-    assert reply is not None and isinstance(reply.root, types.JSONRPCResponse)
+    assert reply is not None and isinstance(reply, types.JSONRPCResponse)
     assert daemon.bearers == [
         f"Bearer {KEYCHAIN_TOKEN}",
         f"Bearer {KEYCHAIN_TOKEN}",
@@ -155,10 +155,10 @@ async def test_shim_returns_auth_failed_after_second_401() -> None:
 
     reply = await make_shim(provider, daemon).handle(ping(7))
 
-    assert reply is not None and isinstance(reply.root, types.JSONRPCError)
-    error = reply.root.error
+    assert reply is not None and isinstance(reply, types.JSONRPCError)
+    error = reply.error
     assert error.message == AUTH_FAILED_MESSAGE
     assert error.data == {"code": "auth_failed", "retryable": False}
-    assert reply.root.id == 7
+    assert reply.id == 7
     assert len(daemon.bearers) == 2
     assert len(keychain_reads(provider)) == 2

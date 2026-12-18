@@ -176,7 +176,7 @@ class Contract:
     @asynccontextmanager
     async def connect(self, services: Services | None = None) -> AsyncIterator[Session]:
         mcp = build_mcp(services or self.services())
-        server = mcp._mcp_server
+        server = mcp._lowlevel_server
         async with (
             create_client_server_memory_streams() as (client_streams, server_streams),
             anyio.create_task_group() as tasks,
