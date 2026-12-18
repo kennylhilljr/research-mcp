@@ -6,14 +6,18 @@ in-memory adapter registered through ``extra_adapters``; nothing reaches the net
 
 from __future__ import annotations
 
+import json
+import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, cast
 
 import anyio
 import pytest
 
+from research_mcp.app import _SearchWriter
 from research_mcp.core.budget import decode_cursor, encode_cursor
 from research_mcp.core.errors import ErrorCode, HttpError, ToolError
 from research_mcp.core.ids import Identifier
@@ -27,7 +31,9 @@ from research_mcp.core.models import (
     WorkRecord,
 )
 from research_mcp.core.specs import AuthSpec, RateSpec
-from research_mcp.services.federation import FederationService
+from research_mcp.platform.logging import query_hash
+from research_mcp.platform.stores import STATE_MIGRATIONS, Database, Migrator, StateStore
+from research_mcp.services.federation import FederationService, store_recorder
 from research_mcp.settings import Settings, SourceSettings
 from research_mcp.sources.base import Capability, SourceContext, SourceSpec
 from research_mcp.sources.registry import SourceRegistry
@@ -594,3 +600,183 @@ async def test_filters_reach_the_adapters() -> None:
     filters = SearchFilters(year_from=2021, oa_only=True)
     await harness.service().search(SearchRequest(query="q", filters=filters))
     assert [req.filters for _, req in harness.calls] == [filters]
+
+
+@pytest.fixture
+async def state(tmp_path: Path) -> AsyncIterator[StateStore]:
+    db = Database(tmp_path / "state.db")
+    await db.open(Migrator(STATE_MIGRATIONS))
+    yield StateStore(db)
+    await db.close()
+
+
+async def search_rows(state: StateStore) -> list[dict[str, Any]]:
+    async with state.db.read() as conn:
+        cursor = await conn.execute("SELECT * FROM searches ORDER BY ts, search_id")
+        names = [column[0] for column in cursor.description]
+        return [dict(zip(names, row, strict=True)) for row in await cursor.fetchall()]
+
+
+async def test_search_record_hash_not_text(
+    state: StateStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    """@spec SRCH-34: a search writes one searches row with the query hash and length, the
+    ordered sources, their statuses and the latency, and no query text; the text goes only
+    to the log, whose filter hashes it unless debug is on (LLD-search-v4 3, 5.11)."""
+    harness = Harness()
+    harness.add(spec("bravo"), page("bravo", "10.1/b"))
+    harness.add(spec("alpha"), failing(HttpError(ErrorCode.UPSTREAM_ERROR, status=502)))
+    query = "Caf\u00e9 Secret Topic"
+    record = store_recorder(state.search_put, FakeClock(NOW))
+    caplog.set_level(logging.INFO, logger="research_mcp.services.federation")
+
+    result = await harness.service(record=record).search(SearchRequest(query=query))
+
+    (row,) = await search_rows(state)
+    assert row["query_hash"] == query_hash(query)
+    assert row["query_len"] == len(query)
+    assert datetime.fromisoformat(row["ts"]) == NOW
+    order = [status.source for status in result.statuses]
+    assert json.loads(row["sources_json"]) == order
+    assert json.loads(row["statuses_json"]) == [
+        status.model_dump(mode="json") for status in result.statuses
+    ]
+    assert {s["source"]: s["state"] for s in json.loads(row["statuses_json"])} == {
+        "alpha": "error",
+        "bravo": "ok",
+    }
+    assert isinstance(row["latency_ms"], int) and row["latency_ms"] >= 0
+    assert row["filters_json"] == "{}"
+    stored = " ".join(str(value) for value in row.values()).casefold()
+    assert "secret" not in stored and "caf" not in stored
+    stored_row = await state.search_get(row["search_id"])
+    assert stored_row is not None and stored_row.query_hash == query_hash(query)
+
+    (logged,) = [r for r in caplog.records if r.getMessage() == "search.recorded"]
+    assert vars(logged)["query"] == query
+    assert vars(logged)["search_id"] == row["search_id"]
+
+    # Each search gets its own row; with record_searches off nothing is written.
+    await harness.service(record=record).search(SearchRequest(query=query))
+    await harness.service(record=record, federation={"record_searches": False}).search(
+        SearchRequest(query=query)
+    )
+    rows = await search_rows(state)
+    assert len(rows) == 2
+    assert rows[0]["search_id"] != rows[1]["search_id"]
+    assert all(len(r["search_id"]) == 26 for r in rows)  # ULIDs (LLD-platform-v3 IDs)
+
+
+async def test_search_record_filters_json(state: StateStore) -> None:
+    """@spec SRCH-34: the filters a search set are stored in filters_json (owner decision,
+    2026-10-22); filters left at their defaults are not listed."""
+    harness = Harness()
+    harness.add(spec("one"), page("one", "10.1/a"))
+    service = harness.service(record=store_recorder(state.search_put, FakeClock(NOW)))
+    filters = SearchFilters(year_from=2021, work_type="article", oa_only=True)
+    await service.search(SearchRequest(query="q", filters=filters))
+
+    (row,) = await search_rows(state)
+    assert json.loads(row["filters_json"]) == {
+        "year_from": 2021,
+        "work_type": "article",
+        "oa_only": True,
+    }
+
+    # A site set restricts the search too, so it is recorded with the filters.
+    await service.search(SearchRequest(query="q", site_set="v1_docs"))
+    rows = await search_rows(state)
+    assert [json.loads(r["filters_json"]) for r in rows].count({"site_set": "v1_docs"}) == 1
+
+
+async def test_search_record_store_failure_keeps_the_result(state: StateStore) -> None:
+    """@spec SRCH-34: a search_put failure logs a warning and the search still returns."""
+    harness = Harness()
+    harness.add(spec("ready"), page("ready", "10.1/r"))
+
+    async def broken(row: Any) -> None:
+        raise OSError("disk full")
+
+    service = harness.service(record=store_recorder(broken, FakeClock(NOW)))
+    result = await service.search(SearchRequest(query="q"))
+    assert states(result) == {"ready": "ok"}
+    assert await search_rows(state) == []
+
+
+def app_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "research_mcp.app"]
+
+
+async def test_search_writer_queues_off_the_request_path(
+    state: StateStore, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """@spec SRCH-34: the composition root's writer queues a row without waiting for the
+    store, writes it in the background, drops none under load, and drains what is left at
+    shutdown (LLD-search-v4 5.11)."""
+    harness = Harness()
+    harness.add(spec("ready"), page("ready", "10.1/r"))
+    writer = _SearchWriter(state)
+    service = harness.service(record=store_recorder(writer.submit, FakeClock(NOW)))
+
+    # Nothing drains the queue yet: the search returns and its row waits.
+    await service.search(SearchRequest(query="q1"))
+    assert await search_rows(state) == []
+
+    written = anyio.Event()
+    put = state.search_put
+
+    async def put_and_signal(row: Any) -> None:
+        await put(row)
+        written.set()
+
+    monkeypatch.setattr(state, "search_put", put_and_signal)
+    async with anyio.create_task_group() as tasks:
+        tasks.start_soon(writer.run)
+        with anyio.fail_after(5):
+            await written.wait()
+        tasks.cancel_scope.cancel()
+    assert len(await search_rows(state)) == 1
+
+    caplog.set_level(logging.WARNING, logger="research_mcp.app")
+    queued = [f"q{n}" for n in range(2, 1202)]
+    for query in queued:
+        await service.search(SearchRequest(query=query))
+    assert app_warnings(caplog) == []
+
+    await writer.drain()
+    rows = await search_rows(state)
+    assert sorted(row["query_hash"] for row in rows) == sorted(
+        query_hash(q) for q in ["q1", *queued]
+    )
+    # After shutdown a search still returns; its row is dropped with a warning.
+    await service.search(SearchRequest(query="late"))
+    assert app_warnings(caplog) == ["searches.dropped"]
+    assert len(await search_rows(state)) == len(rows)
+
+
+async def test_search_writer_finishes_the_write_in_progress(state: StateStore) -> None:
+    """@spec SRCH-34: cancelling the writer at shutdown lets the row it is writing land, so
+    no row is lost between the queue and the store (LLD-search-v4 5.11)."""
+    writer = _SearchWriter(state)
+    started, release = anyio.Event(), anyio.Event()
+    put = state.search_put
+
+    async def slow_put(row: Any) -> None:
+        started.set()
+        await release.wait()
+        await put(row)
+
+    harness = Harness()
+    harness.add(spec("ready"), page("ready", "10.1/r"))
+    service = harness.service(record=store_recorder(writer.submit, FakeClock(NOW)))
+    await service.search(SearchRequest(query="q"))
+    state.search_put = slow_put  # type: ignore[method-assign]
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(writer.run)
+            await started.wait()
+            tasks.cancel_scope.cancel()
+            release.set()
+    await writer.drain()
+    (row,) = await search_rows(state)
+    assert row["query_hash"] == query_hash("q")

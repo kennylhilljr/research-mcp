@@ -13,6 +13,7 @@ from __future__ import annotations
 import getpass
 import json
 import logging
+import math
 import secrets as stdlib_secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -53,9 +54,10 @@ from research_mcp.platform.stores import (
     CacheStore,
     Database,
     Migrator,
+    SearchRow,
     StateStore,
 )
-from research_mcp.services.federation import FederationService
+from research_mcp.services.federation import FederationService, store_recorder
 from research_mcp.services.works import WorksService
 from research_mcp.settings import Settings, SourceSettings
 from research_mcp.sources.base import SourceAdapter, SourceContext, SourceSpec
@@ -108,6 +110,49 @@ class _StoreSink:
 
     def record(self, call: CallRecord) -> None:
         self._state.record_call(call)
+
+
+class _SearchWriter:
+    """Writes ``searches`` rows off the request path (LLD-search-v4 5.11).
+
+    ``submit`` queues a row without waiting, so a slow or failing store cannot delay or fail
+    a search. The queue is unbounded: a failed write returns at once, so it only grows while
+    writes are slower than searches. ``run`` writes the queue in the daemon's task group and
+    finishes the write in progress when cancelled; ``drain`` writes what is left at
+    shutdown, before the stores close. A failed write is a warning; a row submitted after
+    shutdown is dropped with one.
+    """
+
+    def __init__(self, state: StateStore) -> None:
+        self._state = state
+        self._send, self._receive = anyio.create_memory_object_stream[SearchRow](math.inf)
+
+    async def submit(self, row: SearchRow) -> None:
+        try:
+            self._send.send_nowait(row)
+        except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+            _log.warning("searches.dropped", extra={"operation": "search_put"})
+
+    async def run(self) -> None:
+        async for row in self._receive:
+            with anyio.CancelScope(shield=True):
+                await self._write(row)
+
+    async def drain(self) -> None:
+        self._send.close()
+        while True:
+            try:
+                row = self._receive.receive_nowait()
+            except (anyio.WouldBlock, anyio.EndOfStream, anyio.ClosedResourceError):
+                break
+            await self._write(row)
+        self._receive.close()
+
+    async def _write(self, row: SearchRow) -> None:
+        try:
+            await self._state.search_put(row)
+        except Exception:  # noqa: BLE001 - a lost search record is a warning, never a crash
+            _log.warning("searches.write_failed", extra={"operation": "search_put"})
 
 
 def _bracket(host: str) -> str:
@@ -317,10 +362,13 @@ async def _start(
     token = cache.get(auth.DAEMON_TOKEN)
     # Without a daemon token no request passes the gate, so a random key loses nothing.
     key = auth.cursor_key(token) if token is not None else stdlib_secrets.token_bytes(32)
+    searches = _SearchWriter(state)
     services = Services(
         settings=settings,
         registry=registry,
-        federation=FederationService(registry, settings, key),
+        federation=FederationService(
+            registry, settings, key, record_search=store_recorder(searches.submit, clock)
+        ),
         works=WorksService(registry, settings),
         redactor=runtime.redactor,
     )
@@ -344,10 +392,12 @@ async def _start(
     runtime.scheduler = scheduler
 
     stack.push_async_callback(_flush, state)  # after the loops stop, before the stores close
+    stack.push_async_callback(searches.drain)
     tasks = await stack.enter_async_context(anyio.create_task_group())
     stack.callback(tasks.cancel_scope.cancel)
     await tasks.start(scheduler.run)
     tasks.start_soon(_flush_every_second, state)
+    tasks.start_soon(searches.run)
 
 
 async def _open(stack: AsyncExitStack, path: Path, migrations: Path) -> Database:
