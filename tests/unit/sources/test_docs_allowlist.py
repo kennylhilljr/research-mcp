@@ -107,9 +107,7 @@ def test_exact_page_prefix_admits_only_that_page() -> None:
     )
     assert allowlist.allows("https://syncope.apache.org/docs/4.1/reference-guide.html")
     assert not allowlist.allows("https://syncope.apache.org/docs/4.1/reference-guide.htmlx")
-    assert not allowlist.allows(
-        "https://syncope.apache.org/docs/4.1/reference-guide.html/private"
-    )
+    assert not allowlist.allows("https://syncope.apache.org/docs/4.1/reference-guide.html/private")
     assert not allowlist.allows("https://syncope.apache.org/docs/4.1/")
     assert not allowlist.allows("https://syncope.apache.org/docs/4.1/getting-started.html")
 

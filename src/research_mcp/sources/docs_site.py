@@ -6,10 +6,10 @@ path prefixes the instance may fetch, and either a sitemap or seed pages. M1 del
 ``get`` only, with the allowlist and ``robots.txt``; ``search`` over crawled pages and the
 crawl jobs land in M2 (SPEC-v5 section 14; owner decision, 2026-10-22).
 
-``get`` takes a ``url`` identifier. A URL on another host is not this instance's and gives
-None, so a lookup that reaches every instance asks only the right one. A URL on one of its
-hosts that fails the rest of the allowlist (scheme, port, userinfo, path) or that
-``robots.txt`` disallows is refused with ``blocked_by_policy`` and never fetched (SRC-23).
+``get`` takes a ``url`` identifier. A URL outside the instance's allowlist (another host,
+or its host with the wrong scheme, port, userinfo or path) or one that ``robots.txt``
+disallows is refused with ``blocked_by_policy`` and never fetched (SRC-23; source adapter
+contract v1, errors). Another identifier scheme is not this source's and gives None.
 """
 
 from __future__ import annotations
@@ -248,9 +248,6 @@ class DocsSiteAdapter:
     @translate_errors
     async def get(self, ident: Identifier) -> WorkRecord | None:
         if ident.scheme != "url":
-            return None
-        host = normalize_host(urlsplit(ident.value).hostname or "")
-        if host not in self._allowlist.allowed_hosts:
             return None
         try:
             reply = await self._fetch(ident.value)

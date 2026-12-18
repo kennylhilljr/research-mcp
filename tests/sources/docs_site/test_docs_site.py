@@ -231,12 +231,15 @@ async def test_url_on_its_host_outside_the_allowlist_is_refused_unfetched(
         "https://example.org/guide/",
     ],
 )
-async def test_url_on_another_host_is_not_this_instance(url: str, harness_for: Any) -> None:
-    """@spec SRC-23: Substring and userinfo tricks parse to another host: the instance has no
-    record for it and requests nothing."""
+async def test_url_on_another_host_is_refused_unfetched(url: str, harness_for: Any) -> None:
+    """@spec SRC-23: Substring and userinfo tricks parse to another host, which is outside the
+    allowlist: ``blocked_by_policy`` and nothing is requested."""
     harness = harness_for(configured())
     harness.respond = page
-    assert await harness.adapter.get(Identifier("url", url)) is None
+    with pytest.raises(HttpError) as caught:
+        await harness.adapter.get(Identifier("url", url))
+    assert caught.value.code is ErrorCode.BLOCKED_BY_POLICY
+    assert caught.value.detail == "allowlist"
     assert harness.requests == []
 
 
