@@ -4,8 +4,9 @@
 
 SSRN has no open API of its own, so ``search`` runs a Crossref query limited to the prefix
 (``/prefixes/10.2139/works``) and ``get`` reads ``/works/<doi>``, both with the owner's
-contact as ``mailto`` (Crossref's polite pool). ``get`` answers ``None`` for a DOI whose
-record is not under the prefix, so this source never claims another publisher's work.
+contact as ``mailto`` when one is set (Crossref's polite pool). ``get`` answers ``None``
+for a DOI whose record is not under the prefix, so this source never claims another
+publisher's work.
 SSRN PDFs often need a login, so the source declares no ``fulltext``; each record keeps
 its SSRN abstract id and landing page in ``extra``.
 """
@@ -61,7 +62,8 @@ def _spec() -> SourceSpec:
         id_schemes=frozenset({"doi"}),
         hosts=frozenset({_HOST}),
         auth=None,
-        needs_contact=True,
+        # The catalog lists no credential for SSRN, so a missing contact does not make it
+        # unconfigured; ``mailto`` is sent only when the owner set one.
         # Shares Crossref's polite pool with the crossref source, so it takes less of it
         # than that source does [assumption].
         rate=RateSpec(rps=2, burst=2, concurrency=1),

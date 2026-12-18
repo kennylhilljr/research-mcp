@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -51,10 +52,11 @@ def _registered() -> RegisteredSource:
 async def test_ssrn_search_is_crossref_limited_to_its_prefix(
     harness_for: Any, fixtures_of: Any
 ) -> None:
-    """@spec SRC-20: SSRN search queries Crossref's 10.2139 prefix with the contact."""
+    """@spec SRC-20: SSRN search queries Crossref's 10.2139 prefix, with a contact if set."""
     source = _registered()
     assert source.spec.capabilities == frozenset({Capability.SEARCH, Capability.GET})
-    assert (source.spec.auth, source.spec.needs_contact) == (None, True)
+    # Catalog row 19: no credential, so a missing contact address does not disable it.
+    assert (source.spec.auth, source.spec.needs_contact) == (None, False)
     harness = harness_for(source)
     harness.serve(fixtures_of(source)["search_ok"])
 
@@ -111,3 +113,14 @@ async def test_ssrn_get_of_an_unknown_doi_is_none(harness_for: Any) -> None:
     harness = harness_for(_registered())
     harness.respond = _json_response(404, {"message": "Resource not found."})
     assert await harness.adapter.get(Identifier("doi", "10.2139/ssrn.0")) is None
+
+
+async def test_ssrn_sends_no_mailto_without_a_contact(harness_for: Any, fixtures_of: Any) -> None:
+    """@spec SRC-20: Without a contact address SSRN still searches, with no ``mailto``."""
+    source = _registered()
+    harness = harness_for(source)
+    harness.adapter = ADAPTER(SPEC, replace(harness.adapter.ctx, contact_email=None))
+    harness.serve(fixtures_of(source)["search_ok"])
+    page = await harness.adapter.search(SearchRequest(query="behavioral finance"))
+    assert page.records
+    assert "mailto" not in harness.requests[0].url.params
