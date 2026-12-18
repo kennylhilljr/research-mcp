@@ -19,9 +19,12 @@
   <macro name="issued">
     <choose>
       <if variable="issued">
-        <date variable="issued">
-          <date-part name="year"/>
-        </date>
+        <group>
+          <date variable="issued">
+            <date-part name="year"/>
+          </date>
+          <text variable="year-suffix"/>
+        </group>
       </if>
       <else>
         <text value="n.d."/>
@@ -38,12 +41,17 @@
       </else>
     </choose>
   </macro>
-  <citation>
+  <citation disambiguate-add-year-suffix="true">
     <layout>
       <text macro="author"/>
     </layout>
   </citation>
   <bibliography>
+    <sort>
+      <key macro="author"/>
+      <key variable="issued"/>
+      <key variable="title"/>
+    </sort>
     <layout>
       <group delimiter=" ">
         <text macro="author" suffix="."/>

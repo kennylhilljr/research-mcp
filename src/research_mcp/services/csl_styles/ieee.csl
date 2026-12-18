@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- A compact numeric style after IEEE for research-mcp's cite tool (LLD-search-v4 5.9).
-     Written for this project. cite formats each item on its own, so the entries carry no
-     reference number. -->
+     Written for this project. Entries are numbered in the order cite was given them. -->
 <style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
   <info>
     <title>IEEE (compact)</title>
@@ -33,6 +32,7 @@
   </citation>
   <bibliography>
     <layout suffix=".">
+      <text variable="citation-number" prefix="[" suffix="] "/>
       <group delimiter=", ">
         <text macro="author"/>
         <choose>

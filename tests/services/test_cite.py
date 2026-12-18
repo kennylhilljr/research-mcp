@@ -249,11 +249,46 @@ async def test_text_style_csl_processor(store: CacheStore) -> None:
         "Smith, J. Q., & Doe, J. (2020). Deep learning for cats. Journal of Cats, 12(3), "
         "1\u201310. https://doi.org/10.1234/abc"
     )
-    assert rendered["ieee"].startswith("J. Q. Smith and J. Doe, “Deep learning for cats”")
+    assert rendered["ieee"].startswith("[1] J. Q. Smith and J. Doe, “Deep learning for cats”")
     assert rendered["chicago-author-date"].startswith("Smith, Jane Q., and John Doe. 2020.")
     assert rendered["mla"].startswith("Smith, Jane Q., and John Doe. “Deep learning")
     assert rendered["harvard"].startswith("Smith, J.Q. and Doe, J. (2020)")
     assert len(set(rendered.values())) == len(STYLES)
+
+
+async def test_text_styles_format_the_batch_as_one_bibliography(store: CacheStore) -> None:
+    """@spec SRCH-32: several works in one text call form one bibliography in the named
+    style: same author and year get year suffixes (APA, Chicago, Harvard) and IEEE numbers
+    the entries in the order given; an item the processor rejects costs only itself."""
+    await put_work(
+        store.db,
+        "w4",
+        dict(ARTICLE, id="w4", title="A second paper"),
+        (
+            "arxiv",
+            "2001.00002",
+        ),
+    )
+    cite = service(store, doi_negotiation=False)
+    ids = ["doi:10.1234/abc", "arxiv:2001.00002", "arxiv:2401.00001"]
+    expected = {
+        "apa": ["(2020a)", "(2020b)", "(2024)"],
+        "chicago-author-date": ["2020a.", "2020b.", "2024."],
+        "harvard": ["(2020a)", "(2020b)", "(2024)"],
+        "ieee": ["[1] ", "[2] ", "[3] "],
+    }
+    for style, marks in expected.items():
+        result, _ = await cite.cite(ids, format="text", style=style)
+        assert [i.id for i in result.items] == ids
+        for item, mark in zip(result.items, marks, strict=True):
+            assert mark in item.text, (style, item.text)
+    assert [t.startswith("[") for t in format_text([ARTICLE], "ieee") if t] == [True]
+
+    broken: dict[str, JsonValue] = {"type": "article", "author": "not a list"}
+    texts = format_text([ARTICLE, broken, dict(ARTICLE, title="A second paper")], "apa")
+    assert texts[1] is None
+    assert texts[0] is not None and "(2020a)" in texts[0]
+    assert texts[2] is not None and "(2020b)" in texts[2]
 
 
 def test_every_style_has_a_bundled_csl_file() -> None:
@@ -501,9 +536,8 @@ async def test_unformattable_item_is_missing_with_a_warning(store: CacheStore) -
     assert warnings == [
         "1 item(s) could not be formatted in this style; they are listed as missing"
     ]
-    # A malformed snapshot never raises out of the processor: it formats or yields None.
     (odd,) = format_text([{"type": "article", "author": "not a list", "issued": 7}], "apa")
-    assert odd is None or isinstance(odd, str)
+    assert odd is None
 
 
 async def test_arguments_rejected_before_any_lookup(store: CacheStore) -> None:

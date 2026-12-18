@@ -576,7 +576,9 @@ def _style(style: str) -> Any:
     return loaded
 
 
-def _render(items: Sequence[Mapping[str, JsonValue]], style: str) -> list[str | None]:
+def _bibliography(style: Any, items: Sequence[Mapping[str, JsonValue]]) -> list[str]:
+    """One bibliography of ``items``, in their order, so the style's batch rules apply: the
+    year suffixes of APA, Chicago and Harvard and the reference numbers of IEEE."""
     from citeproc import (
         Citation,
         CitationItem,
@@ -585,24 +587,45 @@ def _render(items: Sequence[Mapping[str, JsonValue]], style: str) -> list[str | 
     )
     from citeproc.source.json import CiteProcJSON  # type: ignore[import-untyped]
 
-    texts: list[str | None] = []
+    data = []
+    for index, item in enumerate(items):
+        fields = {k: v for k, v in item.items() if k in _TEXT_VARIABLES}
+        fields["id"] = f"k{index}"
+        data.append(fields)
+    bibliography = CitationStylesBibliography(style, CiteProcJSON(data), formatter.plain)
+    for fields in data:
+        bibliography.register(Citation([CitationItem(fields["id"])]))
+    entries = bibliography.bibliography()
+    by_key = {
+        ref.key: _clean(entry) for ref, entry in zip(bibliography.items, entries, strict=True)
+    }
+    return [by_key.get(fields["id"], "") for fields in data]
+
+
+def _render(items: Sequence[Mapping[str, JsonValue]], style: str) -> list[str | None]:
     with _citeproc_lock:
         csl_style = _style(style)
-        for item in items:
-            data = {k: v for k, v in item.items() if k in _TEXT_VARIABLES}
-            data["id"] = "item"
-            try:
-                bibliography = CitationStylesBibliography(
-                    csl_style, CiteProcJSON([data]), formatter.plain
-                )
-                bibliography.register(Citation([CitationItem("item")]))
-                text = _clean(bibliography.bibliography()[0])
-            except Exception:  # noqa: BLE001 (a malformed snapshot costs only its own item)
-                text = ""
-            texts.append(text or None)
-    return texts
+        try:
+            texts = _bibliography(csl_style, items)
+        except Exception:  # noqa: BLE001 (a malformed snapshot must not cost the others)
+            good = [index for index, item in enumerate(items) if _formats(csl_style, item)]
+            texts = [""] * len(items)
+            batch = _bibliography(csl_style, [items[index] for index in good]) if good else []
+            for index, text in zip(good, batch, strict=True):
+                texts[index] = text
+    return [text or None for text in texts]
+
+
+def _formats(style: Any, item: Mapping[str, JsonValue]) -> bool:
+    try:
+        _bibliography(style, [item])
+    except Exception:  # noqa: BLE001 (any processor failure marks the item unformattable)
+        return False
+    return True
 
 
 def format_text(items: Sequence[Mapping[str, JsonValue]], style: str) -> list[str | None]:
-    """Each item in ``style``, or ``None`` for an item the processor could not format."""
+    """Each item in ``style``, formatted as one bibliography in the order given, or ``None``
+    for an item the processor could not format. Numbers and year suffixes run over the
+    locally formatted items; text that doi.org formatted has its own."""
     return _render(items, style)
