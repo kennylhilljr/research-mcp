@@ -5,10 +5,10 @@ The texts are in ``docs/contracts/prompts-v3.md``. String arguments are quoted w
 """
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server.mcpserver import MCPServer
 
 DEFAULT_COLUMNS = "research question, method, population, result, limitation"
 DEFAULT_DIMENSIONS = (
@@ -102,7 +102,7 @@ PROMPTS: dict[str, Callable[..., str]] = {
 }
 
 
-def register(mcp: "FastMCP") -> None:
+def register(mcp: "MCPServer[Any]") -> None:
     """Register the seven prompts under their contract names."""
     for name, render in PROMPTS.items():
         mcp.prompt(name=name)(render)

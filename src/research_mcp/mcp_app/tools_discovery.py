@@ -9,7 +9,7 @@ The bounds live in the signatures, so the SDK emits them in each input schema
 signatures through ``@tool_boundary``'s wrapper and resolves them in its own globals.
 """
 
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -30,7 +30,7 @@ from research_mcp.sources.base import GROUPS
 from research_mcp.sources.registry import SourceView, unknown_group_message
 
 if TYPE_CHECKING:
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server.mcpserver import MCPServer
 
 COMPACT_AUTHORS = 3
 # [assumption] SRCH-FR-7 says "a short abstract snippet" without a length.
@@ -74,7 +74,10 @@ def _required[T](service: T | None) -> T:
 def read_only(open_world: bool) -> ToolAnnotations:
     """All four hints, so no client has to guess a default (PLAT-FR-26)."""
     return ToolAnnotations(
-        readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=open_world
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=open_world,
     )
 
 
@@ -126,7 +129,7 @@ def compact(work: Work) -> CompactWork:
 
 
 # @spec PLAT-60
-def register(mcp: "FastMCP", services: Services) -> None:
+def register(mcp: "MCPServer[Any]", services: Services) -> None:
     """Register the discovery tools, each with all four annotations and ``@tool_boundary``."""
     boundary = tool_boundary(services)
 

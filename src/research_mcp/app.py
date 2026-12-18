@@ -38,7 +38,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from research_mcp.core.models import CallRecord, Clock, Sleeper
 from research_mcp.core.specs import SourcePolicy
 from research_mcp.core.timeutil import SystemClock
-from research_mcp.mcp_app.server import Services, build_mcp
+from research_mcp.mcp_app.server import Services, build_mcp, mcp_http_app
 from research_mcp.mcp_app.tools_ops import ReadyChecks, StatusService, redacted_json
 from research_mcp.platform import auth
 from research_mcp.platform.google_adc import GoogleAdcProvider
@@ -543,7 +543,7 @@ async def _start(
     )
     runtime.status = services.status
     mcp = build_mcp(services)
-    mcp_asgi = mcp.streamable_http_app()
+    mcp_asgi = mcp_http_app(mcp)
     await stack.enter_async_context(mcp.session_manager.run())
     runtime.services, runtime.mcp_asgi = services, mcp_asgi
     stack.callback(setattr, runtime, "mcp_asgi", None)
