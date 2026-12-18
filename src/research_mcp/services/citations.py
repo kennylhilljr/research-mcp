@@ -242,16 +242,15 @@ class CitationsService:
     async def _resolve_doi(
         self, ident: Identifier, lookups: Sequence[SourceAdapter], started: float
     ) -> str | None:
-        """The DOI of the work behind a non-DOI ``ident``, from the first source that can
-        look it up; ``None`` when none can."""
+        """The DOI of the work behind a non-DOI ``ident``: each source that can look it up
+        is asked in turn until one gives a DOI; ``None`` when none does."""
         for adapter in lookups:
-            if ident.scheme in adapter.spec.id_schemes:
-                record = await self._lookup(adapter, ident, started)
-                if record is not None:
-                    found = [_normalized(i) for i in record.ids if i.scheme == "doi"]
-                    if found:
-                        return found[0].value
-                return None
+            if ident.scheme not in adapter.spec.id_schemes:
+                continue
+            record = await self._lookup(adapter, ident, started)
+            found = [_normalized(i) for i in record.ids if i.scheme == "doi"] if record else []
+            if found:
+                return found[0].value
         return None
 
     async def _fill_titles(
@@ -386,6 +385,9 @@ class CitationsService:
         slots, doi = self._state(cursor, binding)
         if ident.scheme == "doi":
             doi = ident.value
+        # [assumption] Every registered source that declares ``Capability.CITATIONS`` is
+        # selected (5.7 step 2 selects by capability); today that is OpenCitations, OpenAlex,
+        # Semantic Scholar and ADS, which the LLD's list of three does not name.
         selected = self._registry.select(sorted(GROUPS), Capability.CITATIONS)
         statuses = {item.source: item.skip for item in selected if item.skip is not None}
         runnable = [item for item in selected if item.skip is None]
@@ -428,7 +430,9 @@ class CitationsService:
                 raise errors[0]
             return pages
 
-        answers, failures = await run_sources(calling, fetch, self._settings.federation.deadline_s)
+        # One deadline for the whole call: a DOI resolution already spent part of it.
+        left = max(self._deadline_left(started), 0.0)
+        answers, failures = await run_sources(calling, fetch, left)
         raw, next_slots, answered = self._collect(selected, queries, directions, slots, answers)
         statuses.update(failures)
         statuses.update(answered)
@@ -438,6 +442,8 @@ class CitationsService:
         links = _union(raw)
         await self._fill_titles(links, lookups, limit, started)
         # A lookup can reveal a DOI that joins two links (an OpenAlex id and a DOI).
+        # [assumption] Deduplication is per page, as the merge in search is: the cursor is
+        # capped at a few hundred characters and cannot carry every DOI already listed.
         merged = sorted(_union(links), key=lambda link: DIRECTIONS.index(link.direction))
         finished = [_finished(link) for link in merged[:limit]]
         missing = sum(1 for link in finished if link.title is None)

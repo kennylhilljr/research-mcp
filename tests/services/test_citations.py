@@ -414,3 +414,57 @@ async def test_citations_rejects_bad_id_before_any_call() -> None:
     with pytest.raises(IdentifierError):
         await harness.service().citations("doi_10.1145_x")
     assert harness.calls == []
+
+
+async def test_citations_doi_resolution_tries_each_source() -> None:
+    """@spec SRCH-30: when the first source that can look up a non-DOI id has no DOI for it,
+    the next one is asked."""
+    harness = Harness()
+    harness.add(
+        spec("openalex", "openalex", "arxiv", capabilities=CITES_AND_GETS),
+        records=[rec("openalex", "Root", ("arxiv", "1706.03762"))],
+    )
+    harness.add(spec("opencitations", "doi"), {"citing": ids("doi", "10.1234/a")})
+    harness.add(
+        spec("semantic_scholar", "arxiv", capabilities=CITES_AND_GETS),
+        records=[rec("semantic_scholar", "Root", ("arxiv", "1706.03762"), ("doi", WORK))],
+    )
+
+    result = await harness.service().citations("arXiv:1706.03762", direction="citing")
+
+    assert [g[0] for g in harness.gets[:2]] == ["openalex", "semantic_scholar"]
+    assert {c[0]: c[2] for c in harness.calls}["opencitations"] == Identifier("doi", WORK)
+    assert [link.doi for link in result.links] == ["10.1234/a"]
+
+
+async def test_citations_share_one_deadline() -> None:
+    """@spec SRCH-30: the citation calls run under what is left of the one deadline after a
+    DOI resolution, and a source still running then reports a timeout."""
+    harness = Harness()
+
+    class Slow:
+        def __init__(self, spec: SourceSpec, ctx: SourceContext) -> None:
+            self.spec = spec
+
+        async def citations(
+            self, ident: Identifier, direction: Way, cursor: str | None, limit: int
+        ) -> CitationPage:
+            await anyio.sleep(60)
+            return CitationPage(ids=[])
+
+        async def get(self, ident: Identifier) -> WorkRecord | None:
+            await anyio.sleep(0.4)
+            return rec("slow", "Root", ("arxiv", "1706.03762"), ("doi", WORK))
+
+    harness.adapters.append((spec("slow", "arxiv", capabilities=CITES_AND_GETS), Slow))
+    harness.add(spec("opencitations", "doi"), {"citing": ids("doi", "10.1234/a")})
+    service = harness.service(federation={"deadline_s": 0.5})
+
+    started = anyio.current_time()
+    result = await service.citations("arXiv:1706.03762", direction="citing")
+
+    assert anyio.current_time() - started < 0.75
+    assert {s.source: s.state for s in result.statuses} == {
+        "opencitations": "ok",
+        "slow": "timeout",
+    }
