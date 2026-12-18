@@ -37,6 +37,10 @@ from research_mcp.sources.registry import SourceRegistry
 if TYPE_CHECKING:
     from mcp.server.fastmcp import FastMCP
 
+    from research_mcp.services.citations import CitationsService
+    from research_mcp.services.cite import CiteService
+    from research_mcp.services.integrity import IntegrityService
+
 _log = logging.getLogger(__name__)
 
 INSTRUCTIONS = (
@@ -75,13 +79,21 @@ RETRYABLE = frozenset(
 
 @dataclass(frozen=True)
 class Services:
-    """What the tools call. [assumption] The LLDs name ``build_mcp(services)`` only."""
+    """What the tools call. [assumption] The LLDs name ``build_mcp(services)`` only.
+
+    The M1 services default to ``None`` so a composition that does not wire one still
+    lists every tool (the catalog never changes, LLD-search-v4 7.2); calling a tool whose
+    service is absent returns ``unconfigured``. ``app.py`` wires all of them.
+    """
 
     settings: Settings
     registry: SourceRegistry
     federation: FederationService
     works: WorksService
     redactor: Redactor
+    citations: CitationsService | None = None
+    cite: CiteService | None = None
+    integrity: IntegrityService | None = None
 
 
 def error_result(code: ErrorCode, cid: str, retryable: bool = False) -> CallToolResult:
@@ -215,7 +227,7 @@ def build_mcp(services: Services) -> FastMCP:
     """A new server for each app: stateless JSON over streamable HTTP, loopback only."""
     from mcp.server.transport_security import TransportSecuritySettings
 
-    from research_mcp.mcp_app import resources, tools_discovery
+    from research_mcp.mcp_app import prompts, resources, tools_discovery
 
     root = logging.getLogger()
     before = list(root.handlers)
@@ -237,4 +249,5 @@ def build_mcp(services: Services) -> FastMCP:
             root.removeHandler(handler)
     tools_discovery.register(mcp, services)
     resources.register(mcp, services)
+    prompts.register(mcp)
     return mcp

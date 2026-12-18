@@ -57,7 +57,10 @@ from research_mcp.platform.stores import (
     SearchRow,
     StateStore,
 )
+from research_mcp.services.citations import CitationsService
+from research_mcp.services.cite import CiteService
 from research_mcp.services.federation import FederationService, store_recorder
+from research_mcp.services.integrity import IntegrityService
 from research_mcp.services.works import WorksService
 from research_mcp.settings import Settings, SourceSettings
 from research_mcp.sources.base import SourceAdapter, SourceContext, SourceSpec
@@ -363,14 +366,22 @@ async def _start(
     # Without a daemon token no request passes the gate, so a random key loses nothing.
     key = auth.cursor_key(token) if token is not None else stdlib_secrets.token_bytes(32)
     searches = _SearchWriter(state)
+    works = WorksService(registry, settings)
+    # The integrity service registers its ``integrity_recheck`` handler on the job service,
+    # so the job service exists before the services; it starts after the MCP session
+    # manager, as before, and so stops before it.
+    jobs = JobService(state, clock)
     services = Services(
         settings=settings,
         registry=registry,
         federation=FederationService(
             registry, settings, key, record_search=store_recorder(searches.submit, clock)
         ),
-        works=WorksService(registry, settings),
+        works=works,
         redactor=runtime.redactor,
+        citations=CitationsService(registry, settings, key),
+        cite=CiteService(store, http, works.get_work, deadline_s=settings.federation.deadline_s),
+        integrity=IntegrityService(registry, settings, clock, cache=store, works=works, jobs=jobs),
     )
     mcp = build_mcp(services)
     mcp_asgi = mcp.streamable_http_app()
@@ -378,7 +389,7 @@ async def _start(
     runtime.services, runtime.mcp_asgi = services, mcp_asgi
     stack.callback(setattr, runtime, "mcp_asgi", None)
 
-    runtime.jobs = await stack.enter_async_context(JobService(state, clock))
+    runtime.jobs = await stack.enter_async_context(jobs)
 
     scheduler = Scheduler(state, clock)
     stderr_log = Path(paths.log_dir) / STDERR_LOG

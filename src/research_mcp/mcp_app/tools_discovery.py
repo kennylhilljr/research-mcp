@@ -1,4 +1,5 @@
-"""The M0 discovery tools: ``search``, ``get_work`` and ``list_sources`` (LLD-search-v2 2.1).
+"""The discovery tools (LLD-search-v4 2.1): ``search``, ``get_work`` and ``list_sources`` (M0),
+and ``citations``, ``authors``, ``cite`` and ``check_integrity`` (M1).
 
 Fetched titles, abstracts and snippets reach the client only as ``Untrusted`` (LLD-search-v4 4).
 
@@ -17,9 +18,14 @@ from research_mcp.core.budget import MAX_CURSOR_CHARS
 from research_mcp.core.envelope import ToolResult, Untrusted
 from research_mcp.core.errors import ErrorCode, ToolError
 from research_mcp.core.ids import Identifier
-from research_mcp.core.models import Author, SearchFilters, SearchRequest, Work
+from research_mcp.core.models import Author, AuthorRecord, SearchFilters, SearchRequest, Work
 from research_mcp.mcp_app.server import Services, tool_boundary
+from research_mcp.services.citations import CitationLink
+from research_mcp.services.cite import MAX_IDS as CITE_MAX_IDS
+from research_mcp.services.cite import CiteFormat, CiteResult, CiteStyle
 from research_mcp.services.federation import SITE_SET_TRUNCATED
+from research_mcp.services.integrity import MAX_IDS as INTEGRITY_MAX_IDS
+from research_mcp.services.integrity import IntegrityReport
 from research_mcp.sources.base import GROUPS
 from research_mcp.sources.registry import SourceView, unknown_group_message
 
@@ -49,6 +55,20 @@ GroupName = Annotated[str, Field(min_length=1, max_length=32)]
 FilterText = Annotated[str, Field(min_length=1, max_length=200)]
 # Site-set names match ``[a-z0-9_]{1,40}`` (LLD-sources-v3 3.2); any other name is unknown.
 SiteSetName = Annotated[str, Field(min_length=1, max_length=40)]
+# Any identifier form, bounded as ``get_work``'s ``id`` (LLD-search-v4 2.1).
+WorkId = Annotated[str, Field(min_length=1, max_length=300)]
+Cursor = Annotated[str, Field(min_length=1, max_length=MAX_CURSOR_CHARS)]
+# [assumption] The LLD gives no bounds for these; an ORCID iD, even as a URL, is under 40
+# characters, and a collection name is a short label.
+OrcidText = Annotated[str, Field(min_length=1, max_length=100)]
+CollectionName = Annotated[str, Field(min_length=1, max_length=200)]
+
+
+def _required[T](service: T | None) -> T:
+    """A service the composition root did not wire is ``unconfigured``, not a crash."""
+    if service is None:
+        raise ToolError(ErrorCode.UNCONFIGURED, "This tool is not configured")
+    return service
 
 
 def read_only(open_world: bool) -> ToolAnnotations:
@@ -107,7 +127,7 @@ def compact(work: Work) -> CompactWork:
 
 # @spec PLAT-60
 def register(mcp: "FastMCP", services: Services) -> None:
-    """Register the M0 tools, each with all four annotations and ``@tool_boundary``."""
+    """Register the discovery tools, each with all four annotations and ``@tool_boundary``."""
     boundary = tool_boundary(services)
 
     # @spec SRCH-20, SRCH-22, SRC-31
@@ -126,7 +146,7 @@ def register(mcp: "FastMCP", services: Services) -> None:
         repository: FilterText | None = None,
         limit: Annotated[int, Field(ge=1, le=50)] = 20,
         per_source_limit: Annotated[int, Field(ge=1, le=25)] = 10,
-        cursor: Annotated[str, Field(min_length=1, max_length=MAX_CURSOR_CHARS)] | None = None,
+        cursor: Cursor | None = None,
         detail: Literal["compact", "full"] = "compact",
     ) -> ToolResult[list[CompactWork] | list[Work]]:
         """Search many sources at once; one merged, ranked page with a status per source."""
@@ -184,3 +204,59 @@ def register(mcp: "FastMCP", services: Services) -> None:
             and (state is None or view.state.partition("(")[0] == state)
         ]
         return ToolResult[list[SourceView]](data=views)
+
+    # @spec SRCH-20, SRCH-21
+    @mcp.tool(annotations=read_only(open_world=True))
+    @boundary
+    async def citations(
+        id: WorkId,
+        direction: Literal["citing", "cited", "both"] = "both",
+        limit: Annotated[int, Field(ge=1, le=100)] = 25,
+        cursor: Cursor | None = None,
+    ) -> ToolResult[list[CitationLink]]:
+        """Works that cite this work and works it cites, merged across citation sources."""
+        result = await _required(services.citations).citations(id, direction, limit, cursor)
+        return ToolResult[list[CitationLink]](
+            data=result.links,
+            source_status=result.statuses,
+            warnings=result.warnings,
+            next_cursor=result.next_cursor,
+        )
+
+    # @spec SRCH-20, SRCH-21
+    @mcp.tool(annotations=read_only(open_world=True))
+    @boundary
+    async def authors(
+        query: Annotated[str, Field(min_length=1, max_length=500)] | None = None,
+        orcid: OrcidText | None = None,
+        limit: Annotated[int, Field(ge=1, le=25)] = 10,
+    ) -> ToolResult[list[AuthorRecord]]:
+        """Author records with identifiers, merged across sources; give a query or an ORCID."""
+        records, statuses = await services.works.authors(query, orcid, limit)
+        return ToolResult[list[AuthorRecord]](data=records, source_status=statuses)
+
+    # @spec SRCH-20, SRCH-21
+    @mcp.tool(annotations=read_only(open_world=True))
+    @boundary
+    async def cite(
+        ids: Annotated[list[WorkId], Field(max_length=CITE_MAX_IDS)] = [],  # noqa: B006 - the SDK validates into a new list per call
+        collection: CollectionName | None = None,
+        # Closed sets: an unknown format or style is rejected before any lookup (SRCH-INV-3).
+        format: CiteFormat = "bibtex",
+        style: CiteStyle = "apa",
+    ) -> ToolResult[CiteResult]:
+        """Citations for works by id or collection, in BibTeX, CSL-JSON, RIS or styled text."""
+        result, warnings = await _required(services.cite).cite(ids, collection, format, style)
+        return ToolResult[CiteResult](data=result, warnings=warnings)
+
+    # @spec SRCH-20, SRCH-21
+    @mcp.tool(annotations=read_only(open_world=True))
+    @boundary
+    async def check_integrity(
+        ids: Literal["cache"]
+        | Annotated[list[WorkId], Field(min_length=1, max_length=INTEGRITY_MAX_IDS)],
+    ) -> ToolResult[IntegrityReport]:
+        """Retractions, corrections and expressions of concern; "cache" re-checks the cache."""
+        service = _required(services.integrity)
+        report, statuses, warnings = await service.check_integrity(ids)
+        return ToolResult[IntegrityReport](data=report, source_status=statuses, warnings=warnings)
