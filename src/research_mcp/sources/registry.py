@@ -3,7 +3,9 @@
 Adapters are found by scanning the ``research_mcp.sources`` package (2.3); instance kinds
 also get one source per settings entry whose ``instance_of`` names them. A module with a
 ``SPEC`` and no ``ADAPTER`` is a helper (5.13, ``doi_resolver``): it gives ``policy`` its
-hosts and rate limit and is never listed, selected or checked as a source. Credential
+hosts and rate limit and is never listed, selected or checked as a source. A module's
+``REQUIRED_SETTINGS`` names the ``sources.<id>`` keys it cannot work without (LLD-sources-v4
+2.3, row 4a). Credential
 presence, health, the daily call count and extra detection come in as callables, so
 nothing here imports the secrets, health or store modules.
 """
@@ -80,6 +82,7 @@ class RegisteredSource:
     adapter_cls: type[SourceAdapter]
     settings: SourceSettings
     instance: BaseModel | None
+    required_settings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -121,6 +124,18 @@ class _Kind:
     adapter_cls: type[SourceAdapter]
     model: type[BaseModel]
     build: InstanceBuilder
+
+
+def _required_settings(module: ModuleType) -> tuple[str, ...]:
+    """A module's ``REQUIRED_SETTINGS``; anything but a tuple of names is a construction error."""
+    names = getattr(module, "REQUIRED_SETTINGS", ())
+    if not isinstance(names, tuple) or not all(isinstance(n, str) and n for n in names):
+        raise ValueError(f"{module.__name__}.REQUIRED_SETTINGS is not a tuple of setting names")
+    return names
+
+
+def _is_unset(value: object) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
 
 
 def _spec_modules(modules: Iterable[str] | None) -> Iterator[ModuleType]:
@@ -175,7 +190,7 @@ class SourceRegistry:
             elif model is not None and build is not None:
                 kinds[spec.id] = _Kind(spec, module.ADAPTER, model, build)
             else:
-                self._add(spec, module.ADAPTER, None)
+                self._add(spec, module.ADAPTER, None, _required_settings(module))
         for spec, adapter_cls in extra_adapters:
             self._add(spec, adapter_cls, None)
         self._add_instances(kinds)
@@ -192,11 +207,17 @@ class SourceRegistry:
         self._helpers[spec.id] = spec
 
     def _add(
-        self, spec: SourceSpec, adapter_cls: type[SourceAdapter], instance: BaseModel | None
+        self,
+        spec: SourceSpec,
+        adapter_cls: type[SourceAdapter],
+        instance: BaseModel | None,
+        required_settings: tuple[str, ...] = (),
     ) -> None:
         self._taken(spec.id)
         settings = self._settings.sources.get(spec.id) or SourceSettings()
-        self._sources[spec.id] = RegisteredSource(spec, adapter_cls, settings, instance)
+        self._sources[spec.id] = RegisteredSource(
+            spec, adapter_cls, settings, instance, required_settings
+        )
 
     def _add_instances(self, kinds: dict[str, _Kind]) -> None:
         configured: set[str] = set()
@@ -360,9 +381,9 @@ class SourceRegistry:
         enabled = source.settings.enabled
         return source.spec.enabled_by_default if enabled is None else enabled
 
-    # @spec SRC-3, SRC-4, SRC-5
+    # @spec SRC-3, SRC-4, SRC-5, SRC-28
     def _own_skip(self, source: RegisteredSource) -> _Skip | None:
-        """Rows 1 to 6 of the selection table; the first match wins."""
+        """Rows 1 to 6 and 4a of the selection table (LLD-sources-v4 5.2); the first match wins."""
         spec = source.spec
         if not self._enabled(source):
             return _Skip(
@@ -397,6 +418,14 @@ class SourceRegistry:
                 "`contact.email` is not set.",
                 "Set `contact.email` to your own address: "
                 "`research-mcp config set contact.email <address>`",
+            )
+        fields = source.settings.model_extra or {}
+        key = next((k for k in source.required_settings if _is_unset(fields.get(k))), None)
+        if key is not None:
+            return _Skip(
+                "unconfigured",
+                f"`sources.{spec.id}.{key}` is not set.",
+                f"Set it: `research-mcp config set sources.{spec.id}.{key} <value>`",
             )
         if spec.id in self._needs_instance:
             name, kind = (
