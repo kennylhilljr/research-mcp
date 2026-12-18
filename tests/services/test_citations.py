@@ -440,6 +440,12 @@ async def test_citations_doi_resolution_tries_each_source() -> None:
 async def test_citations_share_one_deadline() -> None:
     """@spec SRCH-30: the citation calls run under what is left of the one deadline after a
     DOI resolution, and a source still running then reports a timeout."""
+    # Real time, so the margins are wide enough for a loaded host: OpenCitations has
+    # deadline_s - resolve_s (1.0 s) to answer, and the call ends at about deadline_s if the
+    # deadline is shared but at about deadline_s + resolve_s if the citation calls get a
+    # fresh one, so the bound halfway between leaves resolve_s / 2 (0.3 s) of slack.
+    resolve_s = 0.6
+    deadline_s = 1.6
     harness = Harness()
 
     class Slow:
@@ -453,17 +459,17 @@ async def test_citations_share_one_deadline() -> None:
             return CitationPage(ids=[])
 
         async def get(self, ident: Identifier) -> WorkRecord | None:
-            await anyio.sleep(0.4)
+            await anyio.sleep(resolve_s)
             return rec("slow", "Root", ("arxiv", "1706.03762"), ("doi", WORK))
 
     harness.adapters.append((spec("slow", "arxiv", capabilities=CITES_AND_GETS), Slow))
     harness.add(spec("opencitations", "doi"), {"citing": ids("doi", "10.1234/a")})
-    service = harness.service(federation={"deadline_s": 0.5})
+    service = harness.service(federation={"deadline_s": deadline_s})
 
     started = anyio.current_time()
     result = await service.citations("arXiv:1706.03762", direction="citing")
 
-    assert anyio.current_time() - started < 0.75
+    assert anyio.current_time() - started < deadline_s + resolve_s / 2
     assert {s.source: s.state for s in result.statuses} == {
         "opencitations": "ok",
         "slow": "timeout",
