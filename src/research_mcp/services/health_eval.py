@@ -159,13 +159,22 @@ def _degraded(inp: EvalInputs) -> str | None:
             return f"{errors} of the last {len(calls)} calls failed."
         if inp.baseline_p95_ms is not None and _p95(calls) > LATENCY_FACTOR * inp.baseline_p95_ms:
             return f"p95 latency {_p95(calls)} ms is over 3x the {inp.baseline_p95_ms} ms baseline."
-    # A long wait sets ``rate_limited_until`` and is rule 6; a 429 left in ``last_calls``
-    # is therefore read as a short one [assumption: CallSummary carries no wait].
-    if any(c.status == 429 for c in calls):
+    if any(_short_429(c, inp.rate_limited_until) for c in calls):
         return "The provider answered 429 (rate limit) recently."
     if inp.quota_pct is not None and inp.quota_pct < QUOTA_LOW_PCT:
         return f"Quota is at {inp.quota_pct:.0f}%."
     return None
+
+
+def _short_429(call: CallSummary, rate_limited_until: datetime | None) -> bool:
+    """A 429 retried within 60 s. ``CallSummary`` carries no wait, so a 429 that started the
+    stored cool-off (more than 60 s before ``rate_limited_until``) is the long kind, which
+    is rule 6 and clears at its time (HLTH-12) [assumption]. A budget 429 is rule 5."""
+    if call.status != 429 or call.error_code == "budget_exhausted":
+        return False
+    if rate_limited_until is None or call.ts > rate_limited_until:
+        return True
+    return (rate_limited_until - call.ts).total_seconds() <= SHORT_RETRY_S
 
 
 def _credential(inp: EvalInputs, state: CredentialState) -> list[CredentialStateView]:
@@ -174,7 +183,7 @@ def _credential(inp: EvalInputs, state: CredentialState) -> list[CredentialState
     )
 
 
-# @spec HLTH-10
+# @spec HLTH-10, HLTH-12
 def evaluate_source(inp: EvalInputs) -> Evaluation:
     """Apply the source state table; the first rule that holds, the most severe, wins.
 

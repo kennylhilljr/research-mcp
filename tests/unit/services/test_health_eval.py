@@ -172,6 +172,31 @@ def test_rate_limited_sets_and_clears_at_its_time() -> None:
     )
 
 
+def test_long_429_does_not_linger_as_degraded() -> None:
+    """@spec HLTH-12: A long 429 does not keep the source degraded after its cool-off."""
+    until = NOW + timedelta(minutes=10)
+    long_429 = CallSummary(ts=NOW, status=429, error_code="rate_limited", latency_ms=10)
+    later = until + timedelta(seconds=1)
+    assert (
+        evaluate_source(inputs(last_calls=[long_429], rate_limited_until=until, now=later)).state
+        == "ok"
+    )
+    short = CallSummary(
+        ts=until - timedelta(seconds=30), status=429, error_code="rate_limited", latency_ms=10
+    )
+    assert (
+        evaluate_source(inputs(last_calls=[short], rate_limited_until=until, now=later)).state
+        == "degraded"
+    )
+    after = CallSummary(ts=later, status=429, error_code="rate_limited", latency_ms=10)
+    assert (
+        evaluate_source(inputs(last_calls=[after], rate_limited_until=until, now=later)).state
+        == "degraded"
+    )
+    budget = CallSummary(ts=NOW, status=429, error_code="budget_exhausted", latency_ms=10)
+    assert evaluate_source(inputs(last_calls=[budget])).state == "ok"
+
+
 def test_budget_exhausted_sets_and_clears_at_its_time() -> None:
     """@spec HLTH-12: budget_exhausted(reset) from a provider response clears at the reset time."""
     reset = NOW + timedelta(hours=3)
