@@ -9,7 +9,10 @@ The checks are keyed by capability (M1-plan-v6 2.2): checks 1 and 2 belong to ``
 the ``get_ok`` mapping check to ``get``, and checks 3 to 6 call the first method the
 source declares, so a source without ``search`` is never searched. A source that declares
 only ``fulltext`` (Unpaywall, the open access locator) is called through
-``fulltext_candidates`` with a work that carries the conformance identifier. The fixtures are not
+``fulltext_candidates`` with a work that carries the conformance identifier. An adapter
+that can serve only some identifiers (a docs site serves URLs on its allowlist) names one
+through an optional ``sample_ident()`` method, which the identifier calls use instead of
+the fixed conformance identifier. The fixtures are not
 keyed: every adapter keeps all seven (SRC-FR-8; LLD-sources-v3 3.4 and 5.3).
 """
 
@@ -77,16 +80,28 @@ def work_for(spec: SourceSpec) -> WorkRecord:
     return WorkRecord(ids=[ident_for(spec)], title="Conformance work", provenance=provenance)
 
 
+def ident_of(adapter: SourceAdapter) -> Identifier:
+    """The adapter's ``sample_ident()`` when it defines one, else ``ident_for`` its spec."""
+    sample = getattr(adapter, "sample_ident", None)
+    if callable(sample):
+        ident = sample()
+        assert isinstance(ident, Identifier), "sample_ident() must return an Identifier"
+        return ident
+    return ident_for(adapter.spec)
+
+
 def first_call(source: RegisteredSource) -> Call:
     """The call checks 3 to 6 make: the first method the source declares, in this order."""
     spec = source.spec
-    ident = ident_for(spec)
     calls: list[tuple[Capability, Call]] = [
         (Capability.SEARCH, lambda adapter: adapter.search(request_for(source))),
-        (Capability.GET, lambda adapter: adapter.get(ident)),
-        (Capability.CITATIONS, lambda adapter: adapter.citations(ident, "citing", None, 10)),
+        (Capability.GET, lambda adapter: adapter.get(ident_of(adapter))),
+        (
+            Capability.CITATIONS,
+            lambda adapter: adapter.citations(ident_of(adapter), "citing", None, 10),
+        ),
         (Capability.AUTHORS, lambda adapter: adapter.search_authors("research", None, 10)),
-        (Capability.UPDATES, lambda adapter: adapter.updates(ident)),
+        (Capability.UPDATES, lambda adapter: adapter.updates(ident_of(adapter))),
         (Capability.FULLTEXT, lambda adapter: adapter.fulltext_candidates(work_for(spec))),
     ]
     for capability, call in calls:
@@ -136,7 +151,7 @@ async def check_get_ok(source: RegisteredSource, harness_for: HarnessFor, fx: An
     """For ``get``: ``get_ok`` maps to one record with normalized identifiers and provenance."""
     harness = harness_for(source)
     harness.serve(fx["get_ok"])
-    record = await harness.adapter.get(ident_for(source.spec))
+    record = await harness.adapter.get(ident_of(harness.adapter))
     assert isinstance(record, WorkRecord), "get_ok gave no record"
     check_record(record, source, harness)
     return harness
@@ -427,3 +442,37 @@ async def test_conformance_reaches_a_fulltext_only_source(
     await run_conformance(source, harness_for, fixtures_of, counting_stream)
     # Checks 3 to 6 each called it once.
     assert FulltextOnlyAdapter.located == 4
+
+
+class AllowlistedGetAdapter(GetOnlyAdapter):
+    """A get-only source that serves only its own URLs, like a ``docs_site`` instance."""
+
+    SAMPLE = Identifier("url", "https://api.fake-source.org/docs/page")
+    asked: list[Identifier] = []
+
+    def sample_ident(self) -> Identifier:
+        return self.SAMPLE
+
+    async def get(self, ident: Identifier) -> WorkRecord | None:
+        type(self).asked.append(ident)
+        if ident != self.SAMPLE:
+            raise HttpError(ErrorCode.BLOCKED_BY_POLICY)
+        return await super().get(ident)
+
+
+async def test_conformance_uses_the_adapters_sample_ident(
+    conformance: SourceRegistry,
+    harness_for: HarnessFor,
+    fixtures_of: Any,
+    counting_stream: Any,
+) -> None:
+    """@spec SRC-6: An adapter that serves only its own identifiers is called with its
+    ``sample_ident()``, so checks 3 to 6 and the ``get_ok`` check reach the upstream."""
+    fake = conformance.get(FAKE_SPEC.id)
+    assert fake is not None
+    spec = dataclasses.replace(FAKE_SPEC, id="fake_get", capabilities=frozenset({Capability.GET}))
+    AllowlistedGetAdapter.asked = []
+    source = RegisteredSource(spec, AllowlistedGetAdapter, fake.settings, None)
+    await run_conformance(source, harness_for, fixtures_of, counting_stream)
+    assert AllowlistedGetAdapter.asked
+    assert set(AllowlistedGetAdapter.asked) == {AllowlistedGetAdapter.SAMPLE}
