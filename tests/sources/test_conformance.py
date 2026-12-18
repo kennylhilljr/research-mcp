@@ -7,7 +7,9 @@ and a ``FakeSleeper``, so retries and waits are recorded and nothing sleeps for 
 
 The checks are keyed by capability (M1-plan-v6 2.2): checks 1 and 2 belong to ``search``,
 the ``get_ok`` mapping check to ``get``, and checks 3 to 6 call the first method the
-source declares, so a source without ``search`` is never searched. The fixtures are not
+source declares, so a source without ``search`` is never searched. A source that declares
+only ``fulltext`` (Unpaywall, the open access locator) is called through
+``fulltext_candidates`` with a work that carries the conformance identifier. The fixtures are not
 keyed: every adapter keeps all seven (SRC-FR-8; LLD-sources-v3 3.4 and 5.3).
 """
 
@@ -15,6 +17,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +25,14 @@ import pytest
 
 from research_mcp.core.errors import ErrorCode, HttpError
 from research_mcp.core.ids import Identifier, parse_any
-from research_mcp.core.models import JsonValue, SearchPage, SearchRequest, WorkRecord
+from research_mcp.core.models import (
+    FulltextCandidate,
+    JsonValue,
+    Provenance,
+    SearchPage,
+    SearchRequest,
+    WorkRecord,
+)
 from research_mcp.platform.http import MAX_ATTEMPTS, RETRIED_5XX
 from research_mcp.sources.base import Capability, SourceAdapter, SourceSpec, translate_errors
 from research_mcp.sources.registry import RegisteredSource, SourceRegistry
@@ -56,6 +66,17 @@ def ident_for(spec: SourceSpec) -> Identifier:
     return Identifier(scheme, CONFORMANCE_IDS[scheme])
 
 
+def work_for(spec: SourceSpec) -> WorkRecord:
+    """A work carrying the conformance identifier, for ``fulltext_candidates``."""
+    provenance = Provenance(
+        source="conformance",
+        upstream_id="1",
+        adapter_version="1",
+        retrieved_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    return WorkRecord(ids=[ident_for(spec)], title="Conformance work", provenance=provenance)
+
+
 def first_call(source: RegisteredSource) -> Call:
     """The call checks 3 to 6 make: the first method the source declares, in this order."""
     spec = source.spec
@@ -66,6 +87,7 @@ def first_call(source: RegisteredSource) -> Call:
         (Capability.CITATIONS, lambda adapter: adapter.citations(ident, "citing", None, 10)),
         (Capability.AUTHORS, lambda adapter: adapter.search_authors("research", None, 10)),
         (Capability.UPDATES, lambda adapter: adapter.updates(ident)),
+        (Capability.FULLTEXT, lambda adapter: adapter.fulltext_candidates(work_for(spec))),
     ]
     for capability, call in calls:
         if capability in spec.capabilities:
@@ -374,3 +396,34 @@ async def test_conformance_fails_for_a_broken_adapter(
     )
     with pytest.raises((AssertionError, KeyError, HttpError, pytest.fail.Exception)):
         await run_conformance(source, harness_for, fixtures_of, counting_stream)
+
+
+class FulltextOnlyAdapter(FakeAdapter):
+    """A source that declares only ``fulltext``, like Unpaywall: it looks the work's DOI up."""
+
+    located = 0
+
+    @translate_errors
+    async def fulltext_candidates(self, work: WorkRecord) -> list[FulltextCandidate]:
+        type(self).located += 1
+        record = await self.get(work.ids[0])
+        return [] if record is None else await super().fulltext_candidates(record)
+
+
+async def test_conformance_reaches_a_fulltext_only_source(
+    conformance: SourceRegistry,
+    harness_for: HarnessFor,
+    fixtures_of: Any,
+    counting_stream: Any,
+) -> None:
+    """@spec SRC-6: A source that declares only ``fulltext`` is checked through
+    ``fulltext_candidates`` instead of failing for want of a callable capability."""
+    fake = conformance.get(FAKE_SPEC.id)
+    assert fake is not None
+    spec = dataclasses.replace(
+        FAKE_SPEC, id="fake_fulltext", capabilities=frozenset({Capability.FULLTEXT})
+    )
+    source = RegisteredSource(spec, FulltextOnlyAdapter, fake.settings, None)
+    await run_conformance(source, harness_for, fixtures_of, counting_stream)
+    # Checks 3 to 6 each called it once.
+    assert FulltextOnlyAdapter.located == 4
