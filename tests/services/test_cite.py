@@ -369,7 +369,7 @@ async def test_doi_negotiation_uses_doi_resolver(store: CacheStore) -> None:
         transport=httpx.MockTransport(handler),
     )
     resolve = Resolver()
-    cite = CiteService(store, client, resolve)
+    cite = CiteService(store, client, resolve, doi_negotiation=True)
     try:
         # Stored (w1) and not stored: both have a DOI, so both are negotiated.
         result, warnings = await cite.cite(
@@ -409,7 +409,7 @@ async def test_accept_header_of_each_format(store: CacheStore) -> None:
         return csl if "csl+json" in headers["Accept"] else "TY  - JOUR\nER  - "
 
     http = ScriptedHttp(answer)
-    cite = service(store, http)
+    cite = service(store, http, doi_negotiation=True)
     for format in ("csl-json", "ris"):
         result, warnings = await cite.cite(["doi:10.1234/abc"], format=format)
         assert result.items[0].source == "doi_negotiation" and warnings == []
@@ -442,7 +442,7 @@ async def test_failed_negotiation_falls_back_to_the_snapshot(store: CacheStore) 
         (slow, "bibtex"),
     ]
     for answer, format in cases:
-        cite = service(store, ScriptedHttp(answer), deadline_s=0.05)
+        cite = service(store, ScriptedHttp(answer), deadline_s=0.05, doi_negotiation=True)
         result, warnings = await cite.cite(["doi:10.1234/abc", "doi:10.9999/none"], format=format)
         assert [(i.work_id, i.source) for i in result.items] == [("w1", "csl_snapshot")]
         assert result.missing == ["doi:10.9999/none"]
@@ -464,6 +464,36 @@ async def test_negotiation_off_formats_locally_with_a_warning(store: CacheStore)
         "DOI content negotiation is off (cite.doi_negotiation); 1 item(s) with a DOI were "
         "formatted from the CSL snapshot"
     ]
+
+
+async def test_negotiation_is_off_by_default(store: CacheStore) -> None:
+    """@spec SRCH-32: ``cite.doi_negotiation`` is off by default until the outbound host
+    question in issue #78 is decided (LLD-search-v5 7.2): a work with a DOI is formatted
+    from the CSL snapshot, ``doi.org`` is never asked and no negotiation failure is
+    reported. Turned on, it negotiates through ``doi_resolver`` as before."""
+    http = ScriptedHttp(refuse)
+    cite = CiteService(store, http, Resolver())
+    result, warnings = await cite.cite(["doi:10.1234/abc"])
+    assert [(i.work_id, i.source) for i in result.items] == [("w1", "csl_snapshot")]
+    assert http.calls == []
+    assert not any("negotiation failed" in w for w in warnings)
+    assert warnings == [
+        "DOI content negotiation is off (cite.doi_negotiation); 1 item(s) with a DOI were "
+        "formatted from the CSL snapshot"
+    ]
+
+    bibtex = "@article{Smith_2020, title={Deep learning for cats}}"
+
+    async def answer(url: str, headers: Mapping[str, str]) -> str:
+        return bibtex
+
+    on = ScriptedHttp(answer)
+    result, warnings = await CiteService(store, on, Resolver(), doi_negotiation=True).cite(
+        ["doi:10.1234/abc"]
+    )
+    assert [(i.source, i.text) for i in result.items] == [("doi_negotiation", bibtex)]
+    assert warnings == []
+    assert [(c[0], c[1]) for c in on.calls] == [("https://doi.org/10.1234/abc", "doi_resolver")]
 
 
 def resolved_work() -> Work:
@@ -494,7 +524,7 @@ async def test_unstored_ids_resolve_through_get_work(store: CacheStore) -> None:
         {"pmid:123456": resolved_work()},
         errors={"pmid:999": ErrorCode.UPSTREAM_ERROR},
     )
-    cite = service(store, ScriptedHttp(answer), resolve)
+    cite = service(store, ScriptedHttp(answer), resolve, doi_negotiation=True)
     result, warnings = await cite.cite(["pmid:123456", "pmid:404", "pmid:999"], format="ris")
     assert [(i.id, i.work_id, i.source) for i in result.items] == [
         ("pmid:123456", None, "csl_snapshot")
