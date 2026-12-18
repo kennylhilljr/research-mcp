@@ -8,6 +8,7 @@ both. Time comes from the injected ``Clock`` and every wait goes through the inj
 
 from __future__ import annotations
 
+import math
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from types import TracebackType
@@ -19,6 +20,9 @@ from research_mcp.core.specs import RateSpec
 
 # Float arithmetic on refills may land a hair under a whole token.
 _EPSILON = 1e-9
+# ``Clock.now()`` is a ``datetime``, which resolves microseconds. A wait shorter than
+# that, or one that rounds down to it, may not move the clock, so waits round up.
+_TICKS_PER_SECOND = 1_000_000
 
 
 class TokenBucket:
@@ -48,9 +52,14 @@ class TokenBucket:
         async with self._lock:
             self._refill()
             while self._tokens < 1 - _EPSILON:
-                await self._sleeper.sleep((1 - self._tokens) / self._rate)
+                await self._sleeper.sleep(_wait_for(1 - self._tokens, self._rate))
                 self._refill()
             self._tokens = max(0.0, self._tokens - 1)
+
+
+def _wait_for(missing: float, rate: float) -> float:
+    """Seconds until ``missing`` tokens refill, rounded up to a whole microsecond."""
+    return math.ceil(missing / rate * _TICKS_PER_SECOND) / _TICKS_PER_SECOND
 
 
 class ConcurrencyGate:
