@@ -2196,6 +2196,7 @@ pdf = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "citeproc-py" },
     { name = "google-auth" },
     { name = "hypothesis" },
     { name = "mypy" },
@@ -2235,6 +2236,7 @@ provides-extras = ["pdf", "embeddings", "macos", "gcp", "cite"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "citeproc-py" },
     { name = "google-auth" },
     { name = "hypothesis" },
     { name = "mypy" },

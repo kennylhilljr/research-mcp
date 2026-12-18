@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A compact style after MLA (9th edition) for research-mcp's cite tool
+     (LLD-search-v4 5.9). Written for this project. -->
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+  <info>
+    <title>MLA (compact)</title>
+    <id>research-mcp/mla</id>
+    <updated>2026-12-17T00:00:00+00:00</updated>
+  </info>
+  <macro name="author">
+    <names variable="author">
+      <name name-as-sort-order="first" and="text" sort-separator=", " delimiter=", "
+            delimiter-precedes-last="always" et-al-min="3" et-al-use-first="1"/>
+      <substitute>
+        <names variable="editor"/>
+      </substitute>
+    </names>
+  </macro>
+  <macro name="access">
+    <choose>
+      <if variable="DOI">
+        <text variable="DOI" prefix="https://doi.org/"/>
+      </if>
+      <else>
+        <text variable="URL"/>
+      </else>
+    </choose>
+  </macro>
+  <citation>
+    <layout>
+      <text macro="author"/>
+    </layout>
+  </citation>
+  <bibliography>
+    <layout suffix=".">
+      <group delimiter=" ">
+        <text macro="author" suffix="."/>
+        <choose>
+          <if type="book report" match="any">
+            <text variable="title" font-style="italic" suffix="."/>
+          </if>
+          <else>
+            <text variable="title" quotes="true" suffix="."/>
+          </else>
+        </choose>
+        <group delimiter=", ">
+          <text variable="container-title" font-style="italic"/>
+          <text variable="publisher"/>
+          <text variable="volume" prefix="vol. "/>
+          <text variable="issue" prefix="no. "/>
+          <date variable="issued">
+            <date-part name="year"/>
+          </date>
+          <text variable="page" prefix="pp. "/>
+          <text macro="access"/>
+        </group>
+      </group>
+    </layout>
+  </bibliography>
+</style>

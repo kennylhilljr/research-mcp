@@ -48,6 +48,8 @@ dev = [
     "types-psutil",
     # The gcp extra's library, so the Google sign-in tests run its real refresh offline.
     "google-auth",
+    # The cite extra's CSL processor, so the text citation tests run in CI.
+    "citeproc-py",
 ]
 
 [build-system]

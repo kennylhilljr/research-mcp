@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A compact numeric style after IEEE for research-mcp's cite tool (LLD-search-v4 5.9).
+     Written for this project. cite formats each item on its own, so the entries carry no
+     reference number. -->
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+  <info>
+    <title>IEEE (compact)</title>
+    <id>research-mcp/ieee</id>
+    <updated>2026-12-17T00:00:00+00:00</updated>
+  </info>
+  <macro name="author">
+    <names variable="author">
+      <name initialize-with=". " and="text" delimiter=", " delimiter-precedes-last="never"/>
+      <substitute>
+        <names variable="editor"/>
+      </substitute>
+    </names>
+  </macro>
+  <macro name="access">
+    <choose>
+      <if variable="DOI">
+        <text variable="DOI" prefix="doi: "/>
+      </if>
+      <else>
+        <text variable="URL" prefix="[Online]. Available: "/>
+      </else>
+    </choose>
+  </macro>
+  <citation>
+    <layout>
+      <text macro="author"/>
+    </layout>
+  </citation>
+  <bibliography>
+    <layout suffix=".">
+      <group delimiter=", ">
+        <text macro="author"/>
+        <choose>
+          <if type="book report" match="any">
+            <text variable="title" font-style="italic"/>
+            <text variable="publisher"/>
+          </if>
+          <else>
+            <text variable="title" quotes="true"/>
+            <text variable="container-title" font-style="italic"/>
+            <text variable="volume" prefix="vol. "/>
+            <text variable="issue" prefix="no. "/>
+            <text variable="page" prefix="pp. "/>
+          </else>
+        </choose>
+        <date variable="issued">
+          <date-part name="year"/>
+        </date>
+        <text macro="access"/>
+      </group>
+    </layout>
+  </bibliography>
+</style>
