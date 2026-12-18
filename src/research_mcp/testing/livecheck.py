@@ -50,6 +50,7 @@ from research_mcp.platform.http import MAX_CONNECTIONS, HttpClient, McpReply
 from research_mcp.platform.mcp_client import McpClient
 from research_mcp.platform.redact import Redactor
 from research_mcp.platform.secrets import SecretCache, SecretProvider, SecretRef
+from research_mcp.services.credentials import GOOGLE_SIGNIN
 from research_mcp.settings import Settings, SourceSettings
 from research_mcp.sources.base import (
     ID_PATTERN,
@@ -550,16 +551,29 @@ class _AnyioSleeper:
 
 
 def secret_refs(registry: SourceRegistry) -> tuple[dict[str, SecretRef], dict[str, str]]:
-    """Every Keychain item a source declares, and each source's first item (as the daemon)."""
+    """Every credential a source declares, and each source's first one, as the daemon maps
+    them (``app.secret_refs``).
+
+    ``GOOGLE_SIGNIN`` is a ``gcloud_adc`` reference (LLD-platform-v3 4.2), read only while a
+    source that uses it is enabled; every other name is a Keychain item.
+    """
     refs: dict[str, SecretRef] = {}
     by_source: dict[str, str] = {}
     for source in registry.all():
         spec_auth = source.spec.auth
-        if spec_auth is None or not spec_auth.secrets:
+        if spec_auth is None:
             continue
-        for name in spec_auth.secrets:
-            refs.setdefault(name, SecretRef("keychain", name, f"research-mcp/{name}"))
-        by_source[source.spec.id] = spec_auth.secrets[0]
+        # The settings alone, as the registry decides it: no credential is read here.
+        setting = source.settings.enabled
+        enabled = source.spec.enabled_by_default if setting is None else setting
+        names = [n for n in spec_auth.secrets if n != GOOGLE_SIGNIN or enabled]
+        for name in names:
+            if name == GOOGLE_SIGNIN:
+                refs.setdefault(name, SecretRef("gcloud_adc", name, ""))
+            else:
+                refs.setdefault(name, SecretRef("keychain", name, f"research-mcp/{name}"))
+        if names:
+            by_source[source.spec.id] = names[0]
     return refs, by_source
 
 

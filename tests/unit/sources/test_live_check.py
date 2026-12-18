@@ -19,9 +19,10 @@ import httpx
 import pytest
 
 from research_mcp import cli
+from research_mcp.app import ProviderRouter
 from research_mcp.core.specs import AuthSpec, ProbeSpec
 from research_mcp.platform.redact import Redactor
-from research_mcp.platform.secrets import FakeProvider
+from research_mcp.platform.secrets import FakeProvider, Secret, SecretRef, SecretState
 from research_mcp.settings import Settings
 from research_mcp.sources.base import SourceSpec
 from research_mcp.testing import livecheck
@@ -38,6 +39,36 @@ KEYED_AUTH = AuthSpec(
     origins=("https://api.fake-source.org",),
     signup_url="https://fake-source.org/signup",
 )
+
+
+SIGNIN_TOKEN = "ya29.fake0signin0token0for0tests"
+SIGNIN_AUTH = AuthSpec(
+    secrets=("GOOGLE_SIGNIN",),
+    required=True,
+    placement="bearer",
+    param="",
+    origins=("https://discoveryengine.googleapis.com",),
+    signup_url="https://cloud.google.com/sdk/gcloud/reference/auth/application-default",
+)
+
+
+class FakeSignIn:
+    """A ``GoogleAdcProvider`` stand-in: serves only ``gcloud_adc`` references."""
+
+    def __init__(self) -> None:
+        self.read: list[SecretRef] = []
+
+    def get(self, ref: SecretRef) -> tuple[SecretState, Secret | None]:
+        self.read.append(ref)
+        if ref.backend != "gcloud_adc":
+            return SecretState.MISSING, None
+        return SecretState.OK, Secret(ref, SIGNIN_TOKEN)
+
+    def metadata(self, ref: SecretRef) -> Any:
+        return None
+
+    def set(self, ref: SecretRef, value: str) -> None:
+        raise AssertionError("the live check never writes a credential")
 
 
 class OfflineSettings(Settings):
@@ -93,7 +124,7 @@ async def check(
     handler: Callable[[httpx.Request], Any] | None = None,
     ids: list[str] | None = None,
     refresh: bool = True,
-    provider: FakeProvider | None = None,
+    provider: Any = None,
     settings: Settings | None = None,
     seen: list[httpx.Request] | None = None,
 ) -> tuple[list[livecheck.LiveResult], list[str]]:
@@ -294,6 +325,61 @@ async def test_disabled_or_unconfigured_source_is_skipped_without_a_call(tmp_pat
         ("fake_off", "skipped (disabled)"),
     ]
     assert seen == []
+
+
+async def test_google_signin_is_a_gcloud_adc_reference_as_in_the_daemon(tmp_path: Path) -> None:
+    """@spec SRC-25: the live check maps GOOGLE_SIGNIN to the gcloud_adc backend, as the daemon
+    does, so a Vertex instance with a sign-in is configured and the token reaches no other
+    host; a disabled source that uses it never reads it."""
+    vertex = spec(
+        id="fake_vertex",
+        hosts=FAKE_SPEC.hosts | {"discoveryengine.googleapis.com"},
+        auth=SIGNIN_AUTH,
+    )
+    keychain, google = FakeProvider({}), FakeSignIn()
+    seen: list[httpx.Request] = []
+
+    results, _ = await check(
+        tmp_path, [vertex], refresh=False, provider=ProviderRouter(keychain, google), seen=seen
+    )
+
+    assert [(r.source, r.state) for r in results] == [("fake_vertex", "ok")]
+    assert google.read == [SecretRef("gcloud_adc", "GOOGLE_SIGNIN", "")]
+    assert not any("GOOGLE_SIGNIN" in " ".join(argv) for argv in keychain.argv)
+    assert seen and all(r.url.host != "discoveryengine.googleapis.com" for r in seen)
+    assert not any(SIGNIN_TOKEN in str(r.headers) or SIGNIN_TOKEN in str(r.url) for r in seen)
+
+    off = OfflineSettings(sources={"fake_vertex": {"enabled": False}})
+    off_google = FakeSignIn()
+    results, _ = await check(
+        tmp_path,
+        [vertex],
+        refresh=False,
+        provider=ProviderRouter(FakeProvider({}), off_google),
+        settings=off,
+    )
+    assert [(r.source, r.state) for r in results] == [("fake_vertex", "skipped (disabled)")]
+    assert off_google.read == []
+
+
+def test_cli_sources_check_routes_gcloud_adc_to_the_google_signin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """@spec SRC-25: ``sources check`` reads GOOGLE_SIGNIN from the Google sign-in provider
+    and every other credential from the Keychain."""
+    from research_mcp.platform import google_adc
+
+    keychain = FakeProvider({"FAKE_KEY": ECHOED})
+    monkeypatch.setattr(cli, "KeychainProvider", lambda user: keychain)
+    monkeypatch.setattr(google_adc, "GoogleAdcProvider", FakeSignIn)
+
+    provider = cli._sources_provider()
+
+    state, secret = provider.get(SecretRef("gcloud_adc", "GOOGLE_SIGNIN", ""))
+    assert state is SecretState.OK and secret is not None and secret.reveal() == SIGNIN_TOKEN
+    state, secret = provider.get(SecretRef("keychain", "FAKE_KEY", "research-mcp/FAKE_KEY"))
+    assert state is SecretState.OK and secret is not None and secret.reveal() == ECHOED
+    assert not any("GOOGLE_SIGNIN" in " ".join(argv) for argv in keychain.argv)
 
 
 async def test_recorded_bodies_are_redacted_before_they_are_written(tmp_path: Path) -> None:

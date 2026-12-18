@@ -286,6 +286,15 @@ def sources_check(
     return 1 if any(r.state.startswith("error") for r in results) else 0
 
 
+def _sources_provider() -> SecretProvider:
+    """The Keychain, with ``gcloud_adc`` references sent to the Google sign-in provider, as
+    the daemon reads them (LLD-platform-v3 4.2). Nothing is read until a credential is."""
+    from research_mcp.app import ProviderRouter
+    from research_mcp.platform.google_adc import GoogleAdcProvider
+
+    return ProviderRouter(KeychainProvider(getpass.getuser()), GoogleAdcProvider())
+
+
 def _cmd_sources(args: argparse.Namespace) -> int:
     if args.sources_command != "check":
         print("usage: research-mcp sources check [--live] [--id ID] [--refresh-fixtures]")
@@ -293,7 +302,7 @@ def _cmd_sources(args: argparse.Namespace) -> int:
     settings = _settings()
     return sources_check(
         settings,
-        KeychainProvider(getpass.getuser()),
+        _sources_provider(),
         live=args.live,
         ids=[args.id] if args.id else None,
         refresh=args.refresh_fixtures,
