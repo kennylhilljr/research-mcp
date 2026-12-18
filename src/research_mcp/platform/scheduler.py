@@ -3,8 +3,9 @@
 asyncio timers stall while the Mac sleeps, so every ``TICK_S`` the scheduler compares the
 wall clock with each job's next due time in ``state.db.schedule_runs``. A daily job that
 was missed, however many days ago, runs once and is then due at its next local time; an
-interval job runs once at start (the first tick of each ``Scheduler``, so on every daemon
-start, whatever ``state.db`` says) and then each time its interval has passed.
+interval job runs the first time it is seen and then each time its interval has passed;
+one marked ``at_start`` also runs on the first tick of each ``Scheduler`` (every daemon
+start), whatever ``state.db`` says.
 """
 
 from __future__ import annotations
@@ -38,9 +39,10 @@ class Daily:
 
 @dataclass(frozen=True)
 class Every:
-    """Every ``seconds``."""
+    """Every ``seconds``; with ``at_start``, also once at each start even when not yet due."""
 
     seconds: float
+    at_start: bool = False
 
 
 class _AnyioSleeper:
@@ -108,8 +110,8 @@ class Scheduler:
                 # First sight of a daily job: due at its next local time, not now.
                 await self._state.schedule_set(entry.name, None, self._next(entry, now))
                 continue
-            # An interval job runs once at start even when state.db says it is not yet due.
-            start_run = at_start and isinstance(entry.schedule, Every)
+            # An at_start interval job runs at start even when state.db says it is not due.
+            start_run = at_start and isinstance(entry.schedule, Every) and entry.schedule.at_start
             if row is not None and now < row.next_due_at and not start_run:
                 continue
             await self._run(entry)

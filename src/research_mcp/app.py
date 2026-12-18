@@ -338,9 +338,9 @@ async def _start(
     async def log_rotate() -> None:
         await anyio.to_thread.run_sync(rotate_stderr_log, stderr_log)
 
-    # Every 15 minutes and once at start (LLD-platform-v3 5.10): an interval job runs on the
-    # scheduler's first tick, which ``tasks.start`` awaits below.
-    scheduler.add("log_rotate", Every(LOG_ROTATE_S), log_rotate)
+    # Every 15 minutes and once at start (LLD-platform-v3 5.10): the scheduler's first tick,
+    # which ``tasks.start`` awaits below, runs it whatever its stored due time.
+    scheduler.add("log_rotate", Every(LOG_ROTATE_S, at_start=True), log_rotate)
     runtime.scheduler = scheduler
 
     stack.push_async_callback(_flush, state)  # after the loops stop, before the stores close
