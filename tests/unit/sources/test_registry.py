@@ -722,7 +722,7 @@ async def test_helper_spec_gives_a_policy_and_stays_out_of_the_listings(
     assert "zz_resolver" not in ids
     assert "zz_resolver" not in {view.id for view in registry.view()}
     assert registry.get("zz_resolver") is None
-    assert registry.by_group("reference") == []
+    assert "zz_resolver" not in {s.spec.id for s in registry.by_group("reference")}
     assert all(s.source != "zz_resolver" for s in registry.select(["reference"], Capability.GET))
     with pytest.raises(ToolError):
         registry.view("zz_resolver")

@@ -1,0 +1,38 @@
+{
+  "batchcomplete": true,
+  "continue": {
+    "sroffset": 3,
+    "continue": "-||"
+  },
+  "query": {
+    "searchinfo": {
+      "totalhits": 97733
+    },
+    "search": [
+      {
+        "ns": 0,
+        "title": "Library of Congress",
+        "pageid": 18944081,
+        "wordcount": 9994,
+        "snippet": "The <span class=\"searchmatch\">Library</span> <span class=\"searchmatch\">of</span> <span class=\"searchmatch\">Congress</span> (LOC) is a research <span class=\"searchmatch\">library</span> in Washington, D.C., serving as the <span class=\"searchmatch\">library</span> and research service for the United States <span class=\"searchmatch\">Congress</span> and",
+        "timestamp": "2026-12-17T19:36:13Z"
+      },
+      {
+        "ns": 0,
+        "title": "Library of Congress Classification",
+        "pageid": 18327,
+        "wordcount": 1938,
+        "snippet": "The <span class=\"searchmatch\">Library</span> <span class=\"searchmatch\">of</span> <span class=\"searchmatch\">Congress</span> Classification (LCC)[1] is a system <span class=\"searchmatch\">of</span> <span class=\"searchmatch\">library</span> classification developed by the <span class=\"searchmatch\">Library</span> <span class=\"searchmatch\">of</span> <span class=\"searchmatch\">Congress</span> in the United States, which",
+        "timestamp": "2026-11-03T00:01:45Z"
+      },
+      {
+        "ns": 0,
+        "title": "Library of Congress Control Number",
+        "pageid": 1491462,
+        "wordcount": 629,
+        "snippet": "The <span class=\"searchmatch\">Library</span> <span class=\"searchmatch\">of</span> <span class=\"searchmatch\">Congress</span> Control Number (LCCN) is a serially based system <span class=\"searchmatch\">of</span> numbering cataloged records in the <span class=\"searchmatch\">Library</span> <span class=\"searchmatch\">of</span> <span class=\"searchmatch\">Congress</span>, in the United States",
+        "timestamp": "2026-09-18T18:22:29Z"
+      }
+    ]
+  }
+}
