@@ -110,7 +110,7 @@ def register(mcp: "FastMCP", services: Services) -> None:
     """Register the M0 tools, each with all four annotations and ``@tool_boundary``."""
     boundary = tool_boundary(services)
 
-    # @spec SRCH-20, SRCH-22, SRC-30
+    # @spec SRCH-20, SRCH-22, SRC-31
     @mcp.tool(annotations=read_only(open_world=True))
     @boundary
     async def search(

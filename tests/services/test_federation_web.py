@@ -180,9 +180,13 @@ def states(result: FederatedResult) -> dict[str, str]:
     return {s.source: s.state for s in result.statuses}
 
 
-def paid(harness: Harness) -> list[str]:
-    """The web sources called, in call order: each call is one paid query."""
-    return [source for source in harness.called() if source in WEB]
+def paid(result: FederatedResult) -> list[str]:
+    """The web sources whose call returned a page: each is one paid query.
+
+    [assumption] A call that fails upstream (here a 502) returns no results and is not a
+    billed query; LLD-sources-v3 5.9 still counts it against the daily cap.
+    """
+    return [s.source for s in result.statuses if s.source in WEB and s.state in ("ok", "empty")]
 
 
 def scenario(harness: Harness, brave: Search | None = None, **serpapi: Any) -> None:
@@ -212,7 +216,8 @@ async def test_fallback_chain_one_paid_query_per_page() -> None:
         "serpapi": "ok",
         "google_pse": "not_needed",
     }
-    assert paid(harness) == ["brave_search", "serpapi"]
+    assert harness.called() == ["brave_search", "serpapi"]
+    assert paid(result) == ["serpapi"]
     assert [w.found_in for w in result.works] == [["serpapi"], ["serpapi"]]
     assert result.next_cursor is not None
 
@@ -221,6 +226,7 @@ async def test_fallback_chain_one_paid_query_per_page() -> None:
         SearchRequest(query="oauth", cursor=result.next_cursor), groups=["web"]
     )
     assert harness.called() == ["serpapi"]
+    assert paid(second) == ["serpapi"]
     assert harness.calls[0][1].cursor == "serp-2"
     assert states(second) == {
         "vertex_main": "budget_exhausted",
@@ -314,7 +320,7 @@ async def test_non_web_sources_run_in_parallel_inside_deadline() -> None:
         "openalex": "ok",
         "stuck": "timeout",
     }
-    assert paid(harness) == ["brave_search", "serpapi"]
+    assert [s for s in harness.called() if s in WEB] == ["brave_search", "serpapi"]
 
 
 async def test_chain_shares_the_deadline_and_never_calls_a_late_link() -> None:
@@ -335,7 +341,7 @@ async def test_chain_shares_the_deadline_and_never_calls_a_late_link() -> None:
 
 
 async def test_site_set_reaches_the_web_adapter_as_domains() -> None:
-    """@spec SRC-30: ``site_set`` is resolved once and passed with its domains."""
+    """@spec SRC-31: ``site_set`` is resolved once and passed with its domains."""
     harness = Harness()
     harness.add(spec("brave_search"), page("brave_search", "b1", truncated=True))
     service = harness.service(site_sets={"idp": ["keycloak.org", "ory.sh"]})
@@ -347,7 +353,7 @@ async def test_site_set_reaches_the_web_adapter_as_domains() -> None:
 
 
 async def test_unknown_site_set_is_invalid_argument_before_any_call() -> None:
-    """@spec SRC-30: an unknown or empty site set fails before any source is called."""
+    """@spec SRC-31: an unknown or empty site set fails before any source is called."""
     harness = Harness()
     harness.add(spec("brave_search"), page("brave_search", "b1"))
     service = harness.service(site_sets={"empty": []})
@@ -359,7 +365,7 @@ async def test_unknown_site_set_is_invalid_argument_before_any_call() -> None:
 
 
 async def test_site_set_without_a_web_source_is_reported() -> None:
-    """@spec SRC-30: a site set with no web source selected warns instead of vanishing."""
+    """@spec SRC-31: a site set with no web source selected warns instead of vanishing."""
     harness = Harness()
     harness.add(spec("crossref", group="scholarly"), page("crossref", "c1"))
     service = harness.service(site_sets={"idp": ["keycloak.org"]})
@@ -376,7 +382,7 @@ async def call_search(services: Services, arguments: dict[str, Any]) -> dict[str
 
 
 async def test_search_tool_site_set_argument_and_truncated_envelope() -> None:
-    """@spec SRC-30: the ``search`` tool takes ``site_set``; a dropped domain truncates.
+    """@spec SRC-31: the ``search`` tool takes ``site_set``; a dropped domain truncates.
 
     An unknown set is ``invalid_argument`` and no source is called.
     """
@@ -392,3 +398,15 @@ async def test_search_tool_site_set_argument_and_truncated_envelope() -> None:
     failed = await call_search(services, {"query": "q", "groups": ["web"], "site_set": "nope"})
     assert failed["code"] == "invalid_argument"
     assert harness.calls == []
+
+
+async def test_web_source_left_out_of_web_order_joins_the_end_of_the_chain() -> None:
+    """@spec SRC-30: an unlisted web source runs after the listed ones, never in parallel."""
+    harness = Harness()
+    harness.add(spec("zz_web"), page("zz_web", "z1"))
+    harness.add(spec("extra_web"), page("extra_web", "e1"))
+    harness.add(spec("brave_search"), page("brave_search"))
+    enabled = {"extra_web": {"enabled": True}, "zz_web": {"enabled": True}}
+    result = await harness.service(sources=enabled).search(SearchRequest(query="q"), groups=["web"])
+    assert harness.called() == ["brave_search", "extra_web"]
+    assert states(result) == {"zz_web": "not_needed", "extra_web": "ok", "brave_search": "empty"}

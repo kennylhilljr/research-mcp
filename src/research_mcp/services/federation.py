@@ -276,20 +276,20 @@ class FederationService:
         return own, answered
 
     def _chain(self, selected: Sequence[Selected]) -> list[Selected]:
-        """The selected ``web`` sources that run as a fallback chain, in ``web.order``.
+        """The selected ``web`` sources in fallback-chain order; empty under strategy ``all``.
 
-        Empty under strategy ``all``. A web source that ``web.order`` does not list is not
-        part of the chain and fans out with the other sources (LLD-sources-v3 7).
+        ``web.order`` comes first. [assumption] A selected web source that ``web.order``
+        does not list joins the end of the chain in id order rather than fanning out, so a
+        page still costs one paid query (SRC-30) and a web source named on its own still
+        runs.
         """
         if self._settings.web.strategy != "fallback":
             return []
         order = {
             item.source: index for index, item in enumerate(self._registry.web_chain("fallback"))
         }
-        web = [
-            item for item in selected if item.adapter.spec.group == "web" and item.source in order
-        ]
-        return sorted(web, key=lambda item: order[item.source])
+        web = [item for item in selected if item.adapter.spec.group == "web"]
+        return sorted(web, key=lambda item: (order.get(item.source, len(order)), item.source))
 
     # @spec SRCH-1, SRCH-2, SRCH-3, SRCH-6, SRCH-7, SRCH-8, SRCH-37, SRC-30
     async def search(
