@@ -10,12 +10,12 @@ import hashlib
 import json
 import logging
 import unicodedata
-import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
 from typing import Literal
 
 import anyio
+from ulid import ULID
 
 from research_mcp.core.budget import decode_cursor, encode_cursor
 from research_mcp.core.envelope import SourceStatus
@@ -122,7 +122,7 @@ def store_recorder(put: SearchPut, clock: Clock) -> RecordSearch:
 
     # @spec SRCH-34
     async def record(req: SearchRequest, result: FederatedResult, latency_ms: int) -> None:
-        row = search_row(req, result, latency_ms, ts=clock.now(), search_id=uuid.uuid4().hex)
+        row = search_row(req, result, latency_ms, ts=clock.now(), search_id=str(ULID()))
         _log.info(
             "search.recorded",
             extra={

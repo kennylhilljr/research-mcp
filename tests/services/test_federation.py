@@ -664,6 +664,7 @@ async def test_search_record_hash_not_text(
     rows = await search_rows(state)
     assert len(rows) == 2
     assert rows[0]["search_id"] != rows[1]["search_id"]
+    assert all(len(r["search_id"]) == 26 for r in rows)  # ULIDs (LLD-platform-v3 IDs)
 
 
 async def test_search_record_filters_json(state: StateStore) -> None:
