@@ -180,11 +180,11 @@ async def test_missing_or_invalid_engine_id_is_not_sent(
     assert "cx" not in harness.requests[0].url.params
 
 
-@pytest.mark.parametrize("cursor", ["0", "101", "abc", "", "\u00b2"])
+@pytest.mark.parametrize("cursor", ["0", "100", "abc", "", "\u00b2"])
 async def test_invalid_cursor_is_invalid_argument_without_a_call(
     harness_for: Any, cursor: str
 ) -> None:
-    """@spec SRC-33: A cursor outside Google's ``start`` range of 1 to 100 makes no call."""
+    """@spec SRC-33: A cursor outside Google's ``start`` range of 1 to 99 makes no call."""
     harness = harness_for(registered(engine_id=ENGINE_ID))
     with pytest.raises(ToolError) as caught:
         await harness.adapter.search(SearchRequest(query="x", cursor=cursor))
@@ -195,13 +195,15 @@ async def test_invalid_cursor_is_invalid_argument_without_a_call(
 async def test_last_results_ask_only_for_what_the_api_serves(
     harness_for: Any, fixtures_of: Any
 ) -> None:
-    """@spec SRC-33: The API serves results 1 to 100, so from ``start`` 95 it asks for 6."""
+    """@spec SRC-33: The API refuses ``start + num`` over 100, so from ``start`` 95 it asks
+    for 5 and from 99 for 1."""
     source = registered(engine_id=ENGINE_ID)
     harness = harness_for(source)
     harness.serve(fixtures_of(source)["search_empty"])
     await harness.adapter.search(SearchRequest(query="x", limit=10, cursor="95"))
-    params = harness.requests[0].url.params
-    assert (params["start"], params["num"]) == ("95", "6")
+    await harness.adapter.search(SearchRequest(query="x", limit=10, cursor="99"))
+    sent = [(r.url.params["start"], r.url.params["num"]) for r in harness.requests]
+    assert sent == [("95", "5"), ("99", "1")]
 
 
 async def test_site_set_is_one_query_and_reports_dropped_domains(

@@ -35,8 +35,9 @@ _SEARCH_URL = f"{_ORIGIN}/customsearch/v1"
 SHUTDOWN_ON = date(2027, 1, 1)
 # Google's query limit is 2048 characters [assumption].
 MAX_QUERY_CHARS = 2048
-# ``start`` is 1-based and the API serves results 1 to 100 only: start + num - 1 <= 100.
-_LAST_RESULT = 100
+# ``start`` is 1-based and the API refuses start + num > 100, so the last start is 99.
+_START_PLUS_NUM = 100
+_LAST_START = _START_PLUS_NUM - 1
 _DIGITS = re.compile(r"[0-9]{1,3}")
 _PROBE_QUERY = "research"
 _PROBE_CADENCE_S = 24 * 3600
@@ -95,7 +96,7 @@ def engine_id(settings: SourceSettings) -> str | None:
 def _start(cursor: str | None) -> int:
     if cursor is None:
         return 1
-    if not _DIGITS.fullmatch(cursor) or not 1 <= int(cursor) <= _LAST_RESULT:
+    if not _DIGITS.fullmatch(cursor) or not 1 <= int(cursor) <= _LAST_START:
         raise ToolError(ErrorCode.INVALID_ARGUMENT, "invalid cursor for google_pse")
     return int(cursor)
 
@@ -120,7 +121,7 @@ def _next_start(data: Any) -> int | None:
     pages = queries.get("nextPage") if isinstance(queries, dict) else None
     page = pages[0] if isinstance(pages, list) and pages else None
     start = page.get("startIndex") if isinstance(page, dict) else None
-    if isinstance(start, int) and not isinstance(start, bool) and 1 <= start <= _LAST_RESULT:
+    if isinstance(start, int) and not isinstance(start, bool) and 1 <= start <= _LAST_START:
         return start
     return None
 
@@ -167,8 +168,8 @@ class GooglePseAdapter:
     @translate_errors
     async def search(self, req: SearchRequest) -> SearchPage:
         start = _start(req.cursor)
-        # Near the end of the 100 results, ask only for what the API can still serve.
-        num = max(1, min(req.limit, self.spec.max_page_size, _LAST_RESULT + 1 - start))
+        # Near the end of the results, ask only for what the API still serves.
+        num = max(1, min(req.limit, self.spec.max_page_size, _START_PLUS_NUM - start))
         query, truncated = req.query, False
         if req.site_domains:
             batches = site_batches(req.query, req.site_domains, MAX_QUERY_CHARS, 1)

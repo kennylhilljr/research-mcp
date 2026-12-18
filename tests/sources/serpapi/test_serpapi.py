@@ -232,7 +232,8 @@ async def test_search_sends_engine_query_num_and_start_and_maps_results(
         "10",
         "10",
     )
-    assert page.next_cursor == "20"
+    # The next cursor is the start of SerpAPI's own next link, not start + num.
+    assert page.next_cursor == "10"
     assert page.total == 1240000
     first = page.records[0]
     assert first.work_type == "webpage"
@@ -242,6 +243,30 @@ async def test_search_sends_engine_query_num_and_start_and_maps_results(
     assert first.venue == "Keycloak"
     assert page.records[1].venue == "https://www.ory.sh > docs > kratos"
     assert page.records[2].abstract is None
+
+
+@pytest.mark.parametrize(
+    ("pagination", "cursor"),
+    [
+        ({"next": "https://serpapi.com/search.json?engine=google&q=x&start=17"}, "17"),
+        ({"next": "https://serpapi.com/search.json?engine=google&q=x"}, None),
+        ({"current": 3}, None),
+        (None, None),
+    ],
+)
+async def test_next_cursor_follows_serpapi_next_link(
+    harness_for: Any, pagination: Any, cursor: str | None
+) -> None:
+    """@spec SRC-33: The next cursor is the ``start`` of ``serpapi_pagination.next``, which
+    SerpAPI sets from the results it really returned; without one there is no next page."""
+    body = json.loads(fixture("search_ok"))
+    body.pop("serpapi_pagination")
+    if pagination is not None:
+        body["serpapi_pagination"] = pagination
+    harness = harness_for(registered())
+    harness.respond = reply(200, body)
+    page = await harness.adapter.search(SearchRequest(query="x"))
+    assert page.next_cursor == cursor
 
 
 async def test_first_page_sends_no_start(harness_for: Any, fixtures_of: Any) -> None:

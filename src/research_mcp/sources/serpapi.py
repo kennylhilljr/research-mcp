@@ -17,6 +17,7 @@ from __future__ import annotations
 import functools
 import re
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from research_mcp.core.errors import ErrorCode, HttpError, ToolError
 from research_mcp.core.ids import Identifier, normalize_url
@@ -106,6 +107,17 @@ def _organic(data: Any) -> list[Any] | None:
     return results
 
 
+def _next_start(data: Any) -> int | None:
+    """``start`` of SerpAPI's own next-page link, which counts the results it really gave."""
+    pagination = data.get("serpapi_pagination")
+    link = pagination.get("next") if isinstance(pagination, dict) else None
+    if not isinstance(link, str):
+        return None
+    values = parse_qs(urlsplit(link).query).get("start") or []
+    value = values[0] if values else ""
+    return int(value) if _DIGITS.fullmatch(value) else None
+
+
 def _total(data: Any) -> int | None:
     info = data.get("search_information")
     total = info.get("total_results") if isinstance(info, dict) else None
@@ -155,12 +167,11 @@ class SerpApiAdapter:
         results = _organic(data)
         if results is None:
             return SearchPage(records=[], total=0, truncated=truncated)
-        pagination = data.get("serpapi_pagination")
-        more = isinstance(pagination, dict) and bool(pagination.get("next"))
+        next_start = _next_start(data)
         return SearchPage(
             records=[self._record(result) for result in results],
             total=_total(data),
-            next_cursor=str(start + num) if more else None,
+            next_cursor=str(next_start) if next_start is not None else None,
             truncated=truncated,
         )
 

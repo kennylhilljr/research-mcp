@@ -237,6 +237,9 @@ async def test_site_set_runs_batches_of_at_most_380_characters_and_merges(
     # The domain the query names is packed first (v1's ranking).
     assert queries[0].startswith("(keycloak realm) (site:keycloak.org OR")
     assert page.truncated is expected.truncated
+    # Each batch asks for an equal share of the page, so paging by offset skips nothing.
+    share = str(10 // len(queries))
+    assert [request.url.params["count"] for request in harness.requests] == [share] * len(queries)
     assert [r.ids[0].value for r in page.records] == [
         "https://a1.example.org/1",
         "https://a2.example.org/1",
