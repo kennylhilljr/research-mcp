@@ -340,6 +340,7 @@ class CitationsService:
                 continue
             answer = answers.get(item.source)
             pages = answer.value if answer is not None else {}
+            own: list[_Link] = []
             for way in directions:
                 key = _slot(item.source, way)
                 if slots is not None and key not in slots:
@@ -349,11 +350,13 @@ class CitationsService:
                     # Skipped, failed or deferred: still pending, from the cursor it had.
                     next_slots[key] = None if slots is None else slots[key]
                     continue
-                raw.extend(_page_links(way, item.source, page))
+                own.extend(_page_links(way, item.source, page))
                 if page.next_cursor is not None:
                     next_slots[key] = page.next_cursor
+            raw.extend(own)
             if answer is not None:
-                count = sum(len(p.ids) + len(p.records) for p in pages.values())
+                # Distinct links: a source may list a work both as an id and as a record.
+                count = len(_union(own))
                 statuses[item.source] = SourceStatus(
                     source=item.source,
                     state="ok" if count else "empty",

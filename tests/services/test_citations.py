@@ -468,3 +468,27 @@ async def test_citations_share_one_deadline() -> None:
         "opencitations": "ok",
         "slow": "timeout",
     }
+
+
+async def test_citations_count_distinct_links() -> None:
+    """@spec SRCH-30: a source that lists a work both as an id and as a record yields one
+    link, and its status counts it once."""
+    harness = Harness()
+    harness.add(
+        spec("ads", "doi"),
+        {"citing": ids("doi", "10.1234/a", "10.1234/b")},
+        page_records={
+            "citing": [
+                rec("ads", "A", ("doi", "10.1234/a")),
+                rec("ads", "B", ("doi", "10.1234/B")),
+            ]
+        },
+    )
+
+    result = await harness.service().citations(WORK, direction="citing")
+
+    assert summary(result.links) == [
+        ("citing", "10.1234/a", "A", ["ads"]),
+        ("citing", "10.1234/b", "B", ["ads"]),
+    ]
+    assert [(s.source, s.state, s.count) for s in result.statuses] == [("ads", "ok", 2)]
