@@ -25,6 +25,7 @@ from datetime import date
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+import anyio
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from research_mcp.core.errors import HttpError
@@ -261,6 +262,8 @@ class DSpaceAdapter:
         self._base = _base_url(ctx.settings)
         self._version: str | None = None
         self._version_asked = False
+        # Concurrent first calls share one root request, so none returns before it.
+        self._version_lock = anyio.Lock()
 
     async def _root_version(self) -> str | None:
         """``dspaceVersion`` from the REST root, or None when the root does not report one."""
@@ -274,13 +277,17 @@ class DSpaceAdapter:
         A failed root call does not fail the search that triggered it: the version is
         recorded metadata, and the records are already in hand.
         """
-        if self._version is not None or self._version_asked:
+        if self._version_asked:
             return
-        self._version_asked = True
-        try:
-            self._version = await self._root_version()
-        except HttpError:
-            self._version = None
+        async with self._version_lock:
+            if self._version_asked:
+                return
+            try:
+                self._version = await self._root_version()
+            except HttpError:
+                self._version = None
+            finally:
+                self._version_asked = True
 
     async def _discover(self, query: str, size: int, page: int = 0) -> Any:
         return await self.ctx.http.get_json(

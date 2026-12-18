@@ -11,7 +11,7 @@
   "type": "discover",
   "_links": {
     "self": {
-      "href": "https://dspace.invalid/server/api/discover/search/objects?query=%2210.5555%2Fconformance.1%22&dsoType=ITEM&page=0&size=5"
+      "href": "https://dspace.invalid/server/api/discover/search/objects?query=%2210.5555%2Fconformance.1%22&dsoType=ITEM&page=0&size=20"
     }
   },
   "_embedded": {
@@ -136,12 +136,12 @@
       },
       "_links": {
         "self": {
-          "href": "https://dspace.invalid/server/api/discover/search/objects?query=%2210.5555%2Fconformance.1%22&dsoType=ITEM&page=0&size=5"
+          "href": "https://dspace.invalid/server/api/discover/search/objects?query=%2210.5555%2Fconformance.1%22&dsoType=ITEM&page=0&size=20"
         }
       },
       "page": {
         "number": 0,
-        "size": 5,
+        "size": 20,
         "totalPages": 1,
         "totalElements": 1
       }

@@ -60,7 +60,7 @@
             },
             "page": {
               "number": 0,
-              "size": 20,
+              "size": 100,
               "totalPages": 1,
               "totalElements": 1
             }
@@ -222,7 +222,7 @@
             },
             "page": {
               "number": 0,
-              "size": 20,
+              "size": 100,
               "totalPages": 1,
               "totalElements": 4
             }
@@ -238,7 +238,7 @@
   },
   "page": {
     "number": 0,
-    "size": 20,
+    "size": 100,
     "totalPages": 1,
     "totalElements": 2
   }

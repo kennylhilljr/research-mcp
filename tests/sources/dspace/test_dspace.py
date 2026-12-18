@@ -23,6 +23,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+import anyio
 import httpx
 import pytest
 
@@ -205,6 +206,28 @@ async def test_records_carry_the_version_without_a_probe_and_ask_the_root_once(
         "/server/api",
         "/server/api/discover/search/objects",
     ]
+
+
+async def test_concurrent_first_searches_share_one_root_request(harness_for: Any) -> None:
+    """@spec SRC-21: Two first searches in flight at once both wait for the one root
+    request, so neither returns records without the version."""
+    source = instance()
+    harness = harness_for(source)
+    harness.respond = respond_by_path(
+        {"/server/api": root_with("DSpace 7.6"), "/discover/search/objects": body("search_ok")}
+    )
+    versions: list[set[Any]] = []
+
+    async def one() -> None:
+        page = await harness.adapter.search(SearchRequest(query="social security"))
+        versions.append({r.extra["dspace_version"] for r in page.records})
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(one)
+        tg.start_soon(one)
+    assert versions == [{"DSpace 7.6"}, {"DSpace 7.6"}]
+    roots = [r for r in harness.requests if r.url.path == "/server/api"]
+    assert len(roots) == 1
 
 
 async def test_a_failing_root_leaves_the_version_unset_and_the_search_intact(
