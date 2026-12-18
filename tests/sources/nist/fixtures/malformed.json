@@ -1,0 +1,16 @@
+{
+  "status": "ok",
+  "message-type": "work",
+  "message": {
+    "title": [
+      "A record without a DOI"
+    ],
+    "items": [
+      {
+        "title": [
+          "A record without a DOI"
+        ]
+      }
+    ]
+  }
+}
