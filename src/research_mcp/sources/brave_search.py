@@ -9,8 +9,9 @@ the HTTP client into the call record.
 A site set is split by ``site_batches`` into at most three queries of at most 380
 characters, because Brave rejects a ``q`` over 400 characters; the batches run as separate
 calls (each counts against the cap, 5.9) and their results are merged. Each batch asks for
-an equal share of the page, at least one, and every result it returns is kept, so the next
-page (the next ``offset`` of every batch) follows on without a gap.
+an equal share of the page and every result it returns is kept, so the next page (the next
+``offset`` of every batch) follows on without a gap. A limit below the number of batches
+uses only that many batches and marks the page ``truncated``.
 """
 
 from __future__ import annotations
@@ -171,8 +172,12 @@ class BraveSearchAdapter:
             queries, truncated = batches.queries, batches.truncated
         else:
             queries = [req.query]
+        if len(queries) > count:
+            # Fewer results than batches: one each from the first ``count`` batches, so the
+            # page never passes the limit; the rest of the domains are dropped.
+            queries, truncated = queries[:count], True
         # An equal share per batch; the offset pages through each batch in steps of it.
-        share = max(1, count // len(queries))
+        share = count // len(queries)
         found: list[list[Any]] = []
         more = False
         for query in queries:

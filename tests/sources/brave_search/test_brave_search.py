@@ -247,6 +247,22 @@ async def test_site_set_runs_batches_of_at_most_380_characters_and_merges(
     ][: len(queries)]
 
 
+async def test_limit_below_the_batch_count_never_passes_the_limit(harness_for: Any) -> None:
+    """@spec SRC-31: With a limit of 1 and a site set that needs several batches, one batch
+    runs, the page holds at most one record and it is ``truncated``."""
+    harness = harness_for(registered())
+    body = {"type": "search", "web": {"results": [{"url": "https://www.keycloak.org/a"}]}}
+    serve_json(harness, json.dumps(body).encode())
+    page = await harness.adapter.search(
+        SearchRequest(query="keycloak realm", limit=1, site_set="v1_docs", site_domains=V1_DOCS)
+    )
+    assert len(site_batches("keycloak realm", V1_DOCS, 380, 3).queries) > 1
+    assert len(harness.requests) == 1
+    assert harness.requests[0].url.params["count"] == "1"
+    assert len(page.records) == 1
+    assert page.truncated is True
+
+
 async def test_site_set_beyond_three_batches_is_truncated(harness_for: Any) -> None:
     """@spec SRC-31: Domains left after three batches are dropped and the page says so."""
     harness = harness_for(registered())
