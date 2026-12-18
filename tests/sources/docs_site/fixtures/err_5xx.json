@@ -1,0 +1,7 @@
+{
+  "status": 503,
+  "headers": {
+    "Content-Type": "text/html"
+  },
+  "body": "<html><head><title>Service Unavailable</title></head><body>Service Unavailable</body></html>"
+}
