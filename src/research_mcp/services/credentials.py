@@ -558,7 +558,7 @@ class CredentialService:
             # The failed call used the credential: an invalid key in use notifies at once.
             await self._change(name, last_result=detail_code, last_used_at=self._clock.now())
 
-    # @spec HLTH-33
+    # @spec HLTH-1, HLTH-33
     async def on_used(self, name: str, at: datetime) -> None:
         """A real call attached the credential, whatever its outcome (429, timeout, 5xx
         included): ``last_used_at`` follows it and never moves back (LLD-health-v3 5.3).

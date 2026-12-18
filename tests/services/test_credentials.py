@@ -530,7 +530,7 @@ def _github_call(
 
 
 async def test_any_real_call_records_last_used(store: StateStore) -> None:
-    """@spec HLTH-33: every real call of a source sets ``last_used_at`` of the credential it
+    """@spec HLTH-1, HLTH-33: every real call of a source sets ``last_used_at`` of the credential it
     attaches, including a 429, a timeout and a 5xx (LLD-health-v3 5.3); a probe does not,
     and a later batch with an older call never moves it back."""
     h = Harness(store)
@@ -559,7 +559,7 @@ async def test_any_real_call_records_last_used(store: StateStore) -> None:
 async def test_unset_credential_is_not_marked_used(
     store: StateStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """@spec HLTH-33: a call that could not attach the credential (no value cached) leaves
+    """@spec HLTH-1, HLTH-33: a call that could not attach the credential (no value cached) leaves
     ``last_used_at`` unset."""
     h = Harness(store)
     await h.service.sync()
