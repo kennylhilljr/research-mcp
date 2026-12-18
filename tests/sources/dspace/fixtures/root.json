@@ -1,0 +1,18 @@
+{
+  "dspaceUI": "https://dspace.invalid",
+  "dspaceName": "DSpace test repository",
+  "dspaceServer": "https://dspace.invalid/server",
+  "dspaceVersion": "DSpace 7.6",
+  "type": "root",
+  "_links": {
+    "core": {
+      "href": "https://dspace.invalid/server/api/core"
+    },
+    "discover": {
+      "href": "https://dspace.invalid/server/api/discover"
+    },
+    "self": {
+      "href": "https://dspace.invalid/server/api"
+    }
+  }
+}

@@ -1,0 +1,245 @@
+{
+  "_embedded": {
+    "bundles": [
+      {
+        "uuid": "3afc6ee4-0108-4b7d-b3b4-d7540a08ad55",
+        "name": "THUMBNAIL",
+        "handle": null,
+        "metadata": {},
+        "type": "bundle",
+        "_links": {
+          "bitstreams": {
+            "href": "https://dspace.invalid/server/api/core/bundles/3afc6ee4-0108-4b7d-b3b4-d7540a08ad55/bitstreams"
+          },
+          "self": {
+            "href": "https://dspace.invalid/server/api/core/bundles/3afc6ee4-0108-4b7d-b3b4-d7540a08ad55"
+          }
+        },
+        "_embedded": {
+          "bitstreams": {
+            "_embedded": {
+              "bitstreams": [
+                {
+                  "id": "e1774cfa-27e5-4852-bfdd-d20fcb93f833",
+                  "uuid": "e1774cfa-27e5-4852-bfdd-d20fcb93f833",
+                  "name": "WP2001_13.pdf.jpg",
+                  "handle": null,
+                  "bundleName": "ORIGINAL",
+                  "sizeBytes": 291061,
+                  "checkSum": {
+                    "checkSumAlgorithm": "MD5",
+                    "value": "5940d38a8633a98cb96636d2b9dc9704"
+                  },
+                  "sequenceId": 2,
+                  "type": "bitstream",
+                  "_links": {
+                    "content": {
+                      "href": "https://dspace.invalid/server/api/core/bitstreams/e1774cfa-27e5-4852-bfdd-d20fcb93f833/content"
+                    },
+                    "self": {
+                      "href": "https://dspace.invalid/server/api/core/bitstreams/e1774cfa-27e5-4852-bfdd-d20fcb93f833"
+                    }
+                  },
+                  "_embedded": {
+                    "format": {
+                      "id": 4,
+                      "shortDescription": "JPEG",
+                      "mimetype": "image/jpeg",
+                      "supportLevel": "KNOWN",
+                      "internal": false,
+                      "type": "bitstreamformat"
+                    }
+                  }
+                }
+              ]
+            },
+            "_links": {
+              "self": {
+                "href": "https://dspace.invalid/server/api/core/bundles/3afc6ee4-0108-4b7d-b3b4-d7540a08ad55/bitstreams"
+              }
+            },
+            "page": {
+              "number": 0,
+              "size": 20,
+              "totalPages": 1,
+              "totalElements": 1
+            }
+          }
+        }
+      },
+      {
+        "uuid": "2aee75a2-0058-4d5e-8333-2a30cd7d80de",
+        "name": "ORIGINAL",
+        "handle": null,
+        "metadata": {},
+        "type": "bundle",
+        "_links": {
+          "bitstreams": {
+            "href": "https://dspace.invalid/server/api/core/bundles/2aee75a2-0058-4d5e-8333-2a30cd7d80de/bitstreams"
+          },
+          "self": {
+            "href": "https://dspace.invalid/server/api/core/bundles/2aee75a2-0058-4d5e-8333-2a30cd7d80de"
+          }
+        },
+        "_embedded": {
+          "bitstreams": {
+            "_embedded": {
+              "bitstreams": [
+                {
+                  "id": "11111111-2222-4333-8444-555555555555",
+                  "uuid": "11111111-2222-4333-8444-555555555555",
+                  "name": "appendix.zip",
+                  "handle": null,
+                  "bundleName": "ORIGINAL",
+                  "sizeBytes": 291061,
+                  "checkSum": {
+                    "checkSumAlgorithm": "MD5",
+                    "value": "5940d38a8633a98cb96636d2b9dc9704"
+                  },
+                  "sequenceId": 2,
+                  "type": "bitstream",
+                  "_links": {
+                    "content": {
+                      "href": "https://dspace.invalid/server/api/core/bitstreams/11111111-2222-4333-8444-555555555555/content"
+                    },
+                    "self": {
+                      "href": "https://dspace.invalid/server/api/core/bitstreams/11111111-2222-4333-8444-555555555555"
+                    }
+                  },
+                  "_embedded": {
+                    "format": {
+                      "id": 4,
+                      "shortDescription": "ZIP",
+                      "mimetype": "application/zip",
+                      "supportLevel": "KNOWN",
+                      "internal": false,
+                      "type": "bitstreamformat"
+                    }
+                  }
+                },
+                {
+                  "id": "66666666-7777-4888-9999-aaaaaaaaaaaa",
+                  "uuid": "66666666-7777-4888-9999-aaaaaaaaaaaa",
+                  "name": "index.html",
+                  "handle": null,
+                  "bundleName": "ORIGINAL",
+                  "sizeBytes": 291061,
+                  "checkSum": {
+                    "checkSumAlgorithm": "MD5",
+                    "value": "5940d38a8633a98cb96636d2b9dc9704"
+                  },
+                  "sequenceId": 2,
+                  "type": "bitstream",
+                  "_links": {
+                    "content": {
+                      "href": "https://dspace.invalid/server/api/core/bitstreams/66666666-7777-4888-9999-aaaaaaaaaaaa/content"
+                    },
+                    "self": {
+                      "href": "https://dspace.invalid/server/api/core/bitstreams/66666666-7777-4888-9999-aaaaaaaaaaaa"
+                    }
+                  },
+                  "_embedded": {
+                    "format": {
+                      "id": 4,
+                      "shortDescription": "HTML",
+                      "mimetype": "text/html",
+                      "supportLevel": "KNOWN",
+                      "internal": false,
+                      "type": "bitstreamformat"
+                    }
+                  }
+                },
+                {
+                  "id": "48832b11-524b-4c17-9ddf-41bc3953f482",
+                  "uuid": "48832b11-524b-4c17-9ddf-41bc3953f482",
+                  "name": "WP2001_13.pdf",
+                  "handle": null,
+                  "bundleName": "ORIGINAL",
+                  "sizeBytes": 291061,
+                  "checkSum": {
+                    "checkSumAlgorithm": "MD5",
+                    "value": "5940d38a8633a98cb96636d2b9dc9704"
+                  },
+                  "sequenceId": 2,
+                  "type": "bitstream",
+                  "_links": {
+                    "content": {
+                      "href": "https://dspace.invalid/server/api/core/bitstreams/48832b11-524b-4c17-9ddf-41bc3953f482/content"
+                    },
+                    "self": {
+                      "href": "https://dspace.invalid/server/api/core/bitstreams/48832b11-524b-4c17-9ddf-41bc3953f482"
+                    }
+                  },
+                  "_embedded": {
+                    "format": {
+                      "id": 4,
+                      "shortDescription": "Adobe PDF",
+                      "mimetype": "application/pdf",
+                      "supportLevel": "KNOWN",
+                      "internal": false,
+                      "type": "bitstreamformat"
+                    }
+                  }
+                },
+                {
+                  "id": "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+                  "uuid": "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+                  "name": "mirror.pdf",
+                  "handle": null,
+                  "bundleName": "ORIGINAL",
+                  "sizeBytes": 291061,
+                  "checkSum": {
+                    "checkSumAlgorithm": "MD5",
+                    "value": "5940d38a8633a98cb96636d2b9dc9704"
+                  },
+                  "sequenceId": 2,
+                  "type": "bitstream",
+                  "_links": {
+                    "content": {
+                      "href": "https://elsewhere.invalid/server/api/core/bitstreams/bbbbbbbb-cccc-4ddd-8eee-ffffffffffff/content"
+                    },
+                    "self": {
+                      "href": "https://elsewhere.invalid/server/api/core/bitstreams/bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+                    }
+                  },
+                  "_embedded": {
+                    "format": {
+                      "id": 4,
+                      "shortDescription": "Adobe PDF",
+                      "mimetype": "application/pdf",
+                      "supportLevel": "KNOWN",
+                      "internal": false,
+                      "type": "bitstreamformat"
+                    }
+                  }
+                }
+              ]
+            },
+            "_links": {
+              "self": {
+                "href": "https://dspace.invalid/server/api/core/bundles/2aee75a2-0058-4d5e-8333-2a30cd7d80de/bitstreams"
+              }
+            },
+            "page": {
+              "number": 0,
+              "size": 20,
+              "totalPages": 1,
+              "totalElements": 4
+            }
+          }
+        }
+      }
+    ]
+  },
+  "_links": {
+    "self": {
+      "href": "https://dspace.invalid/server/api/core/items/0f1e2d3c-4b5a-4968-8776-655443322110/bundles"
+    }
+  },
+  "page": {
+    "number": 0,
+    "size": 20,
+    "totalPages": 1,
+    "totalElements": 2
+  }
+}

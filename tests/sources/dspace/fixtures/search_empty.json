@@ -1,0 +1,35 @@
+{
+  "id": null,
+  "scope": null,
+  "query": "zzzz%20no%20such%20words",
+  "appliedFilters": [],
+  "sort": {
+    "by": "score",
+    "order": "DESC"
+  },
+  "configuration": "default",
+  "type": "discover",
+  "_links": {
+    "self": {
+      "href": "https://dspace.invalid/server/api/discover/search/objects?query=zzzz%20no%20such%20words&dsoType=ITEM&page=0&size=10"
+    }
+  },
+  "_embedded": {
+    "searchResult": {
+      "_embedded": {
+        "objects": []
+      },
+      "_links": {
+        "self": {
+          "href": "https://dspace.invalid/server/api/discover/search/objects?query=zzzz%20no%20such%20words&dsoType=ITEM&page=0&size=10"
+        }
+      },
+      "page": {
+        "number": 0,
+        "size": 10,
+        "totalPages": 0,
+        "totalElements": 0
+      }
+    }
+  }
+}
