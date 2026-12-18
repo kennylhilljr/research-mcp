@@ -1,14 +1,18 @@
 """Cross-source search: selection, fan-out, merge, ranking and the combined cursor.
 
-LLD-search-v2 5.4; the ``web`` fallback chain and site sets: LLD-sources-v3 5.8 and 5.9.
-Search recording is an injected port whose default does nothing; M0 writes no
-``searches`` row (M0-plan-v4 section 2.2, row M0-13; SRCH-34 wires it in M1).
+LLD-search-v4 5.4; the ``web`` fallback chain and site sets: LLD-sources-v3 5.8 and 5.9.
+Search recording is an injected port. Its default does nothing; ``store_recorder`` builds
+the ``searches`` row of LLD-search-v4 5.11 and hands it to ``StateStore.search_put`` or to
+a writer that calls it off the request path (the composition root wires it; SRCH-34).
 """
 
 import hashlib
 import json
 import logging
+import unicodedata
+import uuid
 from collections.abc import Awaitable, Callable, Sequence
+from datetime import datetime
 from typing import Literal
 
 import anyio
@@ -17,6 +21,7 @@ from research_mcp.core.budget import decode_cursor, encode_cursor
 from research_mcp.core.envelope import SourceStatus
 from research_mcp.core.errors import ErrorCode, ToolError
 from research_mcp.core.models import (
+    Clock,
     FederatedResult,
     JsonValue,
     SearchFilters,
@@ -24,6 +29,8 @@ from research_mcp.core.models import (
     SearchRequest,
     Work,
 )
+from research_mcp.platform.logging import query_hash
+from research_mcp.platform.stores import SearchRow
 from research_mcp.services.works import Answer, group, merge, run_sources
 from research_mcp.settings import Settings
 from research_mcp.sources.base import Capability, SourceAdapter
@@ -68,10 +75,62 @@ UNSUPPORTED_FILTERS = ("provider", "repository")
 SITE_SET_TRUNCATED = "site_set_truncated"
 
 RecordSearch = Callable[[SearchRequest, FederatedResult, int], Awaitable[None]]
+SearchPut = Callable[[SearchRow], Awaitable[None]]
 
 
 async def record_nothing(req: SearchRequest, result: FederatedResult, latency_ms: int) -> None:
-    """The default search-recording port: M0 keeps no search records."""
+    """The default search-recording port: it keeps no search records."""
+
+
+def _compact(value: JsonValue) -> str:
+    return json.dumps(value, separators=(",", ":"), sort_keys=True)
+
+
+def search_row(
+    req: SearchRequest, result: FederatedResult, latency_ms: int, *, ts: datetime, search_id: str
+) -> SearchRow:
+    """The ``searches`` row of one search (LLD-search-v4 3, 5.11): the query hash and length,
+    the ordered source ids, the statuses, the total latency and the filters set. It holds
+    no query text.
+
+    ``filters_json`` lists only the filters that differ from their defaults, so a search
+    with no filters records ``{}``, the column default.
+    """
+    return SearchRow(
+        search_id=search_id,
+        ts=ts,
+        query_hash=query_hash(req.query),
+        query_len=len(unicodedata.normalize("NFC", req.query)),
+        sources_json=_compact([status.source for status in result.statuses]),
+        statuses_json=_compact([status.model_dump(mode="json") for status in result.statuses]),
+        latency_ms=latency_ms,
+        filters_json=_compact(req.filters.model_dump(mode="json", exclude_defaults=True)),
+    )
+
+
+def store_recorder(put: SearchPut, clock: Clock) -> RecordSearch:
+    """The recording port that writes one ``searches`` row per search through ``put``.
+
+    The query goes to the log as ``query``, which the logging filter replaces with
+    ``query_hash`` and ``query_len`` unless ``logging.debug`` is on (PLAT-FR-42), so the
+    text is kept only in debug.
+    """
+
+    # @spec SRCH-34
+    async def record(req: SearchRequest, result: FederatedResult, latency_ms: int) -> None:
+        row = search_row(req, result, latency_ms, ts=clock.now(), search_id=uuid.uuid4().hex)
+        _log.info(
+            "search.recorded",
+            extra={
+                "operation": "search",
+                "search_id": row.search_id,
+                "query": req.query,
+                "latency_ms": latency_ms,
+            },
+        )
+        await put(row)
+
+    return record
 
 
 def rank(pages: Sequence[tuple[str, SearchPage]], *, fuzzy: bool = True) -> list[Work]:
