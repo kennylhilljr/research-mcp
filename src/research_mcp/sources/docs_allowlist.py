@@ -78,9 +78,18 @@ def normalize_path(raw: str) -> str | None:
     return _remove_dot_segments(decoded)
 
 
+def _is_page(prefix: str) -> bool:
+    """A prefix naming one file (``/docs/4.1/reference-guide.html``): no trailing slash and
+    a dot in its last segment ``[assumption]``."""
+    return not prefix.endswith("/") and "." in prefix.rsplit("/", 1)[-1]
+
+
 def _under(path: str, prefix: str) -> bool:
     """``prefix`` matches ``path`` at a segment boundary: ``/docs/`` takes ``/docs`` and
-    ``/docs/x``, never ``/docsx``."""
+    ``/docs/x``, never ``/docsx``. A page prefix takes only that page, so the Syncope seed
+    pages admit no path below them."""
+    if _is_page(prefix):
+        return path == prefix
     base = prefix.rstrip("/")
     return base == "" or path == base or path.startswith(base + "/")
 

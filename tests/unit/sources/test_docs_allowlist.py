@@ -101,12 +101,16 @@ def test_root_prefix_admits_every_path_on_the_host() -> None:
 
 
 def test_exact_page_prefix_admits_only_that_page() -> None:
-    """A prefix naming one page (the Syncope seeds) does not admit its siblings."""
+    """@spec SRC-23: A prefix naming one page (the Syncope seeds) does not admit its siblings."""
     allowlist = DocsSiteAllowlist(
         frozenset({"syncope.apache.org"}), ("/docs/4.1/reference-guide.html",)
     )
     assert allowlist.allows("https://syncope.apache.org/docs/4.1/reference-guide.html")
     assert not allowlist.allows("https://syncope.apache.org/docs/4.1/reference-guide.htmlx")
+    assert not allowlist.allows(
+        "https://syncope.apache.org/docs/4.1/reference-guide.html/private"
+    )
+    assert not allowlist.allows("https://syncope.apache.org/docs/4.1/")
     assert not allowlist.allows("https://syncope.apache.org/docs/4.1/getting-started.html")
 
 
