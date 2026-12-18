@@ -1,0 +1,50 @@
+{
+  "totalHits": 2,
+  "limit": 10,
+  "offset": 0,
+  "results": [
+    {
+      "id": 153458420,
+      "doi": "10.7717/peerj.4375",
+      "title": "The state of OA: a large-scale analysis of the prevalence and impact of open access articles",
+      "abstract": "Despite growing interest in Open Access (OA) to scholarly literature, there is an unmet need for large-scale studies.",
+      "authors": [
+        {
+          "name": "Piwowar, Heather"
+        },
+        {
+          "name": "Priem, Jason"
+        }
+      ],
+      "yearPublished": 2018,
+      "publishedDate": "2018-02-13T00:00:00",
+      "publisher": "PeerJ Inc.",
+      "journals": [
+        {
+          "title": "PeerJ",
+          "identifiers": [
+            "issn:2167-8359"
+          ]
+        }
+      ],
+      "documentType": "research",
+      "downloadUrl": "https://core.ac.uk/download/pdf/153458420.pdf"
+    },
+    {
+      "id": 82000001,
+      "doi": null,
+      "title": "Open repositories and the thesis",
+      "authors": [
+        {
+          "name": "Doe, Alex"
+        }
+      ],
+      "yearPublished": null,
+      "publishedDate": "2015-09-01T00:00:00",
+      "publisher": "University repository",
+      "journals": [],
+      "documentType": "thesis",
+      "downloadUrl": null
+    }
+  ]
+}

@@ -1,0 +1,58 @@
+{
+  "total": 2,
+  "offset": 0,
+  "next": 2,
+  "data": [
+    {
+      "paperId": "3b1d2c7e5a9f04c6d8e1b2a3f4c5d6e7f8091a2b",
+      "externalIds": {
+        "DOI": "10.7717/PEERJ.4375",
+        "PubMed": "29456894",
+        "CorpusId": 3576263
+      },
+      "title": "The state of OA: a large-scale analysis of the prevalence and impact of open access articles",
+      "abstract": "Despite growing interest in Open Access (OA) to scholarly literature, there is an unmet need for large-scale, up-to-date, and reproducible studies assessing the prevalence and characteristics of OA.",
+      "year": 2018,
+      "venue": "PeerJ",
+      "publicationDate": "2018-02-13",
+      "authors": [
+        {
+          "authorId": "2081187",
+          "name": "Heather Piwowar"
+        },
+        {
+          "authorId": "3171811",
+          "name": "Jason Priem"
+        }
+      ],
+      "openAccessPdf": {
+        "url": "https://peerj.com/articles/4375.pdf",
+        "status": "GOLD",
+        "license": "CCBY"
+      },
+      "publicationTypes": [
+        "JournalArticle"
+      ]
+    },
+    {
+      "paperId": "9f8e7d6c5b4a39281706f5e4d3c2b1a098765432",
+      "externalIds": {
+        "ArXiv": "1706.03762",
+        "CorpusId": 13756489
+      },
+      "title": "Attention Is All You Need",
+      "abstract": null,
+      "year": 2017,
+      "venue": "",
+      "publicationDate": "2017-06-12",
+      "authors": [
+        {
+          "authorId": "40348417",
+          "name": "Ashish Vaswani"
+        }
+      ],
+      "openAccessPdf": null,
+      "publicationTypes": null
+    }
+  ]
+}

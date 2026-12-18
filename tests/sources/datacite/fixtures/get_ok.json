@@ -1,0 +1,49 @@
+{
+  "data": {
+    "id": "10.5061/dryad.8515",
+    "type": "dois",
+    "attributes": {
+      "doi": "10.5061/DRYAD.8515",
+      "titles": [
+        {
+          "title": "Data from: Sharing detailed research data is associated with increased citation rate"
+        }
+      ],
+      "creators": [
+        {
+          "name": "Piwowar, Heather A.",
+          "nameType": "Personal",
+          "givenName": "Heather A.",
+          "familyName": "Piwowar",
+          "nameIdentifiers": [
+            {
+              "nameIdentifier": "https://orcid.org/0000-0003-1613-5981",
+              "nameIdentifierScheme": "ORCID",
+              "schemeUri": "https://orcid.org"
+            }
+          ]
+        },
+        {
+          "name": "Vision, Todd J.",
+          "nameType": "Personal",
+          "givenName": "Todd J.",
+          "familyName": "Vision",
+          "nameIdentifiers": []
+        }
+      ],
+      "publisher": "Dryad",
+      "publicationYear": 2013,
+      "types": {
+        "resourceTypeGeneral": "Dataset",
+        "resourceType": "Dataset"
+      },
+      "descriptions": [
+        {
+          "description": "Data underlying a study of the citation advantage of shared data.",
+          "descriptionType": "Abstract"
+        }
+      ],
+      "url": "https://datadryad.org/stash/dataset/doi:10.5061/dryad.8515"
+    }
+  }
+}
