@@ -320,9 +320,8 @@ class CredentialService:
                 await self._refresh(name, now)
 
     def _cache_locked(self) -> bool:
-        return any(
-            self._secrets.state(n) is SecretState.LOCKED for n in self._users if n != GOOGLE_SIGNIN
-        )
+        names = [n for n in self._users if n != GOOGLE_SIGNIN] + [DAEMON_TOKEN]
+        return any(self._secrets.state(n) is SecretState.LOCKED for n in names)
 
     async def _keychain_locked(self, now: datetime) -> tuple[bool, bool]:
         """``(locked, recovered)`` from one direct read of ``DAEMON_TOKEN`` an hour (every

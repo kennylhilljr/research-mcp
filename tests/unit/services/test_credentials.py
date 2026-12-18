@@ -511,3 +511,31 @@ async def test_concurrent_updates_are_not_lost(store: StateStore) -> None:
     assert row is not None
     assert (row.state, row.last_result) == ("invalid", "auth_failed")
     assert row.required_by == '["serpapi"]'
+
+
+async def test_lock_seen_by_the_reload_keeps_the_episode(store: StateStore) -> None:
+    """@spec HLTH-13: if the recovery reload finds the Keychain locked again, every
+    credential stays keychain_locked and no second notification is sent."""
+    h = Harness(store, google=FakeCredentials(NOW + timedelta(hours=1)))
+    h.keychain.states["DAEMON_TOKEN"] = SecretState.LOCKED
+    await h.service.sync()
+    assert len(h.events) == 1
+    reads = 0
+    original = h.keychain.get
+
+    def flaky(ref: SecretRef) -> tuple[SecretState, Secret | None]:
+        # The direct read works; the reload right after finds the daemon token locked.
+        nonlocal reads
+        if ref.name == "DAEMON_TOKEN":
+            reads += 1
+            if reads > 1:
+                return SecretState.LOCKED, None
+            return original(ref)
+        return original(ref)
+
+    h.keychain.states.clear()
+    h.keychain.get = flaky  # type: ignore[method-assign]
+    h.clock.advance(3600)
+    await h.service.sync()
+    assert {r.state for r in await store.credential_list()} == {"keychain_locked"}
+    assert len(h.events) == 1
