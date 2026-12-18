@@ -56,7 +56,8 @@ def test_wikipedia_spec() -> None:
     assert SPEC.hosts == frozenset({"en.wikipedia.org"})
     assert SPEC.auth is None
     assert SPEC.needs_contact is True
-    assert SPEC.rate.rps < 5
+    # Wikimedia: 200 requests a minute for a client with a User-Agent, one at a time.
+    assert SPEC.rate.rps * 60 <= 200
     assert SPEC.rate.concurrency == 1
 
 

@@ -39,6 +39,10 @@ from research_mcp.sources.base import Capability, SourceContext, SourceSpec, tra
 ADAPTER_VERSION = "1"
 
 _HOST = "www.loc.gov"
+# Hosts a record's fulltext locations point at: LoC's file store, where the PDFs are, and
+# the LCCN permalinks some catalog records use as their page. The adapter calls neither;
+# they are listed so a fetch of a location stays inside this source's policy.
+_LOCATION_HOSTS = frozenset({"tile.loc.gov", "lccn.loc.gov"})
 _SEARCH_URL = f"https://{_HOST}/search/"
 _ITEM_URL = f"https://{_HOST}/item/"
 # A digitized 1912 book with a PDF: a stable item for the probe [assumption].
@@ -71,7 +75,7 @@ def _spec() -> SourceSpec:
         group="reference",
         capabilities=frozenset({Capability.SEARCH, Capability.GET, Capability.FULLTEXT}),
         id_schemes=frozenset({"url"}),
-        hosts=frozenset({_HOST}),
+        hosts=frozenset({_HOST}) | _LOCATION_HOSTS,
         auth=None,
         # LoC publishes 20 requests a minute for the JSON API and blocks a client that goes
         # over for an hour, so stay under it with room for retries: 15 a minute, one at a

@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -44,7 +45,7 @@ def test_loc_spec() -> None:
     assert SPEC.id == "loc"
     assert SPEC.group == "reference"
     assert SPEC.capabilities == frozenset({Capability.SEARCH, Capability.GET, Capability.FULLTEXT})
-    assert SPEC.hosts == frozenset({"www.loc.gov"})
+    assert SPEC.hosts == frozenset({"www.loc.gov", "tile.loc.gov", "lccn.loc.gov"})
     assert SPEC.auth is None
     assert SPEC.rate.rps * 60 <= 20
     assert SPEC.rate.concurrency == 1
@@ -81,6 +82,8 @@ async def test_loc_search_maps_results(harness_for: Any, fixtures_of: Any) -> No
     assert papers.ids == [Identifier("url", "https://lccn.loc.gov/mm78046706")]
     assert papers.year is None
     assert papers.oa_locations[-1].kind == "landing"
+    locations = [loc.url for record in page.records for loc in record.oa_locations]
+    assert {urlsplit(url).hostname for url in locations} <= SPEC.hosts
 
 
 async def test_loc_search_follows_the_page_cursor(harness_for: Any, fixtures_of: Any) -> None:
@@ -115,6 +118,8 @@ async def test_loc_get_maps_item_and_pdf(harness_for: Any, fixtures_of: Any) -> 
     candidates = await harness.adapter.fulltext_candidates(record)
     assert [(c.location.kind, c.priority) for c in candidates] == [("pdf", 0), ("landing", 1)]
     assert candidates[0].location.url.endswith("buildingflyingae00amer.pdf")
+    # Every location a fetch would follow is inside the source's host policy.
+    assert {urlsplit(c.location.url).hostname for c in candidates} <= SPEC.hosts
 
 
 async def test_loc_get_missing_item_is_none(harness_for: Any) -> None:

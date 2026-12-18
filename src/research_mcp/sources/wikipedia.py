@@ -67,9 +67,10 @@ def _spec() -> SourceSpec:
         id_schemes=frozenset({"url"}),
         hosts=frozenset({_HOST}),
         auth=None,
-        # Wikimedia's robot policy: an unauthenticated Action API client keeps to one
-        # request at a time and below 5 requests a second.
-        rate=RateSpec(rps=4, burst=4, concurrency=1),
+        # Wikimedia allows an unauthenticated client with a compliant User-Agent 200
+        # requests a minute, and its robot policy asks an Action API client for one request
+        # at a time: 150 a minute leaves room for retries.
+        rate=RateSpec(rps=2.5, burst=3, concurrency=1),
         # The search API serves up to 500 results a page; the search tool asks for at most 25.
         max_page_size=50,
         needs_contact=True,
