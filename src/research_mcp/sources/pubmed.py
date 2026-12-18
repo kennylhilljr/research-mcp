@@ -8,7 +8,8 @@ with ``esearch``. ``esummary`` carries no abstract, so ``WorkRecord.abstract`` s
 E-utilities accept the key only as the ``api_key`` query parameter, so the spec uses query
 placement (LLD-sources-v3 4: only where the API offers nothing else); the HTTP client never
 logs the URL and the redactor masks the parameter (SEC-9). Without a key the source still
-works at NCBI's lower keyless rate, so the credential is optional.
+works at NCBI's lower keyless rate, so the credential is optional. NCBI also asks for a
+``tool`` name and a contact ``email``; the configured owner contact is sent when set.
 """
 
 from __future__ import annotations
@@ -48,7 +49,7 @@ _HOST = "eutils.ncbi.nlm.nih.gov"
 _BASE = f"https://{_HOST}/entrez/eutils"
 _ESEARCH_URL = f"{_BASE}/esearch.fcgi"
 _ESUMMARY_URL = f"{_BASE}/esummary.fcgi"
-# NCBI asks every E-utilities caller to name its tool.
+# NCBI asks every E-utilities caller to name its tool and give a contact address.
 _TOOL = "research-mcp"
 _PROBE_PMID = "31452104"
 _SORT_DATE = re.compile(r"([0-9]{4})/([0-9]{2})/([0-9]{2})")
@@ -205,12 +206,21 @@ class PubMedAdapter:
         self.spec = spec
         self.ctx = ctx
 
+    def _common(self) -> dict[str, str]:
+        """The parameters of every call: NCBI asks callers for ``tool`` and ``email``, so the
+        configured owner contact goes along when there is one (SRC-FR-24). It is optional:
+        without it the source still works, so the spec does not set ``needs_contact``."""
+        common = {"db": "pubmed", "retmode": "json", "tool": _TOOL}
+        if self.ctx.contact_email:
+            common["email"] = self.ctx.contact_email
+        return common
+
     async def _esearch(self, params: dict[str, str]) -> Any:
-        query = {"db": "pubmed", "retmode": "json", "tool": _TOOL, **params}
+        query = {**self._common(), **params}
         return await self.ctx.http.get_json(_ESEARCH_URL, source=self.spec.id, params=query)
 
     async def _esummary(self, pmids: Sequence[str]) -> Any:
-        query = {"db": "pubmed", "retmode": "json", "tool": _TOOL, "id": ",".join(pmids)}
+        query = {**self._common(), "id": ",".join(pmids)}
         return await self.ctx.http.get_json(_ESUMMARY_URL, source=self.spec.id, params=query)
 
     async def _records(self, pmids: Sequence[str]) -> list[WorkRecord]:

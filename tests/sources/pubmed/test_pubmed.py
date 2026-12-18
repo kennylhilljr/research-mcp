@@ -12,6 +12,7 @@ mapping of article ids and dates.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from collections.abc import AsyncIterator
 from typing import Any
@@ -103,6 +104,10 @@ async def test_pubmed_search_is_esearch_then_esummary(harness_for: Any, fixtures
     # The harness's FakeProvider holds a key, so both calls carry it as api_key.
     assert esearch.url.params["api_key"] == "fake-ncbi_api_key"
     assert esummary.url.params["api_key"] == "fake-ncbi_api_key"
+    # NCBI asks for a tool name and a contact address on every call (SRC-FR-24).
+    for call in (esearch, esummary):
+        assert call.url.params["tool"] == "research-mcp"
+        assert call.url.params["email"] == harness.adapter.ctx.contact_email
 
     assert page.total == 2
     assert page.next_cursor is None
@@ -174,3 +179,15 @@ async def test_pubmed_get_missing_is_none(harness_for: Any) -> None:
     bad = harness_for(source)
     assert await bad.adapter.get(Identifier("pmid", "not-a-pmid")) is None
     assert bad.requests == []
+
+
+async def test_pubmed_without_contact_sends_no_email(harness_for: Any, fixtures_of: Any) -> None:
+    """@spec SRC-20: With no contact address configured, PubMed still works and sends none."""
+    source = _registered()
+    harness = harness_for(source)
+    harness.adapter = ADAPTER(SPEC, dataclasses.replace(harness.adapter.ctx, contact_email=None))
+    _route(harness, *_payloads(fixtures_of(source)["get_ok"]))
+    record = await harness.adapter.get(Identifier("pmid", "32445440"))
+    assert record is not None
+    assert "email" not in harness.requests[0].url.params
+    assert harness.requests[0].url.params["tool"] == "research-mcp"
