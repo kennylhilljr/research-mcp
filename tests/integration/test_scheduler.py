@@ -122,3 +122,70 @@ async def test_failing_job_is_a_warning_without_exception_text(
     assert ran == ["fine"]
     assert "abc123" not in caplog.text and "scheduler.job_failed" in caplog.text
     await store.db.close()
+
+
+async def test_at_start_interval_job_runs_once_at_every_start(tmp_path: Path) -> None:
+    """@spec PLAT-76: an at_start interval job runs once at each start, then every interval."""
+    clock = FakeClock(MONDAY_8AM)
+    store = await open_store(tmp_path / "state.db")
+    runs: list[datetime] = []
+
+    async def log_rotate() -> None:
+        runs.append(clock.now())
+
+    scheduler = Scheduler(store, clock, tz=UTC)
+    scheduler.add("log_rotate", Every(900, at_start=True), log_rotate)
+    assert await scheduler.tick() == ["log_rotate"]
+    clock.advance(60)
+    assert await scheduler.tick() == []
+    await store.db.close()
+
+    # A restart five minutes later: state.db says not due for ten more minutes, but the
+    # new scheduler's first tick runs it anyway, exactly once.
+    clock.advance(240)
+    store = await open_store(tmp_path / "state.db")
+    restarted = Scheduler(store, clock, tz=UTC)
+    restarted.add("log_rotate", Every(900, at_start=True), log_rotate)
+    assert await restarted.tick() == ["log_rotate"]
+    assert await restarted.tick() == []
+    clock.advance(899)
+    assert await restarted.tick() == []
+    clock.advance(1)
+    assert await restarted.tick() == ["log_rotate"]
+    assert runs == [
+        MONDAY_8AM,
+        MONDAY_8AM + timedelta(seconds=300),
+        MONDAY_8AM + timedelta(seconds=1200),
+    ]
+    row = await store.schedule_get("log_rotate")
+    assert row is not None
+    assert row.next_due_at == MONDAY_8AM + timedelta(seconds=2100)
+    await store.db.close()
+
+
+async def test_other_jobs_keep_their_due_time_across_a_restart(tmp_path: Path) -> None:
+    """@spec PLAT-76: a job not marked at_start waits for its stored due time after a restart."""
+    clock = FakeClock(MONDAY_8AM)
+    store = await open_store(tmp_path / "state.db")
+    runs: list[str] = []
+
+    async def review() -> None:
+        runs.append("review")
+
+    async def probe() -> None:
+        runs.append("probe")
+
+    def scheduler() -> Scheduler:
+        made = Scheduler(store, clock, tz=UTC)
+        made.add("review", Daily(time(9, 0)), review)
+        made.add("probe", Every(900), probe)
+        return made
+
+    assert await scheduler().tick() == ["probe"]  # first sight: an interval job runs
+    clock.advance(600)
+    restarted = scheduler()
+    assert await restarted.tick() == []  # not due: neither runs early after the restart
+    clock.advance(300)
+    assert await restarted.tick() == ["probe"]
+    assert runs == ["probe", "probe"]
+    await store.db.close()

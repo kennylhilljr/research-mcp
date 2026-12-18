@@ -19,7 +19,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
 
 import anyio
 import httpx
@@ -61,6 +61,9 @@ from research_mcp.settings import Settings, SourceSettings
 from research_mcp.sources.base import SourceAdapter, SourceContext, SourceSpec
 from research_mcp.sources.registry import SourceRegistry
 from research_mcp.version import __version__
+
+if TYPE_CHECKING:
+    from research_mcp.shim import LaunchctlPort
 
 _log = logging.getLogger(__name__)
 
@@ -197,13 +200,14 @@ def build_app(
     clock: Clock | None = None,
     sleeper: Sleeper | None = None,
     adapters: Iterable[tuple[SourceSpec, type[SourceAdapter]]] | None = None,
-    launchctl: Any | None = None,
+    launchctl: LaunchctlPort | None = None,
     redactor: Redactor | None = None,
 ) -> Starlette:
     """The daemon's Starlette app. The keyword arguments are the test seams.
 
     The daemon passes only ``redactor`` (the one its logging uses) and so gets the real
-    Keychain, network, clock and discovered adapters. No signal handler is installed here.
+    Keychain, network, clock and discovered adapters. ``launchctl`` is the ``LaunchctlPort``
+    seam (``FakeLaunchctl`` in tests). No signal handler is installed here.
     """
     runtime = Runtime(settings, redactor or Redactor(), clock or SystemClock())
     reload_lock = anyio.Lock()
@@ -334,7 +338,9 @@ async def _start(
     async def log_rotate() -> None:
         await anyio.to_thread.run_sync(rotate_stderr_log, stderr_log)
 
-    scheduler.add("log_rotate", Every(LOG_ROTATE_S), log_rotate)
+    # Every 15 minutes and once at start (LLD-platform-v3 5.10): the scheduler's first tick,
+    # which ``tasks.start`` awaits below, runs it whatever its stored due time.
+    scheduler.add("log_rotate", Every(LOG_ROTATE_S, at_start=True), log_rotate)
     runtime.scheduler = scheduler
 
     stack.push_async_callback(_flush, state)  # after the loops stop, before the stores close
