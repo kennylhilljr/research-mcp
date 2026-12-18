@@ -230,6 +230,36 @@ async def test_concurrent_first_searches_share_one_root_request(harness_for: Any
     assert len(roots) == 1
 
 
+async def test_a_cancelled_root_lookup_is_asked_again(
+    harness_for: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """@spec SRC-21: A root lookup cut off by cancellation (a call deadline) does not count
+    as asked, so the next search asks again and its records carry the version."""
+    source = instance()
+    harness = harness_for(source)
+    harness.respond = respond_by_path(
+        {"/server/api": root_with("DSpace 7.6"), "/discover/search/objects": body("search_ok")}
+    )
+    adapter: Any = harness.adapter
+    real = adapter._root_version
+    calls = 0
+
+    async def cancelled_once() -> str | None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise anyio.get_cancelled_exc_class()()
+        result: str | None = await real()
+        return result
+
+    monkeypatch.setattr(adapter, "_root_version", cancelled_once)
+    with pytest.raises(anyio.get_cancelled_exc_class()):
+        await adapter.search(SearchRequest(query="social security"))
+    page = await adapter.search(SearchRequest(query="social security"))
+    assert {r.extra["dspace_version"] for r in page.records} == {"DSpace 7.6"}
+    assert calls == 2
+
+
 async def test_a_failing_root_leaves_the_version_unset_and_the_search_intact(
     harness_for: Any,
 ) -> None:

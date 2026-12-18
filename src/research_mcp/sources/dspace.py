@@ -286,8 +286,9 @@ class DSpaceAdapter:
                 self._version = await self._root_version()
             except HttpError:
                 self._version = None
-            finally:
-                self._version_asked = True
+            # Only an answer or an HTTP error counts as asked: a cancelled lookup (a call
+            # deadline) leaves the next call to ask again.
+            self._version_asked = True
 
     async def _discover(self, query: str, size: int, page: int = 0) -> Any:
         return await self.ctx.http.get_json(
