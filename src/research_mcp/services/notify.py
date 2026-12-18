@@ -79,7 +79,7 @@ _TOKEN = re.compile(r"\S+")
 _MARK = re.compile(r"[?#]")
 _HOST_START = re.compile(r"(?<![A-Za-z0-9.\-])[A-Za-z0-9\-]")
 _BARE_URL = re.compile(
-    r"(?:(?i:localhost)|[A-Za-z0-9\-]++(?:\.[A-Za-z0-9\-]++)++\.?)(?::\d++)?(?:/[^?#]*+)?"
+    r"(?:(?i:localhost)(?![A-Za-z0-9.\-])|[A-Za-z0-9\-]++(?:\.[A-Za-z0-9\-]++)++\.?)(?::\d++)?(?:/[^?#]*+)?"
 )
 _PAIRS = {"(": ")", "[": "]", "{": "}", "<": ">"}
 _TRAILING = ")]}>\"'.,;:!"
@@ -182,11 +182,12 @@ def _is_url(span: str) -> bool:
 
 def _cut_token(match: re.Match[str]) -> str:
     token = match.group(0)
+    end = len(token.rstrip(_TRAILING))  # where the trailing closers and punctuation start
     begin = 0
     for mark in _MARK.finditer(token):
         at = mark.start()
         # A mark with nothing after it but closing marks ends a sentence: no query.
-        if at > 0 and len(token[at:].rstrip(_TRAILING)) > 1 and _is_url(token[begin:at]):
+        if at > 0 and end > at + 1 and _is_url(token[begin:at]):
             return token[:at] + _kept(token[at:])
         begin = at + 1
     return token

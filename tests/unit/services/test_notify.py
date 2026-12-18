@@ -478,18 +478,23 @@ async def test_text_has_no_secret_or_url_query(store: StateStore) -> None:
         ("(see https://x.org/a?)", "(see https://x.org/a?)"),
         ("Did you open report.pdf?", "Did you open report.pdf?"),
         ("LOCALHOST:8080/a?x=1", "LOCALHOST:8080/a"),
+        ("localhost.example.com?token=abc", "localhost.example.com"),
+        ("localhost-api.example.com/x?token=abc", "localhost-api.example.com/x"),
         ("https://x.org/a#token=abc", "https://x.org/a"),
         ("https://x.org/" + "a/" * 1100 + "?token=abc", "https://x.org/" + "a/" * 1100),
         ("x.org/" + "a/" * 1100 + "?token=abc", "x.org/" + "a/" * 1100),
         ("https://x.org/" + "a" * 2100 + "#token=abc", "https://x.org/" + "a" * 2100),
     ):
         assert strip_url_queries(leaky) == cut, leaky
+    n = 100_000  # quadratic code takes minutes here; linear code well under a second
     hostile = (
-        "a." * 50_000 + "?x=1",
-        "a://" * 50_000 + "?x=1",
-        "a,b?" * 50_000,
-        "https://x.org/?" + ")" * 50_000 + "x",
-        "https://x.org/?" + ")" * 50_000,
+        "a." * n + "?x=1",
+        "a://" * n + "?x=1",
+        "a,b?" * n,
+        "a?)" * n,
+        "http?" * n,
+        "https://x.org/?" + ")" * n + "x",
+        "https://x.org/?" + ")" * n,
     )
     for long_text in hostile:
         started = time_module.perf_counter()
