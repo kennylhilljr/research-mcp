@@ -111,6 +111,15 @@ def _work_record(paper: Any, source_id: str, retrieved_at: datetime) -> WorkReco
     )
 
 
+def _merged(item: Any) -> Any:
+    """A search result's ``paper`` with the wrapper's own fields (``title``, ``summary``,
+    ``publishedAt``) as fallbacks: the official client reads them from the wrapper."""
+    if not isinstance(item, dict):
+        raise TypeError("hf papers search result is not an object")
+    wrapper = {key: value for key, value in item.items() if key != "paper"}
+    return {**wrapper, **item["paper"]}
+
+
 class HfPapersAdapter:
     """Translates the Hugging Face papers API; it sleeps, retries and reads secrets never."""
 
@@ -130,7 +139,7 @@ class HfPapersAdapter:
         if not isinstance(data, list):
             raise TypeError("hf papers search did not return a list")
         records = [
-            _work_record(item["paper"], self.spec.id, self.ctx.clock.now()) for item in data[:limit]
+            _work_record(_merged(item), self.spec.id, self.ctx.clock.now()) for item in data[:limit]
         ]
         return SearchPage(records=records)
 

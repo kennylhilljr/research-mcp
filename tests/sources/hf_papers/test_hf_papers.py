@@ -13,7 +13,9 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
+import pytest
 
+from research_mcp.core.errors import ErrorCode, HttpError
 from research_mcp.core.models import SearchRequest
 from research_mcp.settings import SourceSettings
 from research_mcp.sources.base import Capability
@@ -89,3 +91,32 @@ async def test_hf_papers_search_skips_hidden_authors_and_extra_results(harness_f
     page = await harness.adapter.search(SearchRequest(query="mamba", limit=1))
     assert len(page.records) == 1
     assert [a.name for a in page.records[0].authors] == ["Shown"]
+
+
+async def test_hf_papers_search_reads_title_from_the_wrapper(harness_for: Any) -> None:
+    """@spec SRC-20: A title or summary given only on the search wrapper is still mapped."""
+    item = {
+        "paper": {"id": "2312.00752", "authors": []},
+        "title": "Mamba: Linear-Time Sequence Modeling",
+        "summary": "Selective state spaces.",
+        "publishedAt": "2023-12-01T18:01:34.000Z",
+    }
+    harness = harness_for(_registered())
+    harness.respond = _json_response(200, [item])
+    record = (await harness.adapter.search(SearchRequest(query="mamba"))).records[0]
+    assert (record.title, record.abstract, record.year) == (
+        "Mamba: Linear-Time Sequence Modeling",
+        "Selective state spaces.",
+        2023,
+    )
+
+
+async def test_hf_papers_search_result_that_is_not_an_object_is_upstream_error(
+    harness_for: Any,
+) -> None:
+    """@spec SRC-20: A list of non-objects is a malformed body, reported as upstream_error."""
+    harness = harness_for(_registered())
+    harness.respond = _json_response(200, ["not a paper"])
+    with pytest.raises(HttpError) as caught:
+        await harness.adapter.search(SearchRequest(query="mamba"))
+    assert caught.value.code is ErrorCode.UPSTREAM_ERROR
