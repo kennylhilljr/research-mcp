@@ -396,6 +396,32 @@ async def test_combined_cursor_bound_to_query() -> None:
     assert states(again) == {"paged": "ok", "other": "ok"}
 
 
+async def test_combined_cursor_bound_to_per_source_limit() -> None:
+    """@spec SRCH-7: a combined cursor is rejected with another per_source_limit.
+
+    A page-number adapter reads its cursor with the current page size, so continuing
+    with a different per_source_limit would skip or repeat records (issue #53).
+    """
+    harness = Harness()
+    harness.add(spec("paged"), page("paged", "10.1/p", next_cursor="2"))
+    service = harness.service()
+    first = await service.search(SearchRequest(query="q"), per_source_limit=5)
+    assert first.next_cursor is not None
+    harness.calls.clear()
+    for limit in (4, 10):
+        with pytest.raises(ToolError) as caught:
+            await service.search(
+                SearchRequest(query="q", cursor=first.next_cursor), per_source_limit=limit
+            )
+        assert caught.value.code is ErrorCode.INVALID_ARGUMENT
+    assert harness.calls == []
+    again = await service.search(
+        SearchRequest(query="q", cursor=first.next_cursor), per_source_limit=5
+    )
+    assert states(again) == {"paged": "ok"}
+    assert [(req.cursor, req.limit) for _, req in harness.calls] == [("2", 5)]
+
+
 async def test_auto_skips_unconfigured_disabled_down() -> None:
     """@spec SRCH-8: auto picks the default groups and skips unusable sources with a status."""
     harness = Harness()

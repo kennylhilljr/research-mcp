@@ -198,14 +198,23 @@ def filter_warnings(filters: SearchFilters) -> list[str]:
     ]
 
 
-def _binding(req: SearchRequest, explicit: list[str] | None, groups: Sequence[str]) -> str:
-    """A digest of what a combined cursor belongs to: the query, filters and selection."""
+def _binding(
+    req: SearchRequest, explicit: list[str] | None, groups: Sequence[str], per_source_limit: int
+) -> str:
+    """A digest of what a combined cursor belongs to: the query, filters, selection and
+    ``per_source_limit``.
+
+    [assumption] ``per_source_limit`` is bound because an adapter may page by page number
+    and read its cursor with the current page size, so a changed per-source page size
+    would skip or repeat records. ``req.limit`` only trims the merged page and is not bound.
+    """
     scope = {
         "query": req.query,
         "filters": req.filters.model_dump(mode="json"),
         "sources": explicit,
         "groups": list(groups),
         "site_set": req.site_set,
+        "per_source_limit": per_source_limit,
     }
     body = json.dumps(scope, separators=(",", ":"), sort_keys=True).encode()
     return hashlib.sha256(body).hexdigest()[:32]
@@ -378,7 +387,7 @@ class FederationService:
             domains = resolve_site_set(req.site_set, self._settings.site_sets)
             req = req.model_copy(update={"site_domains": domains})
         explicit = None if sources == "auto" else list(sources)
-        binding = _binding(req, explicit, groups)
+        binding = _binding(req, explicit, groups, per_source_limit)
         slots, answered_before = self._slots(req.cursor, binding)
         selected = self._registry.select(groups or None, Capability.SEARCH, req.filters, explicit)
         chain = self._chain(selected)
