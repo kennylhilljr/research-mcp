@@ -1,4 +1,4 @@
-"""Grouping, merging and ``get_work`` (LLD-search-v2 5.3).
+"""Grouping, merging, ``get_work``, ``to_csl`` and ``authors`` (LLD-search-v3 5.3, 5.8).
 
 Every source is a scripted in-memory adapter registered through ``extra_adapters``; no
 adapter module is discovered and nothing reaches the network.
@@ -6,18 +6,28 @@ adapter module is discovered and nothing reaches the network.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any, cast
 
 import pytest
+from pydantic import BaseModel
 
 from research_mcp.core.envelope import Untrusted
 from research_mcp.core.errors import ErrorCode, HttpError, ToolError
 from research_mcp.core.ids import Identifier, IdentifierError
-from research_mcp.core.models import Author, OaLocation, Provenance, WorkRecord
+from research_mcp.core.models import Author, AuthorRecord, OaLocation, Provenance, Work, WorkRecord
 from research_mcp.core.specs import RateSpec
-from research_mcp.services.works import Group, WorkLookupError, WorksService, group, merge
+from research_mcp.services.works import (
+    Group,
+    WorkLookupError,
+    WorksService,
+    group,
+    merge,
+    merge_authors,
+    to_csl,
+)
 from research_mcp.settings import Settings, SourceSettings
 from research_mcp.sources.base import Capability, SourceContext, SourceSpec
 from research_mcp.sources.registry import SourceRegistry
@@ -25,6 +35,7 @@ from research_mcp.testing.clock import FakeClock
 
 NOW = datetime(2026, 10, 23, 12, tzinfo=UTC)
 Get = Callable[[Identifier], Awaitable[WorkRecord | None]]
+Authors = Callable[[str | None, str | None, int], Awaitable[list[BaseModel]]]
 
 
 class OfflineSettings(Settings):
@@ -81,9 +92,13 @@ class Harness:
     def __init__(self) -> None:
         self.adapters: list[tuple[SourceSpec, type[Any]]] = []
         self.calls: list[tuple[str, Identifier]] = []
+        self.author_calls: list[tuple[str, str | None, str | None, int]] = []
 
-    def add(self, source: SourceSpec, get: Get) -> None:
+    def add(
+        self, source: SourceSpec, get: Get | None = None, authors: Authors | None = None
+    ) -> None:
         calls = self.calls
+        author_calls = self.author_calls
 
         class Scripted:
             def __init__(self, spec: SourceSpec, ctx: SourceContext) -> None:
@@ -91,7 +106,15 @@ class Harness:
 
             async def get(self, ident: Identifier) -> WorkRecord | None:
                 calls.append((self.spec.id, ident))
+                assert get is not None
                 return await get(ident)
+
+            async def search_authors(
+                self, query: str | None, orcid: str | None, limit: int
+            ) -> list[BaseModel]:
+                author_calls.append((self.spec.id, query, orcid, limit))
+                assert authors is not None
+                return await authors(query, orcid, limit)
 
         self.adapters.append((source, Scripted))
 
@@ -392,3 +415,311 @@ def test_merge_wraps_every_fetched_title_and_abstract_as_untrusted() -> None:
     }
     # No abstract anywhere stays None rather than an empty untrusted object.
     assert merge(Group([crossref])).abstract is None
+
+
+def work(**fields: Any) -> Work:
+    base: dict[str, Any] = {
+        "ids": [Identifier("doi", "10.1234/abc"), Identifier("arxiv", "2101.00001")],
+        "title": Untrusted(source="crossref", content="A Study of Things"),
+        "authors": [
+            Author(name="Ada Lovelace", family="Lovelace"),
+            Author(name="Grace Murray Hopper", family="Hopper"),
+            Author(name="OpenAI Collaboration"),
+        ],
+        "year": 2021,
+        "venue": "Journal of Things",
+        "work_type": "article",
+        "abstract": Untrusted(source="openalex", content="We study things."),
+        "oa_locations": [
+            OaLocation(url="https://repo.example/a.pdf", source="openalex", kind="pdf"),
+            OaLocation(url="https://pub.example/a", source="crossref", kind="landing"),
+        ],
+        "found_in": ["crossref", "openalex"],
+    }
+    base.update(fields)
+    return Work(**base)
+
+
+def test_to_csl_builds_the_csl_json_item() -> None:
+    """``to_csl`` gives the CSL-JSON item cite formats from (LLD-search-v3 5.3, 5.9)."""
+    item = to_csl(work())
+    assert item == {
+        "id": "doi:10.1234/abc",
+        "type": "article-journal",
+        "title": "A Study of Things",
+        "author": [
+            {"family": "Lovelace", "given": "Ada"},
+            {"family": "Hopper", "given": "Grace Murray"},
+            {"literal": "OpenAI Collaboration"},
+        ],
+        "issued": {"date-parts": [[2021]]},
+        "container-title": "Journal of Things",
+        "DOI": "10.1234/abc",
+        "URL": "https://pub.example/a",
+        "abstract": "We study things.",
+    }
+    # The item is plain JSON data: no Untrusted wrapper survives.
+    assert json.loads(json.dumps(item)) == item
+
+
+def test_to_csl_leaves_out_missing_fields() -> None:
+    """``to_csl`` omits what a work does not have and keeps a stored ``work_id``."""
+    item = to_csl(
+        work(
+            work_id="w_1",
+            ids=[Identifier("pmid", "123"), Identifier("url", "https://site.example/p")],
+            authors=[],
+            year=None,
+            venue=None,
+            work_type="posted-content",
+            abstract=None,
+            oa_locations=[],
+        )
+    )
+    assert item == {
+        "id": "w_1",
+        "type": "article",
+        "title": "A Study of Things",
+        "PMID": "123",
+        "URL": "https://site.example/p",
+    }
+    assert to_csl(work(work_type="book-chapter"))["type"] == "chapter"
+    assert to_csl(work(work_type="something-new"))["type"] == "article"
+
+
+class OpenAlexLikeAuthor(BaseModel):
+    """The shape OpenAlex's adapter returns: no ``found_in`` and an ORCID URL."""
+
+    name: str
+    orcid: str | None
+    ids: list[Identifier]
+    affiliations: list[str] = []
+    works_count: int | None
+
+
+def person(
+    source: str,
+    name: str,
+    *ids: tuple[str, str],
+    orcid: str | None = None,
+    works: int | None = None,
+) -> AuthorRecord:
+    return AuthorRecord(
+        name=name,
+        orcid=orcid,
+        ids=[Identifier(scheme, value) for scheme, value in ids],
+        works_count=works,
+        found_in=[source],
+    )
+
+
+def lists(*records: BaseModel) -> Authors:
+    async def authors(query: str | None, orcid: str | None, limit: int) -> list[BaseModel]:
+        return list(records)
+
+    return authors
+
+
+AUTHORS_ONLY = frozenset({Capability.AUTHORS})
+ADA_ORCID = "0000-0002-1825-0097"
+
+
+async def test_authors_merge() -> None:
+    """@spec SRCH-31: the authors tool merges OpenAlex, ORCID and DBLP author records."""
+    harness = Harness()
+    harness.add(
+        spec("openalex", capabilities=AUTHORS_ONLY),
+        authors=lists(
+            OpenAlexLikeAuthor(
+                name="Ada Lovelace",
+                orcid=f"https://orcid.org/{ADA_ORCID}",
+                ids=[Identifier("openalex_author", "A1")],
+                affiliations=["University of London"],
+                works_count=12,
+            ),
+            # Same name, no shared identifier: a different person.
+            OpenAlexLikeAuthor(
+                name="Ada Lovelace",
+                orcid=None,
+                ids=[Identifier("openalex_author", "A9")],
+                works_count=1,
+            ),
+        ),
+    )
+    harness.add(
+        spec("orcid", capabilities=AUTHORS_ONLY),
+        authors=lists(
+            AuthorRecord(
+                name="Augusta Ada King",
+                orcid=ADA_ORCID,
+                ids=[Identifier("orcid", ADA_ORCID)],
+                affiliations=["Analytical Society", "University of London"],
+                works_count=None,
+                found_in=["orcid"],
+            )
+        ),
+    )
+    # dblp serves authors once its catalog row declares the capability (issue #50).
+    harness.add(
+        spec("dblp", capabilities=AUTHORS_ONLY),
+        authors=lists(
+            person(
+                "dblp",
+                "Ada Lovelace 0001",
+                ("dblp_pid", "l/AdaLovelace"),
+                ("openalex_author", "A1"),
+            ),
+        ),
+    )
+    harness.add(spec("crossref", "doi"), returns(None))
+
+    found, statuses = await harness.service().authors(query="Ada Lovelace")
+
+    assert sorted(c[0] for c in harness.author_calls) == ["dblp", "openalex", "orcid"]
+    assert {c[1:] for c in harness.author_calls} == {("Ada Lovelace", None, 10)}
+    ada, other = found
+    assert ada.orcid == ADA_ORCID
+    assert ada.name == "Augusta Ada King"  # ORCID's own record names the person
+    assert ada.found_in == ["orcid", "openalex", "dblp"]
+    assert {(i.scheme, i.value) for i in ada.ids} == {
+        ("openalex_author", "A1"),
+        ("orcid", ADA_ORCID),
+        ("dblp_pid", "l/AdaLovelace"),
+    }
+    assert ada.affiliations == ["Analytical Society", "University of London"]
+    assert ada.works_count == 12
+    assert ada.fuzzy  # dblp's record joined on name and a shared id, not on an ORCID iD
+    assert (other.found_in, other.orcid, other.fuzzy) == (["openalex"], None, False)
+    assert [(s.source, s.state, s.count) for s in statuses] == [
+        ("dblp", "ok", 1),
+        ("openalex", "ok", 2),
+        ("orcid", "ok", 1),
+    ]
+
+
+def test_merge_authors_rules() -> None:
+    """@spec SRCH-31: ORCID iDs merge; otherwise a name and a shared id; never a name alone."""
+    a, b = "0000-0001-0000-0001", "0000-0001-0000-0002"
+    # Same ORCID iD merges whatever the names, and is not fuzzy.
+    (one,) = merge_authors(
+        [person("openalex", "W. Wang", ("orcid", a), orcid=a), person("orcid", "Wei Wang", orcid=a)]
+    )
+    assert (one.found_in, one.name, one.fuzzy) == (["orcid", "openalex"], "Wei Wang", False)
+    # Two ORCID iDs never merge, even with the same name and a shared id.
+    assert (
+        len(
+            merge_authors(
+                [
+                    person("openalex", "Wei Wang", ("openalex_author", "A1"), orcid=a),
+                    person("dblp", "Wei Wang", ("openalex_author", "A1"), orcid=b),
+                ]
+            )
+        )
+        == 2
+    )
+    # A shared id with a different family name or given initial stays apart.
+    assert (
+        len(
+            merge_authors(
+                [
+                    person("openalex", "Wei Wang", ("openalex_author", "A1")),
+                    person("dblp", "Wen Zhang", ("openalex_author", "A1")),
+                ]
+            )
+        )
+        == 2
+    )
+    assert (
+        len(
+            merge_authors(
+                [
+                    person("openalex", "Wei Wang", ("openalex_author", "A1")),
+                    person("dblp", "Xi Wang", ("openalex_author", "A1")),
+                ]
+            )
+        )
+        == 2
+    )
+    # "Family, Given" and the dblp homonym number name the same person.
+    (joined,) = merge_authors(
+        [
+            person("openalex", "Wang, Wei", ("dblp_pid", "w/WeiWang1")),
+            person("dblp", "Wei Wang 0001", ("dblp_pid", "w/WeiWang1")),
+        ]
+    )
+    assert joined.fuzzy and joined.found_in == ["openalex", "dblp"]
+    # Only a person identifier counts: a shared URL or other id does not merge.
+    assert (
+        len(
+            merge_authors(
+                [
+                    person("openalex", "Wei Wang", ("url", "https://lab.example/")),
+                    person("dblp", "Wei Wang", ("url", "https://lab.example/")),
+                ]
+            )
+        )
+        == 2
+    )
+    # A single word name has no given-name initial, so it never merges on an id.
+    assert (
+        len(
+            merge_authors(
+                [
+                    person("openalex", "Plato", ("dblp_pid", "p/Plato")),
+                    person("dblp", "Plato", ("dblp_pid", "p/Plato")),
+                ]
+            )
+        )
+        == 2
+    )
+
+
+async def test_authors_needs_query_or_orcid() -> None:
+    """@spec SRCH-31: with neither query nor orcid, authors is invalid_argument, no call."""
+    harness = Harness()
+    harness.add(spec("orcid", capabilities=AUTHORS_ONLY), authors=lists())
+    for query, orcid in ((None, None), ("  ", ""), ("", None)):
+        with pytest.raises(ToolError) as caught:
+            await harness.service().authors(query=query, orcid=orcid)
+        assert caught.value.code is ErrorCode.INVALID_ARGUMENT
+    assert harness.author_calls == []
+
+
+async def test_authors_statuses_and_limit() -> None:
+    """@spec SRCH-31: a failing, malformed or disabled source costs only its status; the
+    limit holds."""
+    harness = Harness()
+    harness.add(
+        spec("openalex", capabilities=AUTHORS_ONLY),
+        authors=lists(
+            *(person("openalex", f"Ann Lee{i}", ("openalex_author", f"A{i}")) for i in range(5))
+        ),
+    )
+
+    async def broken(query: str | None, orcid: str | None, limit: int) -> list[BaseModel]:
+        raise HttpError(ErrorCode.RATE_LIMITED, status=429)
+
+    class Garbled(BaseModel):
+        name: str = "Ann Lee"
+        ids: list[str] = ["not an identifier"]
+
+    async def malformed(query: str | None, orcid: str | None, limit: int) -> list[BaseModel]:
+        return [Garbled()]
+
+    harness.add(spec("orcid", capabilities=AUTHORS_ONLY), authors=broken)
+    harness.add(spec("dblp", capabilities=AUTHORS_ONLY), authors=malformed)
+    harness.add(spec("offline", capabilities=AUTHORS_ONLY), authors=lists())
+    service = harness.service(sources={"offline": {"enabled": False}})
+
+    found, statuses = await service.authors(orcid=ADA_ORCID, limit=3)
+
+    assert [a.name for a in found] == ["Ann Lee0", "Ann Lee1", "Ann Lee2"]
+    assert {c[0] for c in harness.author_calls} == {"openalex", "orcid", "dblp"}
+    assert {c[2] for c in harness.author_calls} == {ADA_ORCID}
+    states = {s.source: (s.state, s.count) for s in statuses}
+    assert states == {
+        "dblp": ("error", 0),
+        "offline": ("disabled", 0),
+        "openalex": ("ok", 5),
+        "orcid": ("rate_limited", 0),
+    }
