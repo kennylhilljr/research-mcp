@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A compact author-date style after the Chicago Manual of Style (author-date) for
+     research-mcp's cite tool (LLD-search-v4 5.9). Written for this project. -->
+<style xmlns="http://purl.org/net/xbiblio/csl" class="in-text" version="1.0" default-locale="en-US">
+  <info>
+    <title>Chicago author-date (compact)</title>
+    <id>research-mcp/chicago-author-date</id>
+    <updated>2026-12-17T00:00:00+00:00</updated>
+  </info>
+  <macro name="author">
+    <names variable="author">
+      <name name-as-sort-order="first" and="text" sort-separator=", " delimiter=", "
+            delimiter-precedes-last="always"/>
+      <substitute>
+        <names variable="editor"/>
+      </substitute>
+    </names>
+  </macro>
+  <macro name="issued">
+    <choose>
+      <if variable="issued">
+        <group>
+          <date variable="issued">
+            <date-part name="year"/>
+          </date>
+          <text variable="year-suffix"/>
+        </group>
+      </if>
+      <else>
+        <text value="n.d."/>
+      </else>
+    </choose>
+  </macro>
+  <macro name="access">
+    <choose>
+      <if variable="DOI">
+        <text variable="DOI" prefix="https://doi.org/"/>
+      </if>
+      <else>
+        <text variable="URL"/>
+      </else>
+    </choose>
+  </macro>
+  <citation disambiguate-add-year-suffix="true">
+    <layout>
+      <text macro="author"/>
+    </layout>
+  </citation>
+  <bibliography>
+    <sort>
+      <key macro="author"/>
+      <key variable="issued"/>
+      <key variable="title"/>
+    </sort>
+    <layout>
+      <group delimiter=" ">
+        <text macro="author" suffix="."/>
+        <text macro="issued" suffix="."/>
+        <choose>
+          <if type="book report" match="any">
+            <text variable="title" font-style="italic" suffix="."/>
+            <text variable="publisher" suffix="."/>
+          </if>
+          <else>
+            <text variable="title" quotes="true" suffix="."/>
+            <group suffix=".">
+              <text variable="container-title" font-style="italic"/>
+              <text variable="volume" prefix=" "/>
+              <text variable="issue" prefix=" (" suffix=")"/>
+              <text variable="page" prefix=": "/>
+            </group>
+          </else>
+        </choose>
+        <text macro="access" suffix="."/>
+      </group>
+    </layout>
+  </bibliography>
+</style>
