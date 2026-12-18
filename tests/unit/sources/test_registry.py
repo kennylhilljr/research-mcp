@@ -717,7 +717,8 @@ async def test_helper_spec_gives_a_policy_and_stays_out_of_the_listings(
     assert policy.source == "zz_resolver"
     assert policy.hosts == frozenset({"resolver.test-helper.org"})
     assert policy.rate == RateSpec(rps=2.0, burst=1, concurrency=1)
-    assert [helper.id for helper in registry.helpers()] == ["zz_resolver"]
+    # The package's own helper (doi_resolver, M1-21) is scanned next to the test's.
+    assert [helper.id for helper in registry.helpers()] == ["doi_resolver", "zz_resolver"]
     ids = [source.spec.id for source in registry.all()]
     assert "zz_resolver" not in ids
     assert "zz_resolver" not in {view.id for view in registry.view()}
