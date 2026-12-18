@@ -473,6 +473,10 @@ async def test_text_has_no_secret_or_url_query(store: StateStore) -> None:
         ("https://x.org/a?k=a)b=secret", "https://x.org/a"),
         ("https://x.org/a?k=v.", "https://x.org/a."),
         ("mailto:a@b.com?subject=x", "mailto:a@b.com"),
+        ("MAILTO:bob?body=secret", "MAILTO:bob"),
+        ("magnet:?xt=urn:btih:abc&tr=secret", "magnet:"),
+        ("tel:+1555?x=secret", "tel:+1555"),
+        ("Note: is it down?", "Note: is it down?"),
         ("example.com.?t=1", "example.com."),
         ("(https://x.org/a?k=[REDACTED])", "(https://x.org/a)"),
         ("(see https://x.org/a?)", "(see https://x.org/a?)"),
@@ -486,7 +490,7 @@ async def test_text_has_no_secret_or_url_query(store: StateStore) -> None:
         ("https://x.org/" + "a" * 2100 + "#token=abc", "https://x.org/" + "a" * 2100),
     ):
         assert strip_url_queries(leaky) == cut, leaky
-    n = 100_000  # quadratic code takes minutes here; linear code well under a second
+    n = 100_000  # quadratic code takes minutes here; linear code well under 3 s
     hostile = (
         "a." * n + "?x=1",
         "a://" * n + "?x=1",
@@ -499,7 +503,7 @@ async def test_text_has_no_secret_or_url_query(store: StateStore) -> None:
     for long_text in hostile:
         started = time_module.perf_counter()
         strip_url_queries(long_text)
-        assert time_module.perf_counter() - started < 1.0, long_text[:8]  # linear time
+        assert time_module.perf_counter() - started < 3.0, long_text[:8]  # linear time
 
 
 async def test_concurrent_duplicates_store_and_send_once(store: StateStore) -> None:

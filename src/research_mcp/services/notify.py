@@ -69,14 +69,16 @@ OSASCRIPT_LINES = (
 # Section 4: a click-through path is under /ui/ with no query and no fragment.
 _UI_PATH = re.compile(r"^/ui/[A-Za-z0-9/_.\-]*$")
 # A URL is cut at its first ? or # (HLTH-FR-34). Each whitespace token is scanned once:
-# at each ? or #, the span since the previous mark is a URL when it holds ``://`` or
-# ``mailto:``, or ends in a bare host name or address (with an optional port and path)
-# that starts where a host name cannot continue (after ``=``, ``"``, ``(`` and so on).
-# The query then runs to the end of the token; only a trailing run of closing marks and
-# sentence punctuation is kept. Spans are disjoint and each host try stops at the first
-# character that is not a host character, so the cost is linear in the text.
+# at each ? or #, the span since the previous mark is a URL when it holds ``://`` or an
+# opaque scheme such as ``mailto:``, or ends in a bare host name or address (with an
+# optional port and path) that starts where a host name cannot continue (after ``=``,
+# ``"``, ``(`` and so on). The query then runs to the end of the token; only a trailing
+# run of closing marks and sentence punctuation is kept. Spans are disjoint and each host
+# try stops at the first character that is not a host character, so the cost is linear.
 _TOKEN = re.compile(r"\S+")
 _MARK = re.compile(r"[?#]")
+# Schemes written without ``//``; matched in any case, as scheme names are.
+_OPAQUE_SCHEME = re.compile(r"(?<![A-Za-z0-9+.\-])(?i:mailto|tel|sms|magnet|urn|file|data):")
 _HOST_START = re.compile(r"(?<![A-Za-z0-9.\-])[A-Za-z0-9\-]")
 _BARE_URL = re.compile(
     r"(?:(?i:localhost)(?![A-Za-z0-9.\-])|[A-Za-z0-9\-]++(?:\.[A-Za-z0-9\-]++)++\.?)(?::\d++)?(?:/[^?#]*+)?"
@@ -171,7 +173,7 @@ def strip_url_queries(text: str) -> str:
 
 
 def _is_url(span: str) -> bool:
-    if "://" in span or "mailto:" in span:
+    if "://" in span or _OPAQUE_SCHEME.search(span):
         return True
     for start in _HOST_START.finditer(span):
         found = _BARE_URL.match(span, start.start())
