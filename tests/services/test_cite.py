@@ -28,6 +28,7 @@ from research_mcp.services import cite as cite_module
 from research_mcp.services.cite import (
     INSTALL_HINT,
     CiteService,
+    _bibtex_keys,
     format_text,
     to_bibtex,
     to_ris,
@@ -627,3 +628,10 @@ async def test_bibtex_keys_are_unique_in_one_result(store: CacheStore, tmp_path:
         "@article{smith2020,",
         "@article{smith2020a,",
     ]
+
+
+def test_generated_bibtex_keys_never_collide() -> None:
+    """A suffixed key that equals another work's own key is skipped."""
+    itema: dict[str, JsonValue] = {"author": [{"family": "Itema"}]}
+    assert _bibtex_keys([{}, {}, itema]) == ["item", "itema", "itemaa"]
+    assert _bibtex_keys([itema, {}, {}]) == ["itema", "item", "itemb"]

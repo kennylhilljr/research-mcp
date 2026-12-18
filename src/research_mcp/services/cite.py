@@ -24,6 +24,7 @@ from typing import Any, Literal, Protocol, get_args
 from urllib.parse import quote
 
 import anyio
+import anyio.to_process
 from pydantic import BaseModel, ConfigDict
 
 from research_mcp.core.envelope import SourceStatus
@@ -328,8 +329,12 @@ class CiteService:
             return [to_bibtex(item, key) for item, key in zip(csl, keys, strict=True)]
         if format == "ris":
             return [to_ris(item) for item in csl]
-        # The CSL processor is CPU work; it runs off the event loop.
-        return await anyio.to_thread.run_sync(self._format_text, csl, style)
+        if self._format_text is not format_text:
+            return self._format_text(csl, style)
+        # The CSL processor is CPU work (seconds for a large batch), so it runs in a worker
+        # subprocess that is killed when the call is cancelled. WorkerRunner, with its memory
+        # and wall-clock limits, arrives in M2 (LLD-platform-v3 5.5); this moves to it then.
+        return await anyio.to_process.run_sync(format_text, csl, style, cancellable=True)
 
 
 def _unique(ids: Iterable[str]) -> list[str]:
@@ -455,13 +460,20 @@ def _bibtex_keys(items: Sequence[Mapping[str, JsonValue]]) -> list[str]:
     """``<first author family><year>``, made unique with ``a``, ``b``, ... in order."""
     keys: list[str] = []
     seen: dict[str, int] = {}
+    emitted: set[str] = set()
     for item in items:
         names = _names(item) or _names(item, "editor")
         base = (_ascii_word(names[0][0]) if names else "") or "item"
         base += _year(item) or ""
         count = seen.get(base, 0)
         seen[base] = count + 1
-        keys.append(base if count == 0 else f"{base}{_suffix(count)}")
+        key = base if count == 0 else f"{base}{_suffix(count)}"
+        while key in emitted:  # a generated key can equal another work's base
+            count += 1
+            seen[base] = count + 1
+            key = f"{base}{_suffix(count)}"
+        emitted.add(key)
+        keys.append(key)
     return keys
 
 
