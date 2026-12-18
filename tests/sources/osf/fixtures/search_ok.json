@@ -1,0 +1,172 @@
+{
+  "data": [
+    {
+      "@id": "https://osf.io/ajx69",
+      "resourceType": [
+        {
+          "@id": "Preprint"
+        }
+      ],
+      "dateCreated": [
+        {
+          "@value": "2023-01-04"
+        }
+      ],
+      "creator": [
+        {
+          "@id": "https://osf.io/382da",
+          "resourceType": [
+            {
+              "@id": "Agent"
+            },
+            {
+              "@id": "Person"
+            }
+          ],
+          "foaf:familyName": [
+            {
+              "@value": "Alazzaz"
+            }
+          ],
+          "foaf:givenName": [
+            {
+              "@value": "Lubna"
+            }
+          ],
+          "name": [
+            {
+              "@value": "Lubna Abdullah Alazzaz"
+            }
+          ]
+        },
+        {
+          "@id": "https://osf.io/fker6",
+          "resourceType": [
+            {
+              "@id": "Agent"
+            },
+            {
+              "@id": "Person"
+            }
+          ],
+          "foaf:familyName": [
+            {
+              "@value": "Almutrafi"
+            }
+          ],
+          "foaf:givenName": [
+            {
+              "@value": "Fatimah"
+            }
+          ],
+          "name": [
+            {
+              "@value": "Fatimah Almutrafi"
+            }
+          ]
+        }
+      ],
+      "dateAccepted": [
+        {
+          "@value": "2023-01-07"
+        }
+      ],
+      "description": [
+        {
+          "@value": "This study sheds light on the effect of bilingualism on working memory performance. It aims to investigate whether bilingual speakers have an advantage over monolingual speakers in performing visual-spatial working memory tasks. The present study attempts to be a contribution to the discussion of how working memory performance is affected by bilingualism. It tries to find out whether ..."
+        }
+      ],
+      "identifier": [
+        {
+          "@value": "https://doi.org/10.31235/osf.io/ajx69"
+        },
+        {
+          "@value": "https://osf.io/ajx69"
+        }
+      ],
+      "publisher": [
+        {
+          "@id": "https://osf.io/preprints/socarxiv",
+          "name": [
+            {
+              "@value": "SocArXiv"
+            }
+          ]
+        }
+      ],
+      "title": [
+        {
+          "@value": "Verbal and Visuospatial Working Memory in Arabic-English Female Bilinguals: Is There an Advantage?"
+        }
+      ]
+    },
+    {
+      "@id": "https://osf.io/6r5b8",
+      "resourceType": [
+        {
+          "@id": "Preprint"
+        }
+      ],
+      "dateCreated": [
+        {
+          "@value": "2025-07-10"
+        }
+      ],
+      "creator": [
+        {
+          "@id": "https://osf.io/q8muz",
+          "resourceType": [
+            {
+              "@id": "Agent"
+            },
+            {
+              "@id": "Person"
+            }
+          ],
+          "name": [
+            {
+              "@value": "Hampton Gaddy"
+            }
+          ]
+        }
+      ],
+      "dateAccepted": [
+        {
+          "@value": "2025-07-10"
+        }
+      ],
+      "description": [
+        {
+          "@value": "Populations have demographic connections to history: people who were exposed to the past may still be alive or may at least have living kin. Denton and Spencer (2021) and Alburez-Gutierrez (2022) have articulated the concept of “demographic memory” to refer to how the memory of single events lingers in populations through their age or kinship structure. This article works to clarify and further ..."
+        }
+      ],
+      "identifier": [
+        {
+          "@value": "https://osf.io/6r5b8"
+        }
+      ],
+      "publisher": [
+        {
+          "@id": "https://osf.io/preprints/socarxiv",
+          "name": [
+            {
+              "@value": "SocArXiv"
+            }
+          ]
+        }
+      ],
+      "title": [
+        {
+          "@value": "We are our memory: A flexible framework for quantifying the demographic imprints of the past"
+        }
+      ]
+    }
+  ],
+  "meta": {
+    "total": 220
+  },
+  "links": {
+    "next": "https://share.osf.io/api/v3/index-card-search?cardSearchText%5B%2A%5D=memory&page%5Bcursor%5D=WyJPQyIsIDIsIDIyMCwgMl0%3D&cardSearchFilter%5BresourceType%5D%5Bany-of%5D=Preprint&cardSearchFilter%5Bpublisher%5D%5Bany-of%5D=https%3A%2F%2Fosf.io%2Fpreprints%2Fsocarxiv",
+    "first": "https://share.osf.io/api/v3/index-card-search?cardSearchText%5B%2A%5D=memory&page%5Bcursor%5D=WyJPQyIsIDIsIDIyMCwgMF0%3D&cardSearchFilter%5BresourceType%5D%5Bany-of%5D=Preprint&cardSearchFilter%5Bpublisher%5D%5Bany-of%5D=https%3A%2F%2Fosf.io%2Fpreprints%2Fsocarxiv"
+  }
+}

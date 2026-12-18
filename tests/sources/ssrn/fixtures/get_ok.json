@@ -1,0 +1,40 @@
+{
+  "status": "ok",
+  "message-type": "work",
+  "message-version": "1.0.0",
+  "message": {
+    "posted": {
+      "date-parts": [
+        [
+          2008
+        ]
+      ]
+    },
+    "group-title": "SSRN",
+    "publisher": "Elsevier BV",
+    "abstract": "<jats:p>In the paper, we put the foundations for studying asset pricing and finance as a stochastic and behavioral process. In such process, preferences and psychology of agents represent the most important factor in the decision-making of people. Individuals have their own ways of acquiring the information they need, how to deal with them and how to make predictions and decisions. People usually ...",
+    "DOI": "10.2139/ssrn.1153969",
+    "type": "posted-content",
+    "title": [
+      "Stochastic Processes in Finance and Behavioral Finance"
+    ],
+    "prefix": "10.2139",
+    "author": [
+      {
+        "ORCID": "https://orcid.org/0000-0003-4521-8890",
+        "authenticated-orcid": true,
+        "given": "Matjaz",
+        "family": "Steinbacher",
+        "sequence": "first"
+      }
+    ],
+    "issued": {
+      "date-parts": [
+        [
+          2008
+        ]
+      ]
+    },
+    "subtype": "preprint"
+  }
+}
