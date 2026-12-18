@@ -682,6 +682,11 @@ async def test_search_record_filters_json(state: StateStore) -> None:
         "oa_only": True,
     }
 
+    # A site set restricts the search too, so it is recorded with the filters.
+    await service.search(SearchRequest(query="q", site_set="v1_docs"))
+    rows = await search_rows(state)
+    assert [json.loads(r["filters_json"]) for r in rows].count({"site_set": "v1_docs"}) == 1
+
 
 async def test_search_record_store_failure_keeps_the_result(state: StateStore) -> None:
     """@spec SRCH-34: a search_put failure logs a warning and the search still returns."""
@@ -705,11 +710,11 @@ async def test_search_writer_queues_off_the_request_path(
     state: StateStore, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """@spec SRCH-34: the composition root's writer queues a row without waiting for the
-    store, writes it in the background, drops one when the queue is full, and drains what is
-    left at shutdown (LLD-search-v4 5.11)."""
+    store, writes it in the background, drops none under load, and drains what is left at
+    shutdown (LLD-search-v4 5.11)."""
     harness = Harness()
     harness.add(spec("ready"), page("ready", "10.1/r"))
-    writer = _SearchWriter(state, size=2)
+    writer = _SearchWriter(state)
     service = harness.service(record=store_recorder(writer.submit, FakeClock(NOW)))
 
     # Nothing drains the queue yet: the search returns and its row waits.
@@ -731,19 +736,46 @@ async def test_search_writer_queues_off_the_request_path(
         tasks.cancel_scope.cancel()
     assert len(await search_rows(state)) == 1
 
-    await service.search(SearchRequest(query="q2"))
-    await service.search(SearchRequest(query="q3"))
     caplog.set_level(logging.WARNING, logger="research_mcp.app")
-    await service.search(SearchRequest(query="q4"))  # the queue holds two: dropped
-    assert app_warnings(caplog) == ["searches.dropped"]
+    queued = [f"q{n}" for n in range(2, 1202)]
+    for query in queued:
+        await service.search(SearchRequest(query=query))
+    assert app_warnings(caplog) == []
 
     await writer.drain()
     rows = await search_rows(state)
     assert sorted(row["query_hash"] for row in rows) == sorted(
-        query_hash(q) for q in ("q1", "q2", "q3")
+        query_hash(q) for q in ["q1", *queued]
     )
     # After shutdown a search still returns; its row is dropped with a warning.
-    caplog.clear()
-    await service.search(SearchRequest(query="q5"))
+    await service.search(SearchRequest(query="late"))
     assert app_warnings(caplog) == ["searches.dropped"]
-    assert len(await search_rows(state)) == 3
+    assert len(await search_rows(state)) == len(rows)
+
+
+async def test_search_writer_finishes_the_write_in_progress(state: StateStore) -> None:
+    """@spec SRCH-34: cancelling the writer at shutdown lets the row it is writing land, so
+    no row is lost between the queue and the store (LLD-search-v4 5.11)."""
+    writer = _SearchWriter(state)
+    started, release = anyio.Event(), anyio.Event()
+    put = state.search_put
+
+    async def slow_put(row: Any) -> None:
+        started.set()
+        await release.wait()
+        await put(row)
+
+    harness = Harness()
+    harness.add(spec("ready"), page("ready", "10.1/r"))
+    service = harness.service(record=store_recorder(writer.submit, FakeClock(NOW)))
+    await service.search(SearchRequest(query="q"))
+    state.search_put = slow_put  # type: ignore[method-assign]
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(writer.run)
+            await started.wait()
+            tasks.cancel_scope.cancel()
+            release.set()
+    await writer.drain()
+    (row,) = await search_rows(state)
+    assert row["query_hash"] == query_hash("q")

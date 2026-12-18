@@ -13,6 +13,7 @@ from __future__ import annotations
 import getpass
 import json
 import logging
+import math
 import secrets as stdlib_secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -69,8 +70,6 @@ if TYPE_CHECKING:
 _log = logging.getLogger(__name__)
 
 FLUSH_S = 1.0
-# Search records waiting for ``state.db``; one more while it is full is dropped with a warning.
-SEARCH_QUEUE = 1000
 LOG_ROTATE_S = 15 * 60
 READY_TICK_MAX = timedelta(minutes=3)
 STDERR_LOG = "daemon.err.log"
@@ -117,23 +116,27 @@ class _SearchWriter:
     """Writes ``searches`` rows off the request path (LLD-search-v4 5.11).
 
     ``submit`` queues a row without waiting, so a slow or failing store cannot delay or fail
-    a search; ``run`` writes the queue in the daemon's task group, and ``drain`` writes what
-    is left at shutdown, before the stores close. A failed write is a warning.
+    a search. The queue is unbounded: a failed write returns at once, so it only grows while
+    writes are slower than searches. ``run`` writes the queue in the daemon's task group and
+    finishes the write in progress when cancelled; ``drain`` writes what is left at
+    shutdown, before the stores close. A failed write is a warning; a row submitted after
+    shutdown is dropped with one.
     """
 
-    def __init__(self, state: StateStore, size: int = SEARCH_QUEUE) -> None:
+    def __init__(self, state: StateStore) -> None:
         self._state = state
-        self._send, self._receive = anyio.create_memory_object_stream[SearchRow](size)
+        self._send, self._receive = anyio.create_memory_object_stream[SearchRow](math.inf)
 
     async def submit(self, row: SearchRow) -> None:
         try:
             self._send.send_nowait(row)
-        except (anyio.WouldBlock, anyio.ClosedResourceError, anyio.BrokenResourceError):
+        except (anyio.ClosedResourceError, anyio.BrokenResourceError):
             _log.warning("searches.dropped", extra={"operation": "search_put"})
 
     async def run(self) -> None:
         async for row in self._receive:
-            await self._write(row)
+            with anyio.CancelScope(shield=True):
+                await self._write(row)
 
     async def drain(self) -> None:
         self._send.close()

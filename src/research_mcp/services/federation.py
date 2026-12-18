@@ -93,9 +93,13 @@ def search_row(
     the ordered source ids, the statuses, the total latency and the filters set. It holds
     no query text.
 
-    ``filters_json`` lists only the filters that differ from their defaults, so a search
-    with no filters records ``{}``, the column default.
+    ``filters_json`` lists only the filters that differ from their defaults, plus
+    ``site_set`` when one restricted the search, so a search with no filters records ``{}``,
+    the column default.
     """
+    filters = req.filters.model_dump(mode="json", exclude_defaults=True)
+    if req.site_set is not None:
+        filters["site_set"] = req.site_set
     return SearchRow(
         search_id=search_id,
         ts=ts,
@@ -104,7 +108,7 @@ def search_row(
         sources_json=_compact([status.source for status in result.statuses]),
         statuses_json=_compact([status.model_dump(mode="json") for status in result.statuses]),
         latency_ms=latency_ms,
-        filters_json=_compact(req.filters.model_dump(mode="json", exclude_defaults=True)),
+        filters_json=_compact(filters),
     )
 
 
