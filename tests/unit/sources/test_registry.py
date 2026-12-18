@@ -754,3 +754,109 @@ def test_helper_spec_with_search_or_a_shared_id_fails_at_construction(
     clash = dataclasses.replace(FAKE_SPEC, id="zz_resolver")
     with pytest.raises(ValueError, match="zz_resolver"):
         build(extra=((clash, FakeAdapter),), modules=["research_mcp.sources.zz_resolver"])
+
+
+REQUIRED_MODULE = """\
+from research_mcp.testing.adapters import FAKE_SPEC, FakeAdapter
+import dataclasses
+
+SPEC = dataclasses.replace(FAKE_SPEC, id="{name}", title="Needs a setting")
+ADAPTER = FakeAdapter
+REQUIRED_SETTINGS = {required!r}
+"""
+
+
+@pytest.fixture
+def needs_setting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..., str]]:
+    """Writes a module that declares ``REQUIRED_SETTINGS`` and returns its import name."""
+    folder = tmp_path / "required_sources"
+    folder.mkdir()
+    monkeypatch.setattr(sources_pkg, "__path__", [*sources_pkg.__path__, str(folder)])
+    names: list[str] = []
+
+    def write(name: str, required: object) -> str:
+        (folder / f"{name}.py").write_text(REQUIRED_MODULE.format(name=name, required=required))
+        names.append(name)
+        return f"research_mcp.sources.{name}"
+
+    yield write
+    for name in names:
+        sys.modules.pop(f"research_mcp.sources.{name}", None)
+
+
+@pytest.mark.parametrize("value", [None, "", "   "], ids=["absent", "empty", "blank"])
+def test_unset_required_setting_is_unconfigured_with_exact_fix(
+    needs_setting: Callable[..., str], value: str | None
+) -> None:
+    """@spec SRC-28: A source stays off until its required setting is present (row 4a)."""
+    module = needs_setting("zz_needs", ("engine_id",))
+    entry: dict[str, Any] = {} if value is None else {"engine_id": value}
+    network = Network()
+    registry = build(
+        OfflineSettings(sources={"zz_needs": entry}), extra=(), modules=[module], network=network
+    )
+    (selected,) = registry.select(["scholarly"], Capability.SEARCH)
+    assert selected.skip is not None and selected.skip.state == "unconfigured"
+    (view,) = registry.view("zz_needs")
+    assert view.state == "unconfigured"
+    assert view.reason == "`sources.zz_needs.engine_id` is not set."
+    assert view.fix_hint == ("Set it: `research-mcp config set sources.zz_needs.engine_id <value>`")
+    assert network.requests == []
+
+
+def test_present_required_setting_is_not_a_skip(needs_setting: Callable[..., str]) -> None:
+    """With the required setting present, the source is selected without a skip."""
+    module = needs_setting("zz_has", ("engine_id",))
+    settings = OfflineSettings(sources={"zz_has": {"engine_id": "fixture-engine"}})
+    registry = build(settings, extra=(), modules=[module])
+    (selected,) = registry.select(["scholarly"], Capability.SEARCH)
+    assert selected.skip is None
+    assert registry.view("zz_has")[0].state == "ok"
+
+
+def test_disabled_wins_over_an_unset_required_setting(needs_setting: Callable[..., str]) -> None:
+    """Row 1 comes before row 4a: a disabled source reports ``disabled`` with its own fix."""
+    module = needs_setting("zz_order", ("engine_id",))
+    settings = OfflineSettings(sources={"zz_order": {"enabled": False}})
+    (view,) = build(settings, extra=(), modules=[module]).view("zz_order")
+    assert view.state == "disabled"
+    assert view.reason == "Disabled in settings."
+
+
+@pytest.mark.parametrize(
+    ("name", "required"),
+    [("zz_list", ["engine_id"]), ("zz_empty", ("",)), ("zz_int", (1,)), ("zz_str", "engine_id")],
+)
+def test_malformed_required_settings_fail_at_construction(
+    needs_setting: Callable[..., str], name: str, required: object
+) -> None:
+    """A ``REQUIRED_SETTINGS`` that is not a tuple of names fails when the registry is built."""
+    module = needs_setting(name, required)
+    with pytest.raises(ValueError, match="REQUIRED_SETTINGS"):
+        build(extra=(), modules=[module])
+
+
+def test_google_pse_without_engine_id_is_unconfigured() -> None:
+    """@spec SRC-28: An enabled ``google_pse`` with its key but no engine id is unconfigured."""
+    module = "research_mcp.sources.google_pse"
+    network = Network()
+    bare = build(
+        OfflineSettings(sources={"google_pse": {"enabled": True}}),
+        extra=(),
+        modules=[module],
+        network=network,
+    )
+    (view,) = bare.view("google_pse")
+    assert view.state == "unconfigured"
+    assert view.fix_hint == (
+        "Set it: `research-mcp config set sources.google_pse.engine_id <value>`"
+    )
+    (selected,) = bare.select(["web"], Capability.SEARCH)
+    assert selected.skip is not None and selected.skip.state == "unconfigured"
+    assert network.requests == []
+    configured = build(
+        OfflineSettings(sources={"google_pse": {"enabled": True, "engine_id": "fixture-engine"}}),
+        extra=(),
+        modules=[module],
+    )
+    assert configured.view("google_pse")[0].state == "ok"

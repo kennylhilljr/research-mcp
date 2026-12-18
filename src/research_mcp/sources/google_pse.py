@@ -4,7 +4,8 @@
 the ``x-goog-api-key`` header, attached by ``platform/http.py`` only for the origin in
 ``SPEC.auth.origins``; the adapter never sees it. The key is the one ``google_devknowledge``
 uses, as in v1 (LLD-sources-v3 4). The engine id comes from ``sources.google_pse.engine_id``,
-a setting, not a secret.
+a setting, not a secret; ``REQUIRED_SETTINGS`` makes the registry list the source
+``unconfigured`` while it is unset (LLD-sources-v4 5.2 row 4a).
 
 Google retires the API on 2027-01-01, so the spec carries ``shutdown_on`` and the registry
 shows ``deprecated(days)`` until then (SRC-33). There is no free probe: ``probe`` spends one
@@ -44,6 +45,8 @@ _PROBE_CADENCE_S = 24 * 3600
 _KIND = "customsearch#search"
 # Engine ids are "<digits>:<letters>" (older) or a hex-like token (newer) [assumption].
 _ENGINE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9:_-]{0,99}")
+# Keys under ``sources.google_pse`` the registry requires (LLD-sources-v4 2.3, row 4a).
+REQUIRED_SETTINGS = ("engine_id",)
 
 
 # @spec SRC-20, SRC-33
@@ -136,8 +139,9 @@ class GooglePseAdapter:
         self._cx = engine_id(ctx.settings)
 
     def _params(self, query: str, num: int, start: int) -> dict[str, str]:
-        # Without an engine id Google answers 400. The registry cannot yet list the source
-        # unconfigured for a missing setting (issue #57), so the call still goes out.
+        # The registry lists the source unconfigured while engine_id is unset (row 4a), so
+        # a call without cx comes only from a malformed id or the conformance suite's
+        # default entry; Google answers 400.
         params = {"q": query, "num": str(num)}
         if self._cx is not None:
             params["cx"] = self._cx

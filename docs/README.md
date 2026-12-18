@@ -66,7 +66,7 @@ From [scope/scope-map.yaml](scope/scope-map.yaml).
 | Low level design (LLD) | [Platform and Security low level design](lld/LLD-platform-v3.md) | v3 | approved | `research-mcp` | docs-archive/spec/SPEC-v2.md | Kenny Hill |
 | Low level design (LLD) | [Search and Identity low level design](lld/LLD-search-v4.md) | v4 | approved | `research-mcp` | [LLD-search-v1.md](lld/LLD-search-v1.md) | Kenny Hill |
 | Low level design (LLD) | [Security low level design](lld/LLD-security-v2.md) | v2 | approved | `research-mcp` | docs-archive/spec/SPEC-v2.md | Kenny Hill |
-| Low level design (LLD) | [Sources low level design](lld/LLD-sources-v3.md) | v3 | approved | `research-mcp` | docs-archive/spec/SPEC-v2.md | Kenny Hill |
+| Low level design (LLD) | [Sources low level design](lld/LLD-sources-v4.md) | v4 | draft | `research-mcp` | docs-archive/spec/SPEC-v2.md | Kenny Hill |
 | Low level design (LLD) | [Local UI low level design](lld/LLD-ui-v2.md) | v2 | approved | `research-mcp` | docs-archive/spec/SPEC-v2.md | Kenny Hill |
 | Test strategy | [Research MCP v2 test plan](test/test-plan-v5.md) | v5 | approved | `research-mcp` | docs-archive/test-plan/TEST-PLAN-v3.md | Kenny Hill |
 | Plan | [M0 plan: foundations and three sources](build/M0-plan-v4.md) | v4 | approved | `research-mcp` | [SPEC-v5.md](spec/SPEC-v5.md) | Kenny Hill |
@@ -79,7 +79,7 @@ From [scope/scope-map.yaml](scope/scope-map.yaml).
 | contract | [Tool result envelope and error codes](contracts/envelope-and-errors-v1.md) | v1 | approved | `research-mcp` |  | Kenny Hill |
 | contract | [Health status, doctor output and webhook payload](contracts/health-status-and-webhook-v1.md) | v1 | approved | `research-mcp` |  | Kenny Hill |
 | contract | [MCP prompt texts](contracts/prompts-v3.md) | v3 | draft | `research-mcp` |  | Kenny Hill |
-| contract | [Source adapter contract](contracts/source-adapter-v1.md) | v1 | approved | `research-mcp` |  | Kenny Hill |
+| contract | [Source adapter contract](contracts/source-adapter-v2.md) | v2 | draft | `research-mcp` |  | Kenny Hill |
 | Decision (ADR) | [0001-new-repo-v1-read-only.md](adr/0001-new-repo-v1-read-only.md) | 0001 | ? | `research-mcp` | |  |
 | Decision (ADR) | [0002-one-daemon-with-stdio-shims.md](adr/0002-one-daemon-with-stdio-shims.md) | 0002 | ? | `research-mcp` | |  |
 | Decision (ADR) | [0003-secrets-in-keychain.md](adr/0003-secrets-in-keychain.md) | 0003 | ? | `research-mcp` | |  |
