@@ -42,6 +42,7 @@ from research_mcp.services.credentials import (
     parse_expiry_header,
     validation_kind,
 )
+from research_mcp.services.health import HealthService
 from research_mcp.services.health_eval import HealthEvent
 from research_mcp.settings import Settings, SourceSettings
 from research_mcp.sources.base import SourceAdapter, SourceContext, SourceSpec
@@ -394,3 +395,116 @@ async def test_brave_rate_limit_headers_update_quota(store: StateStore) -> None:
     assert h.service.evaluate("BRAVE_SEARCH_API_KEY").state == "quota_low"
     await h.service.on_quota("brave_search", "0, 1500/1, 2000")
     assert h.service.evaluate("BRAVE_SEARCH_API_KEY").state == "unknown_expiry"
+
+
+def health_for(h: Harness) -> HealthService:
+    """The health service over the same store, registry and credential service."""
+
+    async def emit(event: HealthEvent) -> None:
+        h.events.append(event)
+
+    return HealthService(h.store, h.registry, h.service, h.clock, h.settings, emit)
+
+
+async def test_metered_probes_run_at_most_once_per_24h(store: StateStore) -> None:
+    """@spec HLTH-25: the health service runs the Brave and Programmable Search probes,
+    which are billed queries, at most once per 24 hours."""
+    h = Harness(store)
+    await h.service.sync()
+    health = health_for(h)
+    await health.load()
+    hosts = {"brave_search": "api.search.brave.com", "google_pse": "www.googleapis.com"}
+
+    def sent(source: str) -> int:
+        return sum(r.url.host == hosts[source] for r in h.upstream.requests)
+
+    for source in ("brave_search", "google_pse"):
+        assert await health.run_probe(source) == "probed"
+        assert sent(source) == 1
+    h.clock.advance(23 * 3600)
+    for source in ("brave_search", "google_pse"):
+        assert await health.run_probe(source) == "skipped_metered"
+        assert await health.run_probe(source, force=True) == "skipped_metered"  # reload too
+        assert sent(source) == 1
+    h.clock.advance(3600)
+    for source in ("brave_search", "google_pse"):
+        assert await health.run_probe(source) == "probed"
+        assert sent(source) == 2
+
+
+async def test_brave_headers_update_quota_through_on_calls(store: StateStore) -> None:
+    """@spec HLTH-25: Brave's rate-limit headers on a real call reach the source quota and
+    the credential state through HealthService.on_calls."""
+    h = Harness(store)
+    await h.service.sync()
+    health = health_for(h)
+    await health.load()
+    h.upstream.on(
+        "api.search.brave.com",
+        "/res/v1/web/search",
+        reply(
+            {"web": {"results": [{"url": "https://example.org/", "title": "t"}]}},
+            headers={"x-ratelimit-limit": "1, 2000", "x-ratelimit-remaining": "0, 150"},
+        ),
+    )
+    assert (await h.adapter("brave_search").probe()).ok
+    await health.on_calls(h.sink.records)
+    row = await store.source_health_get("brave_search")
+    assert row is not None and row.quota_remaining == "0, 150/1, 2000"
+    assert h.service.evaluate("BRAVE_SEARCH_API_KEY").state == "quota_low"
+    detail = await health.detail("brave_search")
+    assert detail.quota is not None and detail.quota["remaining"] == "0, 150"
+    assert detail.credentials == [{"name": "BRAVE_SEARCH_API_KEY", "state": "quota_low"}]
+
+
+async def test_on_calls_forwards_github_expiry_header(store: StateStore) -> None:
+    """@spec HLTH-21: HealthService.on_calls forwards GitHub's token expiration header to
+    CredentialService.on_expiry_header."""
+    h = Harness(store)
+    await h.service.sync()
+    health = health_for(h)
+    await health.load()
+    h.upstream.on(
+        "api.github.com",
+        "/repos/octocat/hello-world",
+        reply(REPO, headers={"github-authentication-token-expiration": "2026-11-09 12:00:00 UTC"}),
+    )
+    assert (await h.adapter("github").probe()).ok
+    await health.on_calls(h.sink.records)
+    row = await store.credential_get("GITHUB_TOKEN")
+    assert row is not None and row.expires_at == datetime(2026, 11, 9, 12, tzinfo=UTC)
+    assert row.last_validated_at is not None  # the 2xx call validated the token
+    view = h.service.evaluate("GITHUB_TOKEN")
+    assert (view.state, view.days_left) == ("expiring_soon", 13)
+
+
+async def test_newest_call_in_a_batch_decides_validity(store: StateStore) -> None:
+    """@spec HLTH-21: when one flushed batch holds a 401 and then a 2xx with the same
+    credential (the key was fixed in between), the credential ends valid."""
+    h = Harness(store)
+    await h.service.sync()
+    health = health_for(h)
+    await health.load()
+
+    def call(status: int, code: str | None, seconds: int) -> CallRecord:
+        return CallRecord(
+            ts=NOW + timedelta(seconds=seconds),
+            source="github",
+            op="get_json",
+            status=status,
+            error_code=code,
+            latency_ms=20,
+            bytes=2,
+            rl_remaining=None,
+            rl_reset=None,
+            cred_expires_at=None,
+            correlation_id=None,
+            attempt=1,
+        )
+
+    await health.on_calls([call(401, "auth_failed", 0), call(200, None, 1)])
+    row = await store.credential_get("GITHUB_TOKEN")
+    assert row is not None and row.last_result == "ok" and row.state != "invalid"
+    await health.on_calls([call(200, None, 2), call(401, "auth_failed", 3)])
+    row = await store.credential_get("GITHUB_TOKEN")
+    assert row is not None and (row.state, row.last_result) == ("invalid", "auth_failed")
