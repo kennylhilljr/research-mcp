@@ -1,0 +1,28 @@
+{
+  "expanded-result": [
+    {
+      "orcid-id": "0000-0002-1825-0097",
+      "given-names": "Josiah",
+      "family-names": "Carberry",
+      "credit-name": null,
+      "other-name": [
+        "J. S. Carberry"
+      ],
+      "email": [],
+      "institution-name": [
+        "Brown University",
+        "Wesleyan University"
+      ]
+    },
+    {
+      "orcid-id": "0000-0001-5109-370X",
+      "given-names": "Jane",
+      "family-names": "Researcher",
+      "credit-name": "Jane Q. Researcher",
+      "other-name": [],
+      "email": [],
+      "institution-name": []
+    }
+  ],
+  "num-found": 2
+}

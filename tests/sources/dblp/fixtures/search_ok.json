@@ -1,0 +1,80 @@
+{
+  "result": {
+    "query": "dblp*",
+    "status": {
+      "@code": "200",
+      "text": "OK"
+    },
+    "time": {
+      "@unit": "msecs",
+      "text": "12.34"
+    },
+    "completions": {
+      "@total": "0",
+      "@computed": "0",
+      "@sent": "0"
+    },
+    "hits": {
+      "@total": "37",
+      "@computed": "37",
+      "@sent": "2",
+      "@first": "0",
+      "hit": [
+        {
+          "@score": "9",
+          "@id": "1",
+          "info": {
+            "authors": {
+              "author": [
+                {
+                  "@pid": "l/MichaelLey",
+                  "text": "Michael Ley"
+                },
+                {
+                  "@pid": "00/1234-1",
+                  "text": "Wei Wang 0001"
+                }
+              ]
+            },
+            "title": "DBLP - Some Lessons Learned.",
+            "venue": "VLDB",
+            "pages": "1493-1500",
+            "year": "2009",
+            "type": "Conference and Workshop Papers",
+            "access": "closed",
+            "key": "conf/vldb/Ley09",
+            "doi": "10.14778/1687553.1687577",
+            "ee": "https://doi.org/10.14778/1687553.1687577",
+            "url": "https://dblp.org/rec/conf/vldb/Ley09"
+          },
+          "url": "URL#1"
+        },
+        {
+          "@score": "8",
+          "@id": "1",
+          "info": {
+            "authors": {
+              "author": {
+                "@pid": "l/MichaelLey",
+                "text": "Michael Ley"
+              }
+            },
+            "title": "The DBLP Computer Science Bibliography: Evolution, Research Issues, Perspectives.",
+            "venue": [
+              "SPIRE",
+              "Workshop"
+            ],
+            "pages": "1-10",
+            "year": "2002",
+            "type": "Conference and Workshop Papers",
+            "access": "closed",
+            "key": "conf/spire/Ley02",
+            "ee": "https://link.springer.com/chapter/0",
+            "url": "https://dblp.org/rec/conf/spire/Ley02"
+          },
+          "url": "URL#1"
+        }
+      ]
+    }
+  }
+}

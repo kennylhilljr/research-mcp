@@ -1,0 +1,60 @@
+{
+  "responseHeader": {
+    "status": 0,
+    "QTime": 21,
+    "params": {
+      "q": "research",
+      "fl": "bibcode,title",
+      "start": "0",
+      "rows": "10",
+      "wt": "json"
+    }
+  },
+  "response": {
+    "numFound": 2,
+    "start": 0,
+    "docs": [
+      {
+        "bibcode": "2016PhRvL.116f1102A",
+        "title": [
+          "Observation of Gravitational Waves from a Binary Black Hole Merger"
+        ],
+        "author": [
+          "Abbott, B. P.",
+          "Abbott, R.",
+          "LIGO Scientific Collaboration"
+        ],
+        "year": "2016",
+        "pub": "Physical Review Letters",
+        "doi": [
+          "10.1103/PhysRevLett.116.061102"
+        ],
+        "doctype": "article",
+        "abstract": "On September 14, 2015 at 09:50:45 UTC the two detectors of the Laser Interferometer Gravitational-Wave Observatory simultaneously observed a transient gravitational-wave signal.",
+        "identifier": [
+          "2016PhRvL.116f1102A",
+          "10.1103/PhysRevLett.116.061102",
+          "arXiv:1602.03837",
+          "2016arXiv160203837T"
+        ]
+      },
+      {
+        "bibcode": "2020A&A...641A...6P",
+        "title": [
+          "Planck 2018 results. VI. Cosmological parameters"
+        ],
+        "author": [
+          "Planck Collaboration",
+          "Aghanim, N."
+        ],
+        "year": "2020",
+        "pub": "Astronomy and Astrophysics",
+        "doctype": "article",
+        "identifier": [
+          "2020A&A...641A...6P",
+          "arXiv:1807.06209v4"
+        ]
+      }
+    ]
+  }
+}

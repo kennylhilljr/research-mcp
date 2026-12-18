@@ -1,0 +1,51 @@
+{
+  "result": {
+    "query": "dblp*",
+    "status": {
+      "@code": "200",
+      "text": "OK"
+    },
+    "time": {
+      "@unit": "msecs",
+      "text": "12.34"
+    },
+    "completions": {
+      "@total": "0",
+      "@computed": "0",
+      "@sent": "0"
+    },
+    "hits": {
+      "@total": "1",
+      "@computed": "1",
+      "@sent": "1",
+      "@first": "0",
+      "hit": [
+        {
+          "@score": "8",
+          "@id": "1",
+          "info": {
+            "authors": {
+              "author": {
+                "@pid": "l/MichaelLey",
+                "text": "Michael Ley"
+              }
+            },
+            "title": "The DBLP Computer Science Bibliography: Evolution, Research Issues, Perspectives.",
+            "venue": [
+              "SPIRE",
+              "Workshop"
+            ],
+            "pages": "1-10",
+            "year": "2002",
+            "type": "Conference and Workshop Papers",
+            "access": "closed",
+            "key": "conf/spire/Ley02",
+            "ee": "https://link.springer.com/chapter/0",
+            "url": "https://dblp.org/rec/conf/spire/Ley02"
+          },
+          "url": "URL#1"
+        }
+      ]
+    }
+  }
+}
