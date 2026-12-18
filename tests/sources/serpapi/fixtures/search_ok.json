@@ -1,0 +1,46 @@
+{
+  "search_metadata": {
+    "id": "64f0c0ffee0123456789abcd",
+    "status": "Success",
+    "created_at": "2026-10-23 12:00:00 UTC",
+    "total_time_taken": 1.1
+  },
+  "search_parameters": {
+    "engine": "google",
+    "q": "single sign on",
+    "google_domain": "google.com",
+    "num": "10"
+  },
+  "search_information": {
+    "organic_results_state": "Results for exact spelling",
+    "total_results": 1240000,
+    "time_taken_displayed": 0.31
+  },
+  "organic_results": [
+    {
+      "position": 1,
+      "title": "Server Administration Guide",
+      "link": "https://www.keycloak.org/docs/latest/server_admin/index.html",
+      "displayed_link": "https://www.keycloak.org > docs > latest",
+      "snippet": "Keycloak is a single sign on solution for web apps and RESTful web services.",
+      "source": "Keycloak"
+    },
+    {
+      "position": 2,
+      "title": "Introduction to Ory Kratos",
+      "link": "https://www.ory.sh/docs/kratos/ory-kratos-intro",
+      "displayed_link": "https://www.ory.sh > docs > kratos",
+      "snippet": "Ory Kratos is an API-first identity and user management system."
+    },
+    {
+      "position": 3,
+      "title": "RFC 6749: The OAuth 2.0 Authorization Framework",
+      "link": "https://datatracker.ietf.org/doc/html/rfc6749",
+      "displayed_link": "https://datatracker.ietf.org > doc > html"
+    }
+  ],
+  "serpapi_pagination": {
+    "current": 1,
+    "next": "https://serpapi.com/search.json?engine=google&num=10&q=single+sign+on&start=10"
+  }
+}

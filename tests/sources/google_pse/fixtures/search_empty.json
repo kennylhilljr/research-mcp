@@ -1,0 +1,19 @@
+{
+  "kind": "customsearch#search",
+  "queries": {
+    "request": [
+      {
+        "totalResults": "0",
+        "searchTerms": "zzqx nothing matches",
+        "count": 10,
+        "startIndex": 1
+      }
+    ]
+  },
+  "searchInformation": {
+    "searchTime": 0.1,
+    "formattedSearchTime": "0.10",
+    "totalResults": "0",
+    "formattedTotalResults": "0"
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "type": "search",
+  "query": {
+    "original": "research",
+    "more_results_available": true
+  },
+  "web": {
+    "type": "search",
+    "results": [
+      {
+        "type": "search_result",
+        "title": "Research",
+        "url": "https://en.wikipedia.org/wiki/Research",
+        "description": "Research is creative and systematic work."
+      }
+    ]
+  }
+}

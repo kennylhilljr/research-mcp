@@ -1,0 +1,16 @@
+{
+  "search_metadata": {
+    "id": "64f0c0ffee0123456789abcd",
+    "status": "Success",
+    "created_at": "2026-10-23 12:00:00 UTC",
+    "total_time_taken": 1.1
+  },
+  "search_parameters": {
+    "engine": "google",
+    "q": "zzqx nothing matches"
+  },
+  "search_information": {
+    "organic_results_state": "Fully empty"
+  },
+  "error": "Google hasn't returned any results for this query."
+}

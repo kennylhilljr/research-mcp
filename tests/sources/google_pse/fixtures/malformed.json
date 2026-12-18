@@ -1,0 +1,9 @@
+{
+  "kind": "customsearch#search",
+  "items": [
+    {
+      "kind": "customsearch#result",
+      "title": "A result without a link"
+    }
+  ]
+}
