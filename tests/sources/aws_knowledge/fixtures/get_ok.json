@@ -1,0 +1,13 @@
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": {
+    "isError": false,
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"content\": {\"result\": [{\"status\": \"SUCCESS\", \"url\": \"https://docs.aws.amazon.com/AmazonS3/latest/userguide/Versioning.html\", \"content\": \"Table of Contents:\\n- Retaining multiple versions of objects with S3 Versioning (char 0-4172)\\n  - Unversioned, versioning-enabled, and versioning-suspended buckets (char 1460-2903)\\n  - Using S3 Versioning with S3 Lifecycle (char 2904-3939)\\n  - Topics (char 3940-4172)\\n\\n# Retaining multiple versions of objects with S3 Versioning\\n\\nVersioning in Amazon S3 is a means of keeping multiple variants of an object in the same bucket.\\nYou can use the S3 Versioning feature to preserve, retrieve, and restore every version of\\nevery object stored in your buckets. With versioning you can recover more easily from both\\nunintended user actions and application failures. After versioning is enabled for a bucket,\\nif Amazon S3 receives multiple write requests for the same object simultaneously, it stores all\\nof those objects.\\n\\nVersioning-enabled buckets can help you recover object\", \"total_length\": 4173, \"start_index\": 0, \"end_index\": 600, \"truncated\": true, \"redirected_url\": null, \"error_code\": null}]}}"
+      }
+    ]
+  }
+}

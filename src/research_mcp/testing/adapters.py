@@ -5,14 +5,21 @@ conformance suite and the registry tests run before any real adapter exists. The
 speaks a small JSON API at ``https://api.fake-source.org`` and does all its I/O through
 ``ctx.http``, like a real adapter. ``FAKE_KIND_SPEC``, ``FakeInstance`` and
 ``fake_instance_spec`` make the same adapter an instance kind for discovery tests.
+
+``McpServerFake`` is an in-memory MCP server speaking streamable HTTP, for an
+``httpx.MockTransport``: the upstream MCP client and adapters are tested against it with
+real HTTP traffic through the shared ``HttpClient`` (LLD-sources-v3 5.6; SRC-22).
 """
 
 import dataclasses
 import functools
+import itertools
 import json
+from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Any, Literal
 from urllib.parse import quote, urlsplit
 
+import httpx
 from pydantic import BaseModel, ConfigDict
 
 from research_mcp.core.errors import ErrorCode, HttpError
@@ -21,6 +28,7 @@ from research_mcp.core.models import (
     AuthorRecord,
     CitationPage,
     FulltextCandidate,
+    JsonValue,
     ProbeResult,
     Provenance,
     SearchPage,
@@ -192,3 +200,133 @@ class FakeAdapter:
         return ProbeResult(
             ok=True, latency_ms=int(elapsed.total_seconds() * 1000), shape_ok=shape_ok
         )
+
+
+ToolHandler = Callable[[dict[str, Any]], JsonValue]
+CallReply = Callable[[httpx.Request, Any], httpx.Response]
+MCP_FAKE_VERSION = "2025-06-18"
+
+
+def tool_result(text: str, *, structured: JsonValue = None, error: bool = False) -> JsonValue:
+    """A ``tools/call`` result with one text item, as an MCP server sends it."""
+    result: dict[str, JsonValue] = {"content": [{"type": "text", "text": text}]}
+    if structured is not None:
+        result["structuredContent"] = structured
+    if error:
+        result["isError"] = True
+    return result
+
+
+class WireBody(httpx.AsyncByteStream):
+    """A body that arrives unread, as from a network transport, so the byte cap applies."""
+
+    def __init__(self, content: bytes) -> None:
+        self.content = content
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self.content
+
+    async def aclose(self) -> None:
+        return None
+
+
+def wire_response(
+    status: int, content: bytes = b"", headers: Mapping[str, str] | None = None
+) -> httpx.Response:
+    return httpx.Response(status, headers=dict(headers or {}), stream=WireBody(content))
+
+
+class McpServerFake:
+    """An in-memory MCP server over streamable HTTP; use ``handle`` as a mock transport.
+
+    It answers ``initialize`` with a new session id (or none when ``sessions`` is false),
+    takes ``notifications/initialized`` with 202, and answers ``tools/call`` from
+    ``tools`` (an unknown tool is JSON-RPC error -32602) or from ``on_call`` when given.
+    Replies are an event stream when ``event_stream`` is true, else JSON. A request that
+    names an expired or unknown session gets 404 and one without a session gets 400, as
+    the protocol says. ``calls`` records each tool call; ``expire()`` ends every session.
+    """
+
+    def __init__(
+        self,
+        tools: Mapping[str, ToolHandler] | None = None,
+        *,
+        event_stream: bool = True,
+        sessions: bool = True,
+        protocol_version: str = MCP_FAKE_VERSION,
+        on_call: CallReply | None = None,
+    ) -> None:
+        self.tools = dict(tools or {})
+        self.event_stream = event_stream
+        self.sessions = sessions
+        self.protocol_version = protocol_version
+        self.on_call = on_call
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.initialized = 0
+        self.notified = 0
+        self.live: set[str] = set()
+        self._numbers = itertools.count(1)
+
+    def expire(self) -> None:
+        self.live.clear()
+
+    @staticmethod
+    def message(request: httpx.Request) -> dict[str, Any]:
+        body = json.loads(request.content)
+        if not isinstance(body, dict):
+            raise ValueError("the fake takes one JSON-RPC message per POST")
+        return body
+
+    def frame(self, message: JsonValue, headers: Mapping[str, str] | None = None) -> httpx.Response:
+        if self.event_stream:
+            body = f"event: message\ndata: {json.dumps(message)}\n\n".encode()
+            content_type = "text/event-stream"
+        else:
+            body = json.dumps(message).encode()
+            content_type = "application/json"
+        return wire_response(200, body, {"content-type": content_type, **(headers or {})})
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        rpc = self.message(request)
+        method = rpc.get("method")
+        if method == "initialize":
+            return self._initialize(rpc)
+        if self.sessions:
+            session = request.headers.get("mcp-session-id")
+            if session is None:
+                return wire_response(400)
+            if session not in self.live:
+                return wire_response(404)
+        if "id" not in rpc:
+            self.notified += method == "notifications/initialized"
+            return wire_response(202)
+        if method != "tools/call":
+            return self.frame(_rpc_error(rpc["id"], -32601, "Method not found"))
+        params: dict[str, Any] = rpc.get("params") or {}
+        name: str = params.get("name", "")
+        arguments: dict[str, Any] = params.get("arguments") or {}
+        self.calls.append((name, arguments))
+        if self.on_call is not None:
+            return self.on_call(request, rpc["id"])
+        handler = self.tools.get(name)
+        if handler is None:
+            return self.frame(_rpc_error(rpc["id"], -32602, f"Unknown tool: {name}"))
+        return self.frame({"jsonrpc": "2.0", "id": rpc["id"], "result": handler(arguments)})
+
+    def _initialize(self, rpc: dict[str, Any]) -> httpx.Response:
+        self.initialized += 1
+        headers = {}
+        if self.sessions:
+            session = f"fake-session-{next(self._numbers)}"
+            self.live.add(session)
+            headers["Mcp-Session-Id"] = session
+        result: dict[str, Any] = {
+            "protocolVersion": self.protocol_version,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": "McpServerFake", "version": "1.0.0"},
+        }
+        return self.frame({"jsonrpc": "2.0", "id": rpc["id"], "result": result}, headers)
+
+
+def _rpc_error(request_id: Any, code: int, message: str) -> JsonValue:
+    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}

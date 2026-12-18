@@ -1,0 +1,12 @@
+{
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "# Blob versioning\r\n\r\nYou can enable blob versioning to automatically maintain previous versions of an object. When you enable blob versioning, you can access earlier versions of a blob to recover your data if it's modified or deleted.\r\n\r\nCaution\r\n\r\nAfter you enable blob versioning for a storage account, every write operation to a blob in that account results in the creation of a new version. For this reason, enabling blob versioning might result in extra costs. To minimize costs, use a [Lifecycle Management](lifecycle-management-overview) policy or a [Storage Actions](../../storage-actions/overview) task to automatically delete previous versions.\r\n\r\n## Recommended data protection configuration\r\n\r\nBlob versioning is one of several data protection features. Choosing the right feature or combination of features depends on your workload and what you're protecting against. To learn more about Microsoft's recommendations for data protection, see [Data Protection Overview](data-protection-overview).\r\n\r\n### Versions versus snapshots\r\n\r\nA blob version is similar to a snapshot, but the two differ in how they're created and what they're best suited for. A version is automatic and system-managed: Azure Storage creates a new version on every write or delete when blob versioning is enabled, with no application logic required. A snapshot is manual and application-driven: you explicitly create a point-in-time copy when your application decides one is needed.\r\n\r\nUse versioning when you want a"
+      }
+    ]
+  },
+  "id": 2,
+  "jsonrpc": "2.0"
+}

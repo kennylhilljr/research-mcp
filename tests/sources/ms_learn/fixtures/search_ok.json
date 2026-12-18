@@ -1,0 +1,31 @@
+{
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"results\": [{\"title\": \"Blob versioning\", \"content\": \"# Blob versioning\\n## How blob versioning works\\nA version captures the state of a blob at a given point in time. Each version has a version ID. When you enable blob versioning for a storage account, Azure Storage automatically creates a new version with a unique ID when you first create a blob and each time you modify the blob.\\nA version ID can identify the current version or a previous version. A blob can have only one current version at a time, its current state. A blob can have multiple previous versions.\\nWhen you create a new blob, a single version exists, and that version is the current ve\", \"contentUrl\": \"https://learn.microsoft.com/azure/storage/blobs/versioning-overview#how-blob-versioning-works\"}, {\"title\": \"Blob versioning\", \"content\": \"# Blob versioning\\nYou can enable blob versioning to automatically maintain previous versions of an object. When you enable blob versioning, you can access earlier versions of a blob to recover your data if it's modified or deleted.\\nCaution\\nAfter you enable blob versioning for a storage account, every write operation to a blob in that account results in the creation of a new version. For this reason, enabling blob versioning might result in extra costs. To minimize costs, use a [Lifecycle Management](https://learn.microsoft.com/azure/storage/blobs/lifecycle-management-overview) policy or a [Sto\", \"contentUrl\": \"https://learn.microsoft.com/azure/storage/blobs/versioning-overview\"}, {\"title\": \"Enable and manage blob versioning\", \"content\": \"# Enable and manage blob versioning\\n## Enable blob versioning\\nYou can enable blob versioning with the Azure portal, PowerShell, Azure CLI, or an Azure Resource Manager template.\\n### **Azure portal**\\nTo enable blob versioning for a storage account in the Azure portal:\\n1. Navigate to your storage account in the portal.\\n2. Under **Data management**, choose **Data protection**.\\n3. In the **Tracking** section, select **Enable versioning for blobs**, and then choose whether to keep all versions or delete them after a period of time.\\n ![Screenshot showing how to enable blob versioning in Azure portal\", \"contentUrl\": \"https://learn.microsoft.com/azure/storage/blobs/versioning-enable#enable-blob-versioning\"}]}"
+      }
+    ],
+    "structuredContent": {
+      "results": [
+        {
+          "title": "Blob versioning",
+          "content": "# Blob versioning\n## How blob versioning works\nA version captures the state of a blob at a given point in time. Each version has a version ID. When you enable blob versioning for a storage account, Azure Storage automatically creates a new version with a unique ID when you first create a blob and each time you modify the blob.\nA version ID can identify the current version or a previous version. A blob can have only one current version at a time, its current state. A blob can have multiple previous versions.\nWhen you create a new blob, a single version exists, and that version is the current ve",
+          "contentUrl": "https://learn.microsoft.com/azure/storage/blobs/versioning-overview#how-blob-versioning-works"
+        },
+        {
+          "title": "Blob versioning",
+          "content": "# Blob versioning\nYou can enable blob versioning to automatically maintain previous versions of an object. When you enable blob versioning, you can access earlier versions of a blob to recover your data if it's modified or deleted.\nCaution\nAfter you enable blob versioning for a storage account, every write operation to a blob in that account results in the creation of a new version. For this reason, enabling blob versioning might result in extra costs. To minimize costs, use a [Lifecycle Management](https://learn.microsoft.com/azure/storage/blobs/lifecycle-management-overview) policy or a [Sto",
+          "contentUrl": "https://learn.microsoft.com/azure/storage/blobs/versioning-overview"
+        },
+        {
+          "title": "Enable and manage blob versioning",
+          "content": "# Enable and manage blob versioning\n## Enable blob versioning\nYou can enable blob versioning with the Azure portal, PowerShell, Azure CLI, or an Azure Resource Manager template.\n### **Azure portal**\nTo enable blob versioning for a storage account in the Azure portal:\n1. Navigate to your storage account in the portal.\n2. Under **Data management**, choose **Data protection**.\n3. In the **Tracking** section, select **Enable versioning for blobs**, and then choose whether to keep all versions or delete them after a period of time.\n ![Screenshot showing how to enable blob versioning in Azure portal",
+          "contentUrl": "https://learn.microsoft.com/azure/storage/blobs/versioning-enable#enable-blob-versioning"
+        }
+      ]
+    }
+  },
+  "id": 2,
+  "jsonrpc": "2.0"
+}

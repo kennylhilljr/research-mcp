@@ -22,7 +22,7 @@ from research_mcp.core.context import correlation_id
 from research_mcp.core.errors import ErrorCode, HttpError
 from research_mcp.core.models import CallRecord
 from research_mcp.core.specs import AuthSpec, RateSpec, SourcePolicy
-from research_mcp.platform.http import HttpClient, build_user_agent
+from research_mcp.platform.http import HttpClient, build_user_agent, parse_event_stream
 from research_mcp.platform.secrets import Secret, SecretRef
 from research_mcp.testing.clock import FakeClock, FakeSleeper
 
@@ -709,3 +709,118 @@ async def test_user_project_header_needs_the_google_signin_and_a_project() -> No
     for request in (*keyed_harness.requests, *signed_in.requests):
         assert "x-goog-user-project" not in request.headers
     assert signed_in.requests[0].headers["authorization"].startswith("Bearer ya29.")
+
+
+# SRC-22: the MCP exchange (streamable HTTP)
+
+MCP_BODY = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}}
+
+
+async def test_post_mcp_reads_an_event_stream_and_the_session_header() -> None:
+    """@spec SRC-22: ``post_mcp`` reads ``text/event-stream`` replies and ``Mcp-Session-Id``."""
+    body = (
+        ": a comment\r\n"
+        'event: ping\r\ndata: {"ignored": true}\r\n\r\n'
+        'id: 7\r\nretry: 100\r\nevent: message\r\ndata: {"jsonrpc": "2.0",\r\n'
+        'data:  "id": 1, "result": {}}\r\n\r\n'
+        'data: {"jsonrpc": "2.0", "method": "notifications/x"}\n\n'
+    )
+    harness = Harness(
+        replies(
+            httpx.Response(
+                200,
+                text=body,
+                headers={"Content-Type": "text/event-stream", "Mcp-Session-Id": "abc-1"},
+            )
+        )
+    )
+    reply = await harness.client.post_mcp(URL, source="crossref", json=MCP_BODY)
+    assert reply.status == 200
+    assert reply.session_id == "abc-1"
+    assert reply.messages == [
+        {"jsonrpc": "2.0", "id": 1, "result": {}},
+        {"jsonrpc": "2.0", "method": "notifications/x"},
+    ]
+    request = harness.requests[0]
+    assert request.method == "POST"
+    assert request.headers["accept"] == "application/json, text/event-stream"
+    assert request.headers["content-type"] == "application/json"
+    assert harness.sink.records[0].op == "post_mcp"
+
+
+async def test_post_mcp_reads_json_single_batch_and_empty_replies() -> None:
+    """@spec SRC-22: A JSON reply is one message or a batch; a 202 without body is none."""
+    harness = Harness(
+        replies(
+            ok('{"jsonrpc": "2.0", "id": 1, "result": {}}'),
+            ok(
+                '[{"jsonrpc": "2.0", "id": 1, "result": {}},'
+                ' {"jsonrpc": "2.0", "id": 2, "result": {}}]'
+            ),
+            httpx.Response(202),
+        )
+    )
+    single = await harness.client.post_mcp(URL, source="crossref", json=MCP_BODY)
+    batch = await harness.client.post_mcp(URL, source="crossref", json=MCP_BODY)
+    empty = await harness.client.post_mcp(URL, source="crossref", json=MCP_BODY)
+    assert len(single.messages) == 1 and single.session_id is None
+    assert len(batch.messages) == 2
+    assert (empty.status, empty.messages) == (202, [])
+
+
+@pytest.mark.parametrize(
+    ("response", "detail"),
+    [
+        (httpx.Response(200, text="<html>", headers={"Content-Type": "text/html"}), "content type"),
+        (
+            httpx.Response(
+                200, text="data: {nope\n\n", headers={"Content-Type": "text/event-stream"}
+            ),
+            "malformed_body",
+        ),
+        (
+            httpx.Response(
+                200, content=b"data: \xff\n\n", headers={"Content-Type": "text/event-stream"}
+            ),
+            "malformed_body",
+        ),
+        (ok("{}", **{"Mcp-Session-Id": "bad id"}), "session id"),
+        (ok("{}", **{"Mcp-Session-Id": "x" * 1025}), "session id"),
+    ],
+)
+async def test_post_mcp_refuses_bad_replies(response: httpx.Response, detail: str) -> None:
+    """@spec SRC-22: A wrong type, broken event, bad UTF-8 or bad session id fails."""
+    harness = Harness(replies(response))
+    with pytest.raises(HttpError) as caught:
+        await harness.client.post_mcp(URL, source="crossref", json=MCP_BODY)
+    assert (caught.value.code, caught.value.detail) == (ErrorCode.UPSTREAM_ERROR, detail)
+
+
+async def test_post_mcp_keeps_policy_retries_and_the_byte_cap() -> None:
+    """@spec SRC-22: ``post_mcp`` is blocked off-policy, retried on 5xx and capped."""
+    harness = Harness(replies(httpx.Response(503), ok('{"jsonrpc": "2.0", "id": 1, "result": {}}')))
+    reply = await harness.client.post_mcp(URL, source="crossref", json=MCP_BODY)
+    assert reply.messages and len(harness.requests) == 2
+
+    with pytest.raises(HttpError) as blocked:
+        await harness.client.post_mcp("https://elsewhere.example.net/", source="crossref", json={})
+    assert blocked.value.code is ErrorCode.BLOCKED_BY_POLICY
+
+    big = Harness(
+        replies(
+            httpx.Response(200, content=b" " * 2048, headers={"Content-Type": "text/event-stream"})
+        )
+    )
+    with pytest.raises(HttpError) as capped:
+        await big.client.post_mcp(URL, source="crossref", json={}, max_bytes=1024)
+    assert capped.value.code is ErrorCode.TOO_LARGE
+
+
+def test_parse_event_stream_handles_bom_cr_and_unterminated_events() -> None:
+    """@spec SRC-22: Line ends are CRLF, LF or CR; an event never dispatched is dropped."""
+    assert parse_event_stream(b"\xef\xbb\xbfdata: 1\r\rdata: 2\r\n\r\ndata: 3") == [1, 2]
+    assert parse_event_stream(b"data:3\n\ndata\n\n") == [3]
+    assert parse_event_stream(b"") == []
+    # One line end closes the data line, not the event: the event is never dispatched.
+    for end in (b"\n", b"\r", b"\r\n"):
+        assert parse_event_stream(b"data: 4" + end) == []

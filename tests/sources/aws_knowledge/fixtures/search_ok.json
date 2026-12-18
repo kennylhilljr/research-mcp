@@ -1,0 +1,13 @@
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": {
+    "isError": false,
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"content\": {\"result\": [{\"rank_order\": 1, \"title\": \"Managing resources effectively on Amazon S3 using AWS CloudFormation | AWS Storage Blog\", \"context\": \"#### **Enable Versioning**\\n\\nS3 Versioning is a means of keeping multiple variants of an object in the same bucket. It is useful to preserve, retrieve, and restore every version of every object stored in your Amazon S3 bucket. With versioning, you can easily recover from both unintended user actions and application failures. To enable versioning, use the `VersionConfiguration` property and set the status for S3 bucket:\\n\\n```\\nVersioningConfiguration:\\n Status: Enabled\\n```\", \"url\": \"https://aws.amazon.com/blogs/storage/managing-resources-effectively-on-amazon-s3-using-aws-cloudformation/\"}, {\"rank_order\": 2, \"title\": \"Working with Amazon S3 Object Versions and the AWS SDK for .NET | AWS Developer Tools Blog\", \"context\": \"## AWS Developer Tools Blog\\n\\n# Working with Amazon S3 Object Versions and the AWS SDK for .NET\\n\\nAmazon S3 allows you to enable versioning for a bucket. You can enable or disable versioning with the SDK by calling the `PutBucketVersioning` method. Note, all code samples were written for our new version 2 of the SDK. Users of version 1 of the SDK will notice some slight name changes.\\n\\n```\\ns3Client.PutBucketVersioning(new PutBucketVersioningRequest\\n{\\n BucketName = versionBucket,\\n VersioningConfig = new S3BucketVersioningConfig() { Status = VersionStatus.Enabled }\\n});\\n\\n```\\n\\nOnce versioning is enab\", \"url\": \"https://aws.amazon.com/blogs/developer/working-with-amazon-s3-object-versions-and-the-aws-sdk-for-net/\"}, {\"rank_order\": 3, \"title\": \"resilience-hub-failure-mode-assessment\", \"skill_description\": \"Runs and interprets AWS Resilience Hub v2 failure mode assessments. Covers starting assessments, understanding findings (severity, categories, recommendations), triaging by achievability, working with\", \"skill_name\": \"resilience-hub-failure-mode-assessment\"}]}}"
+      }
+    ]
+  }
+}
