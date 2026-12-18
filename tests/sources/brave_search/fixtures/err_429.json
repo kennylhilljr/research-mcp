@@ -1,0 +1,18 @@
+{
+  "status": 429,
+  "headers": {
+    "Retry-After": "1",
+    "X-RateLimit-Limit": "1, 2000",
+    "X-RateLimit-Remaining": "0, 1999",
+    "X-RateLimit-Reset": "1, 1500000",
+    "Content-Type": "application/json"
+  },
+  "body": {
+    "type": "ErrorResponse",
+    "error": {
+      "code": "RATE_LIMITED",
+      "detail": "Request rate limit exceeded for plan.",
+      "status": 429
+    }
+  }
+}

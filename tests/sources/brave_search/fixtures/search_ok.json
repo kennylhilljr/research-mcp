@@ -1,0 +1,46 @@
+{
+  "type": "search",
+  "query": {
+    "original": "single sign on",
+    "more_results_available": true
+  },
+  "web": {
+    "type": "search",
+    "family_friendly": true,
+    "results": [
+      {
+        "type": "search_result",
+        "title": "Server Administration Guide",
+        "url": "https://www.keycloak.org/docs/latest/server_admin/index.html",
+        "description": "Keycloak is a <strong>single sign on</strong> solution for web apps &amp; RESTful web services.",
+        "profile": {
+          "name": "Keycloak",
+          "url": "https://www.keycloak.org/"
+        },
+        "meta_url": {
+          "hostname": "www.keycloak.org"
+        }
+      },
+      {
+        "type": "search_result",
+        "title": "Introduction to Ory Kratos",
+        "url": "https://www.ory.sh/docs/kratos/ory-kratos-intro",
+        "description": "Ory Kratos is an API-first identity and user management system.",
+        "profile": {
+          "name": "Ory"
+        },
+        "meta_url": {
+          "hostname": "www.ory.sh"
+        }
+      },
+      {
+        "type": "search_result",
+        "title": "RFC 6749: The OAuth 2.0 Authorization Framework",
+        "url": "https://datatracker.ietf.org/doc/html/rfc6749",
+        "meta_url": {
+          "hostname": "datatracker.ietf.org"
+        }
+      }
+    ]
+  }
+}

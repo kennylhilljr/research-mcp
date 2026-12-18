@@ -1,0 +1,25 @@
+{
+  "kind": "customsearch#search",
+  "queries": {
+    "request": [
+      {
+        "totalResults": "98100000",
+        "searchTerms": "research",
+        "count": 1,
+        "startIndex": 1
+      }
+    ]
+  },
+  "searchInformation": {
+    "totalResults": "98100000"
+  },
+  "items": [
+    {
+      "kind": "customsearch#result",
+      "title": "Research",
+      "link": "https://en.wikipedia.org/wiki/Research",
+      "displayLink": "en.wikipedia.org",
+      "snippet": "Research is creative and systematic work."
+    }
+  ]
+}

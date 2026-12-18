@@ -1,0 +1,12 @@
+{
+  "type": "search",
+  "web": {
+    "type": "search",
+    "results": [
+      {
+        "type": "search_result",
+        "title": "A result without a url"
+      }
+    ]
+  }
+}
