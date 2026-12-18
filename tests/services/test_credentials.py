@@ -531,7 +531,7 @@ def _github_call(
 
 async def test_any_real_call_records_last_used(store: StateStore) -> None:
     """@spec HLTH-1, HLTH-33: every real call of a source sets ``last_used_at`` of the credential it
-    attaches, including a 429, a timeout and a 5xx (LLD-health-v3 5.3); a probe does not,
+    attaches, including a 429, a timeout and a 5xx (LLD-health-v3 5.3); a probe record in the batch does not,
     and a later batch with an older call never moves it back."""
     h = Harness(store)
     await h.service.sync()
