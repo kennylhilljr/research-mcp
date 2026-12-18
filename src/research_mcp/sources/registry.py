@@ -5,9 +5,8 @@ also get one source per settings entry whose ``instance_of`` names them. A modul
 ``SPEC`` and no ``ADAPTER`` is a helper (5.13, ``doi_resolver``): it gives ``policy`` its
 hosts and rate limit and is never listed, selected or checked as a source. A module's
 ``REQUIRED_SETTINGS`` names the ``sources.<id>`` keys it cannot work without (LLD-sources-v4
-2.3, row 4a). Credential
-presence, health, the daily call count and extra detection come in as callables, so
-nothing here imports the secrets, health or store modules.
+2.3, row 4a). Credential presence, health, the daily call count and extra detection come in
+as callables, so nothing here imports the secrets, health or store modules.
 """
 
 import dataclasses
