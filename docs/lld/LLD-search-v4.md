@@ -3,7 +3,9 @@ title: "Search and Identity low level design"
 type: lld
 version: 4
 supersedes: docs/lld/LLD-search-v3.md
-status: draft
+status: approved
+approved_by: "Kenny Hill (Engineering)"
+approved: 2026-12-17
 owner: "Kenny Hill"
 prefix: SRCH
 component: search
@@ -17,7 +19,7 @@ date: 2026-10-22
 
 # LLD: Search and Identity (v4)
 
-**Changes in v4** (draft, 2026-12-17). Records the owner's decision on a conflict between approved documents (owner decision, 2026-12-17; GitHub issue #7): [PRD-platform v4](../prd/components/PRD-platform-v4.md) PLAT-FR-25 and [envelope-and-errors-v1](../contracts/envelope-and-errors-v1.md) win over the narrower rule in v3 4, which wrapped only the snippets of `web` sources. Every title, abstract and snippet fetched from any source is now returned as `Untrusted`. Changed: 2.4 (`CitationLink.title`), 4 (untrusted content), 5.3 (`merge` wraps the fetched text), 5.6 (`Work.title` and `Work.abstract`) and 12 (the resolved divergence and its tests). Nothing else changes.
+**Changes in v4** (approved 2026-12-17). Records the owner's decision on a conflict between approved documents (owner decision, 2026-12-17; GitHub issue #7): [PRD-platform v4](../prd/components/PRD-platform-v4.md) PLAT-FR-25 and [envelope-and-errors-v1](../contracts/envelope-and-errors-v1.md) win over the narrower rule in v3 4, which wrapped only the snippets of `web` sources. Every title, abstract and snippet fetched from any source is now returned as `Untrusted`. Changed: 2.4 (`CitationLink.title`), 4 (untrusted content), 5.3 (`merge` wraps the fetched text), 5.6 (`Work.title` and `Work.abstract`) and 12 (the resolved divergence and its tests). Nothing else changes.
 
 **Changes in v3** (approved 2026-10-27). 5.2 records the owner's decision on the M0 drift finding about `normalize_url` (M0 handoff, 2026-10-25): every trailing slash is removed, because removing one is not idempotent (SRCH-15). M0-17 built that rule, so the divergence in 12 is gone.
 
