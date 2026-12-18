@@ -1,0 +1,130 @@
+{
+  "item": {
+    "_version_": 1838070233421578240,
+    "access_restricted": false,
+    "call_number": [
+      "TL670 .A5"
+    ],
+    "campaigns": [],
+    "contributor_names": [
+      "American School of Correspondence.",
+      "Hayward, Charles B. [from old catalog]"
+    ],
+    "contributors": [
+      {
+        "american school of correspondence": "https://www.loc.gov/search/?fa=contributor:american+school+of+correspondence&fo=json"
+      },
+      {
+        "hayward, charles b.": "https://www.loc.gov/search/?fa=contributor:hayward,+charles+b.&fo=json"
+      }
+    ],
+    "control_number": "",
+    "created_published": [
+      "Chicago, Ill., American school of correspondence [c1912]"
+    ],
+    "date": "1912",
+    "dates": [
+      {
+        "1912": "https://www.loc.gov/search/?dates=1912/1912&fo=json"
+      }
+    ],
+    "description": [
+      "Also available in digital form."
+    ],
+    "digitized": true,
+    "display_offsite": true,
+    "extract_timestamp": "2025-07-19T06:16:31.895Z",
+    "format": [
+      {
+        "book": "https://www.loc.gov/search/?fa=original_format:book&fo=json"
+      }
+    ],
+    "hassegments": true,
+    "id": "http://www.loc.gov/item/12017492/",
+    "iiif_manifest_url": "https://www.loc.gov/item/12017492/manifest.json",
+    "index": 1,
+    "language": [
+      "english"
+    ],
+    "languages": [
+      {
+        "english": "https://www.loc.gov/search/?fa=language:english&fo=json"
+      }
+    ],
+    "library_of_congress_control_number": "12017492",
+    "medium": [
+      "2 pt. illus., diagrs. 22 cm."
+    ],
+    "mime_type": [
+      "text/xml",
+      "image/jpeg",
+      "image/jp2",
+      "text/plain",
+      "application/json",
+      "application/pdf"
+    ],
+    "number_lccn": [
+      "12017492"
+    ],
+    "number_source_modified": [
+      "2019-04-09t13:25:32"
+    ],
+    "online_format": [
+      "online text",
+      "image",
+      "pdf"
+    ],
+    "original_format": [
+      "book"
+    ],
+    "other_formats": [
+      {
+        "label": "MARCXML Record",
+        "link": "https://lccn.loc.gov/12017492/marcxml"
+      },
+      {
+        "label": "MODS Record",
+        "link": "https://lccn.loc.gov/12017492/mods"
+      },
+      {
+        "label": "Dublin Core Record",
+        "link": "https://lccn.loc.gov/12017492/dc"
+      }
+    ],
+    "rights": [
+      "<p>The books in this collection are in the public domain and are free to use and reuse.</p>\r\n<p>Credit Line: Library of Congress</p>\r\n<p>More about <a href=\"/legal/\">Copyright and other Restrictions</a>.</p>\r\n<p>For guidance about compiling full citations consult <a href=\"https://www.loc.gov/teachers/usingprimarysources/citing.html\">Citing Primary Sources</a>.</p>\r\n"
+    ],
+    "score": 15.980623,
+    "shard": "08",
+    "shelf_id": "https://repo.loc.gov/access/public/gdcmassbookdig/buildingflyingae00amer/.resource.json",
+    "site": [
+      "catalog"
+    ],
+    "source_modified": "2000-01-01T12:00:00Z",
+    "subject": [
+      "airplanes"
+    ],
+    "timestamp": "2025-07-19T10:19:10.600Z",
+    "title": "Building and flying an aeroplane ...",
+    "type": [
+      "text"
+    ],
+    "url": "https://www.loc.gov/item/12017492/"
+  },
+  "resources": [
+    {
+      "caption": null,
+      "fulltext_derivative": "https://tile.loc.gov/storage-services/public/gdcmassbookdig/buildingflyingae00amer/buildingflyingae00amer.text.json",
+      "fulltext_file": "https://tile.loc.gov/storage-services/public/gdcmassbookdig/buildingflyingae00amer/buildingflyingae00amer.text.txt",
+      "image": "https://tile.loc.gov/image-services/iiif/public:gdcmassbookdig:buildingflyingae00amer:buildingflyingae00amer_0005/full/pct:12.5/0/default.jpg",
+      "item_display_type": null,
+      "paprika_resource_path": "/sets/gdcmassbookdig/buildingflyingae00amer",
+      "pdf": "https://tile.loc.gov/storage-services/public/gdcmassbookdig/buildingflyingae00amer/buildingflyingae00amer.pdf",
+      "representative_index": 4,
+      "schemaVersion": "v1",
+      "url": "https://www.loc.gov/resource/gdcmassbookdig.buildingflyingae00amer/",
+      "version": 6
+    }
+  ],
+  "timestamp": 1797558552686
+}

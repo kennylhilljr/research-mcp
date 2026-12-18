@@ -1,0 +1,383 @@
+{
+  "pagination": {
+    "current": 1,
+    "first": null,
+    "from": 1,
+    "last": "https://www.loc.gov/search/?c=3&fo=json&q=wright+brothers+flyer&sp=3",
+    "next": "https://www.loc.gov/search/?c=3&fo=json&q=wright+brothers+flyer&sp=2",
+    "of": 179105,
+    "page_list": [
+      {
+        "number": 1,
+        "url": null
+      },
+      {
+        "number": 2,
+        "url": "https://www.loc.gov/search/?c=3&fo=json&q=wright+brothers+flyer&sp=2"
+      },
+      {
+        "number": 3,
+        "url": "https://www.loc.gov/search/?c=3&fo=json&q=wright+brothers+flyer&sp=3"
+      }
+    ],
+    "perpage": 3,
+    "perpage_options": [
+      25,
+      50,
+      100,
+      150
+    ],
+    "previous": null,
+    "results": "1 - 3",
+    "to": 3,
+    "total": 59702
+  },
+  "results": [
+    {
+      "access_restricted": false,
+      "aka": [
+        "https://www.loc.gov/pictures/item/2011632160/",
+        "http://www.loc.gov/item/2011632160/",
+        "http://www.loc.gov/pictures/item/2011632160/",
+        "https://www.loc.gov/pictures/collection/highsm/item/2011632160/",
+        "http://www.loc.gov/pictures/collection/highsm/item/2011632160/",
+        "http://www.loc.gov/resource/highsm.13966/",
+        "http://lccn.loc.gov/2011632160",
+        "https://hdl.loc.gov/loc.pnp/highsm.13966"
+      ],
+      "campaigns": [],
+      "contributor": [
+        "highsmith, carol m."
+      ],
+      "date": "1980-01-01",
+      "dates": [
+        "1980"
+      ],
+      "description": [
+        "1 transparency : color ; 4 x 5 in. or smaller"
+      ],
+      "digitized": true,
+      "extract_timestamp": "2021-08-30T21:21:08.656Z",
+      "group": [
+        "highsm",
+        "catalog-split-06",
+        "catalog",
+        "carol-m-highsmith",
+        "main-catalog-split-06",
+        "main-catalog"
+      ],
+      "hassegments": false,
+      "id": "http://www.loc.gov/item/2011632160/",
+      "image_url": [
+        "https://tile.loc.gov/image-services/iiif/service:pnp:highsm:13900:13966/full/pct:6.25/0/default.jpg#h=337&w=430",
+        "https://tile.loc.gov/image-services/iiif/service:pnp:highsm:13900:13966/full/pct:12.5/0/default.jpg#h=675&w=861",
+        "https://tile.loc.gov/image-services/iiif/service:pnp:highsm:13900:13966/full/pct:25/0/default.jpg#h=1351&w=1723"
+      ],
+      "index": 1,
+      "language": [
+        "english"
+      ],
+      "location": [
+        "united states",
+        "washington d.c.",
+        "washington (d.c.)",
+        "district of columbia"
+      ],
+      "location_city": [
+        "washington (d.c.)"
+      ],
+      "location_country": [
+        "united states"
+      ],
+      "location_state": [
+        "district of columbia"
+      ],
+      "mime_type": [
+        "image/gif",
+        "image/jpg",
+        "image/tif"
+      ],
+      "number": [
+        "2019-04-25t14:14:34",
+        "http://www.loc.gov/item/2011632160",
+        "http://www.loc.gov/item/17107959",
+        "2011632160",
+        "http://www.loc.gov/item/hig2011004311"
+      ],
+      "number_former_id": [
+        "http://www.loc.gov/item/17107959",
+        "http://www.loc.gov/item/hig2011004311",
+        "http://www.loc.gov/item/2011632160"
+      ],
+      "number_lccn": [
+        "2011632160"
+      ],
+      "number_source_modified": [
+        "2019-04-25t14:14:34"
+      ],
+      "online_format": [
+        "image"
+      ],
+      "original_format": [
+        "photo, print, drawing"
+      ],
+      "partof": [
+        "highsmith (carol m.) archive",
+        "prints and photographs division",
+        "catalog",
+        "prints & photographs online catalog (library of congress)"
+      ],
+      "resources": [
+        {
+          "caption": "digital file from original",
+          "files": 1,
+          "image": "https://tile.loc.gov/storage-services/service/pnp/highsm/13900/13966t.gif",
+          "url": "https://www.loc.gov/resource/highsm.13966/"
+        }
+      ],
+      "shelf_id": "LC-HS503- 3115 (ONLINE) [P&P]",
+      "site": [
+        "pictures",
+        "catalog"
+      ],
+      "subject": [
+        "wright flyer",
+        "orville wright",
+        "color",
+        "transparencies",
+        "wright brothers",
+        "washington (d.c.)",
+        "wilbur wright",
+        "america"
+      ],
+      "timestamp": "2022-04-23T12:03:47.265Z",
+      "title": "Wright Brothers plane in the Air and Space Museum in Washington, D.C.",
+      "unrestricted": true,
+      "url": "https://www.loc.gov/item/2011632160/"
+    },
+    {
+      "access_restricted": false,
+      "aka": [
+        "http://lccn.loc.gov/mm78046706",
+        "http://www.loc.gov/item/mm78046706/",
+        "https://hdl.loc.gov/loc.mss/collmss.ms000022"
+      ],
+      "campaigns": [],
+      "contributor": [
+        "mcfarland, marvin wilks",
+        "wright and wright",
+        "wright, milton",
+        "wright cycle company",
+        "wright, wilbur",
+        "wright, orville",
+        "united states. national advisory committee for aeronautics"
+      ],
+      "description": [
+        "Correspondence, diaries, minutes, notebooks, writings, reports, business and legal papers, genealogical material, printed matter, patents, blueprints, photographs, and other papers relating primarily to the invention of the airplane and the development of aviation.  Documents the lives and work of the Wright brothers who designed, built, and piloted the first machine to achieve powered, sustained flight in 1903 and the first practical airplane in 1905. The papers include scientific data, formulas, and computations related to aerodynamic and design factors and describe the brothers' experimentation with flight at Kitty Hawk, N.C., 1900-1903, at College Park, Md., in 1909, and at Montgomery, Ala., in 1910, and their trips abroad making flight demonstrations.  Subjects include the sale of the Wright airplane to the U.S. Army and others; business concerns involving the Wright Company, Flint and Company, Brewer and Son, Thierry Brothers, and companies established in Great Britain, France, and Germany to produce and sell Wright aircraft; the Wright brothers' patents in the U.S. and abroad as well as airplane patents by others; and the brothers' dispute with Smithsonian Institution over whether S.P. Langley had created an aircraft capable of flight prior to the Wrights' flight in December 1903. Also includes journals and ledgers from Wright and Wright printing company and Wright Cycle Company; records of the U.S. National Advisory Committee for Aeronautics; typescripts, research material, and photographs collected for The Papers of Wilbur and Orville Wright, edited by Marvin Wilks McFarland and published in 1953; and Wright family papers including transcripts of Milton Wright's diaries, 1901-1907.  The 2019 Addition includes a 1919 letter from Orville Wright concerning his test flight of the first military airplane, Signal Corps No. 1, on July 30, 1909. Wright family correspondents include Katharine Wright Haskell, Lorin Wright, Milton Wright, and Reuchlin Wright.  Other correspondents include Henry Harley Arnold, Hart O. Berg, Griffith Brewer, Octave Chanute, Robert J. Collier, Earl N. Findley, Benjamin D. Foulois, Fred C. Kelly, Roy Knabenshue, Frank Purdy Lahm, Charles A. Lindbergh, Grover Cleveland Loening, Glenn L. Martin, Charles Stewart Rolls, G.A. Spratt, Paul Tissandier, Harry A. Toulmin, and Pliny W. Williamson."
+      ],
+      "digitized": true,
+      "extract_timestamp": "2025-04-30T05:56:07.865Z",
+      "group": [
+        "catalog-split-00",
+        "catalog",
+        "main-catalog-split-00"
+      ],
+      "hassegments": false,
+      "id": "http://lccn.loc.gov/mm78046706",
+      "image_url": [],
+      "index": 2,
+      "language": [
+        "english",
+        "german",
+        "french"
+      ],
+      "location": [
+        "alabama",
+        "north carolina",
+        "ohio",
+        "kitty hawk",
+        "maryland",
+        "france",
+        "great britain",
+        "montgomery",
+        "college park",
+        "germany",
+        "united states",
+        "dayton"
+      ],
+      "number": [
+        "2025-04-28t11:22:12",
+        "mm78046706"
+      ],
+      "number_lccn": [
+        "mm78046706"
+      ],
+      "number_source_modified": [
+        "2025-04-28t11:22:12"
+      ],
+      "original_format": [
+        "manuscript/mixed material",
+        "collection"
+      ],
+      "other_title": [
+        "Wilbur and Orville Wright papers",
+        "Wilbur Wright papers",
+        "Orville Wright papers"
+      ],
+      "partof": [
+        "catalog",
+        "manuscript division"
+      ],
+      "resources": [],
+      "shelf_id": "http://lccn.loc.gov/mm78046706",
+      "site": [
+        "catalog"
+      ],
+      "subject": [
+        "kelly, fred c.",
+        "berg, hart o.",
+        "lahm, frank purdy",
+        "ohio",
+        "flight",
+        "procurement",
+        "correspondence",
+        "bicycle industry"
+      ],
+      "timestamp": "2025-04-30T05:58:59.353Z",
+      "title": "Wilbur Wright and Orville Wright papers, 1809-1979",
+      "type": [
+        "manuscript"
+      ],
+      "url": "//lccn.loc.gov/mm78046706"
+    },
+    {
+      "access_restricted": false,
+      "aka": [
+        "https://www.loc.gov/pictures/item/2016632548/",
+        "http://www.loc.gov/item/2016632548/",
+        "http://www.loc.gov/pictures/item/2016632548/",
+        "https://www.loc.gov/pictures/collection/highsm/item/2016632548/",
+        "http://www.loc.gov/pictures/collection/highsm/item/2016632548/",
+        "http://www.loc.gov/resource/highsm.41730/",
+        "https://hdl.loc.gov/loc.pnp/highsm.41730",
+        "http://lccn.loc.gov/2016632548"
+      ],
+      "campaigns": [],
+      "contributor": [
+        "highsmith, carol m."
+      ],
+      "date": "2016-01-01",
+      "dates": [
+        "2016"
+      ],
+      "description": [
+        "1 photograph : digital, tiff file, color."
+      ],
+      "digitized": true,
+      "extract_timestamp": "2021-08-30T23:32:45.731Z",
+      "group": [
+        "highsm",
+        "catalog-split-05",
+        "catalog",
+        "carol-m-highsmith",
+        "main-catalog-split-05",
+        "main-catalog"
+      ],
+      "hassegments": false,
+      "id": "http://www.loc.gov/item/2016632548/",
+      "image_url": [
+        "https://tile.loc.gov/image-services/iiif/service:pnp:highsm:41700:41730/full/pct:6.25/0/default.jpg#h=446&w=362",
+        "https://tile.loc.gov/image-services/iiif/service:pnp:highsm:41700:41730/full/pct:12.5/0/default.jpg#h=893&w=724",
+        "https://tile.loc.gov/image-services/iiif/service:pnp:highsm:41700:41730/full/pct:25/0/default.jpg#h=1786&w=1448"
+      ],
+      "index": 3,
+      "language": [
+        "english"
+      ],
+      "location": [
+        "united states",
+        "montgomery county",
+        "ohio",
+        "dayton"
+      ],
+      "location_city": [
+        "dayton"
+      ],
+      "location_country": [
+        "united states"
+      ],
+      "location_county": [
+        "montgomery county"
+      ],
+      "location_state": [
+        "ohio"
+      ],
+      "mime_type": [
+        "image/gif",
+        "image/jpg",
+        "image/tif"
+      ],
+      "number": [
+        "http://www.loc.gov/item/hig2016002549",
+        "http://www.loc.gov/item/2016632548",
+        "online resource",
+        "2016632548",
+        "2017-10-20t13:50:30",
+        "http://www.loc.gov/item/19411484"
+      ],
+      "number_carrier_type": [
+        "online resource"
+      ],
+      "number_former_id": [
+        "http://www.loc.gov/item/19411484",
+        "http://www.loc.gov/item/hig2016002549",
+        "http://www.loc.gov/item/2016632548"
+      ],
+      "number_lccn": [
+        "2016632548"
+      ],
+      "number_source_modified": [
+        "2017-10-20t13:50:30"
+      ],
+      "online_format": [
+        "image"
+      ],
+      "original_format": [
+        "photo, print, drawing"
+      ],
+      "partof": [
+        "highsmith (carol m.) archive",
+        "prints and photographs division",
+        "catalog",
+        "prints & photographs online catalog (library of congress)"
+      ],
+      "resources": [
+        {
+          "caption": "original digital file",
+          "files": 1,
+          "image": "https://tile.loc.gov/image-services/iiif/service:pnp:highsm:41700:41730/full/pct:6.25/0/default.jpg",
+          "url": "https://www.loc.gov/resource/highsm.41730/"
+        }
+      ],
+      "shelf_id": "LC-DIG-highsm- 41730 (ONLINE) [P&P]",
+      "site": [
+        "pictures",
+        "catalog"
+      ],
+      "subject": [
+        "orville wright",
+        "montgomery county",
+        "ohio",
+        "color",
+        "torrence huffman",
+        "digital photographs",
+        "wright brothers",
+        "wilbur wright"
+      ],
+      "timestamp": "2022-04-23T14:27:37.469Z",
+      "title": "Replica hangar from the days of the Wright Brothers at the Huffman Prairie Flying Field, a historic spot in aviation history, located in Dayton, Ohio",
+      "unrestricted": true,
+      "url": "https://www.loc.gov/item/2016632548/"
+    }
+  ]
+}
