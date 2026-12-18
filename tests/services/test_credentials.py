@@ -64,7 +64,6 @@ VALUES = {
     "GOOGLE_SIGNIN": "ya29.test-access-token-0f3b9c",
 }
 VERTEX = {"instance_of": "vertex_search", "project": "demo-project", "engine_id": "docs-engine"}
-REPO = {"id": 1, "full_name": "octocat/Hello-World", "name": "Hello-World"}
 
 
 class OfflineSettings(Settings):
@@ -259,18 +258,19 @@ async def test_github_expiry_header_and_rate_limit_update(store: StateStore) -> 
     await h.service.sync()
     await store.source_health_put(SourceHealthRow(source="github", state="ok", updated_at=NOW))
     expiry = NOW + timedelta(days=13)
-    h.upstream.on(
-        "api.github.com",
-        "/repos/octocat/hello-world",
-        reply(REPO, headers={"github-authentication-token-expiration": "2026-11-09 12:00:00 UTC"}),
-    )
+    # The probe calls the free /rate_limit (LLD-health-v3 5.7), which carries the header too.
     h.upstream.on(
         "api.github.com",
         "/rate_limit",
-        reply({"resources": {"core": {"limit": 5000, "remaining": 4200, "reset": 1}}}),
+        reply(
+            {"resources": {"core": {"limit": 5000, "remaining": 4200, "reset": 1}}},
+            headers={"github-authentication-token-expiration": "2026-11-09 12:00:00 UTC"},
+        ),
     )
     result = await h.adapter("github").probe()
-    assert result.ok
+    assert result.ok and result.shape_ok
+    assert result.quota_remaining == "4200/5000"
+    assert h.upstream.requests[-1].url.path == "/rate_limit"
     [record] = [r for r in h.sink.records if r.source == "github"]
     # What HealthService.on_calls forwards (LLD-health-v3 5.3).
     when = parse_expiry_header(record.cred_expires_at)
@@ -301,6 +301,11 @@ async def test_github_expiry_header_and_rate_limit_update(store: StateStore) -> 
     assert [e.dedupe_key for e in h.events if e.kind == "quota_low"] == [
         "quota_low:github:20261027T120000Z"
     ]
+
+    # The probe's own reading reaches the quota through on_probe (HealthService.run_probes).
+    await h.service.on_probe("github", result)
+    health = await store.source_health_get("github")
+    assert health is not None and health.quota_remaining == "4200/5000"
 
 
 def test_expiry_header_formats() -> None:
@@ -466,8 +471,11 @@ async def test_on_calls_forwards_github_expiry_header(store: StateStore) -> None
     await health.load()
     h.upstream.on(
         "api.github.com",
-        "/repos/octocat/hello-world",
-        reply(REPO, headers={"github-authentication-token-expiration": "2026-11-09 12:00:00 UTC"}),
+        "/rate_limit",
+        reply(
+            {"resources": {"core": {"limit": 5000, "remaining": 4200, "reset": 1}}},
+            headers={"github-authentication-token-expiration": "2026-11-09 12:00:00 UTC"},
+        ),
     )
     assert (await h.adapter("github").probe()).ok
     await health.on_calls(h.sink.records)

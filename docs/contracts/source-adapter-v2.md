@@ -14,7 +14,7 @@ supersedes: docs/contracts/source-adapter-v1.md
 
 # Contract: source adapter and registry (v2)
 
-**Changes in v2** (draft, 2026-12-17). Adds the optional module-level `REQUIRED_SETTINGS` (module contract below), with [LLD-sources v4](../lld/LLD-sources-v4.md) 2.3 and selection row 4a (GitHub issue #57). Nothing else changes. The Gate 3 approval in the note below is that of v1.
+**Changes in v2** (draft, 2026-12-17). Adds the optional module-level `REQUIRED_SETTINGS` (module contract below), with [LLD-sources v4](../lld/LLD-sources-v4.md) 2.3 and selection row 4a (GitHub issue #57); and the optional `probe_ok` fixture (Fixtures below; LLD-sources v4 3.4 and 5.3; GitHub issue #76). Nothing else changes. The Gate 3 approval in the note below is that of v1.
 
 > **Owner:** C · **Persona:** `component-designer` drafts; the owner approves at Gate 3 with [LLD-sources v2](../lld/LLD-sources-v2.md). Approved at Gate 3 on 2026-10-23. It changes no behavior of an approved document; it writes down the shapes that [PRD-sources v5](../prd/components/PRD-sources-v5.md) (SRC-FR-1 to SRC-FR-10, SRC-FR-19 to SRC-FR-26) and [SPEC-v5](../spec/SPEC-v5.md) 4 already require. The implementation form is the Python in LLD-sources v2 2.1 and 3.1; if the two disagree, tell the owner.
 
@@ -71,7 +71,7 @@ Skip order (the first match wins): `disabled`; `unconfigured` (missing extra, th
 
 ### Fixtures (SRC-FR-8)
 
-Each adapter ships seven recorded fixtures in `tests/sources/<id>/fixtures/`: `search_ok`, `search_empty`, `get_ok`, `err_429` (status and headers as JSON, with `Retry-After`), `err_5xx`, `malformed`, `oversize.marker`. Fixtures contain no credential. The conformance suite runs eight checks against every registered adapter (LLD-sources v2 5.3).
+Each adapter ships seven recorded fixtures in `tests/sources/<id>/fixtures/`: `search_ok`, `search_empty`, `get_ok`, `err_429` (status and headers as JSON, with `Retry-After`), `err_5xx`, `malformed`, `oversize.marker`. An adapter whose `probe` reads a different endpoint from `get` also ships an optional `probe_ok`, which the probe check uses instead of `get_ok` (LLD-sources v4 3.4 and 5.3). Fixtures contain no credential. The conformance suite runs eight checks against every registered adapter (LLD-sources v2 5.3).
 
 ## Errors
 
