@@ -65,7 +65,7 @@ async def test_osf_search_goes_through_share_with_the_provider_filter(
     )
 
     request = harness.requests[0]
-    assert request.url.host == "share.osf.io"
+    assert (request.url.host, request.url.path) == ("share.osf.io", "/trove/index-card-search")
     assert request.headers["accept"] == "application/json"
     params = request.url.params
     assert params["cardSearchText"] == "memory"
@@ -93,6 +93,8 @@ async def test_osf_search_goes_through_share_with_the_provider_filter(
     again.serve(fixtures_of(source)["search_empty"])
     empty = await again.adapter.search(SearchRequest(query="memory", cursor=page.next_cursor))
     assert again.requests[0].url.params["page[cursor]"] == "WyJPQyIsIDIsIDIyMCwgMl0="
+    # The cursor carries the page size; SHARE refuses both together.
+    assert "page[size]" not in again.requests[0].url.params
     assert "cardSearchFilter[publisher]" not in again.requests[0].url.params
     assert (empty.records, empty.next_cursor) == ([], None)
 

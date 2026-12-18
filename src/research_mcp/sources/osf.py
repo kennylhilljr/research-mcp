@@ -42,7 +42,7 @@ ADAPTER_VERSION = "1"
 _API_HOST = "api.osf.io"
 _SEARCH_HOST = "share.osf.io"
 _PREPRINTS_URL = f"https://{_API_HOST}/v2/preprints"
-_SEARCH_URL = f"https://{_SEARCH_HOST}/api/v3/index-card-search"
+_SEARCH_URL = f"https://{_SEARCH_HOST}/trove/index-card-search"
 _SITE = "https://osf.io"
 _DOI_URL = re.compile(r"https?://(?:dx\.)?doi\.org/(10\..+)", re.I)
 _PROVIDER = re.compile(r"[a-z0-9-]{1,64}")
@@ -255,11 +255,12 @@ class OsfAdapter:
     @translate_errors
     async def search(self, req: SearchRequest) -> SearchPage:
         limit = min(req.limit, self.spec.max_page_size)
-        params = {
-            "cardSearchText": req.query,
-            "cardSearchFilter[resourceType]": "Preprint",
-            "page[size]": str(limit),
-        }
+        params = {"cardSearchText": req.query, "cardSearchFilter[resourceType]": "Preprint"}
+        # SHARE's cursor carries the page size and may not be sent with page[size].
+        if req.cursor:
+            params["page[cursor]"] = req.cursor
+        else:
+            params["page[size]"] = str(limit)
         provider = (req.filters.provider or "").strip().lower()
         if provider:
             if not _PROVIDER.fullmatch(provider):
@@ -268,8 +269,6 @@ class OsfAdapter:
                     "osf provider must be an OSF preprint provider id, such as psyarxiv",
                 )
             params["cardSearchFilter[publisher]"] = f"{_SITE}/preprints/{provider}"
-        if req.cursor:
-            params["page[cursor]"] = req.cursor
         data: Any = await self.ctx.http.get_json(
             _SEARCH_URL,
             source=self.spec.id,
