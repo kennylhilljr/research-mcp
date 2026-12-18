@@ -264,6 +264,9 @@ class CredentialService:
         self._locked_since: datetime | None = None
         self._direct_read_at: datetime | None = None
         self._adc_state: SecretState | None = None
+        # Every mutation holds this, so no awaited provider call or store write lets
+        # another update be overwritten by a stale row.
+        self._mutex = anyio.Lock()
         self._loaded = False
 
     @property
@@ -298,14 +301,15 @@ class CredentialService:
         episode; no per-credential event is raised while it holds. On recovery the cache is
         reloaded so the daemon has the values again (LLD-health-v3 5.7).
         """
-        await self._load()
-        now = self._clock.now()
-        if await self._keychain_locked(now):
-            await self._lock(now)
-            return
-        self._locked_since = None
-        for name in self.names:
-            await self._refresh(name, now)
+        async with self._mutex:
+            await self._load()
+            now = self._clock.now()
+            if await self._keychain_locked(now):
+                await self._mark_locked(now)
+                return
+            self._locked_since = None
+            for name in self.names:
+                await self._refresh(name, now)
 
     def _cache_locked(self) -> bool:
         return any(
@@ -330,7 +334,7 @@ class CredentialService:
             return self._cache_locked()
         return False
 
-    async def _lock(self, now: datetime) -> None:
+    async def _mark_locked(self, now: datetime) -> None:
         since = self._locked_since or now
         for name in self.names:
             await self._put(name, self._base(name, now), "keychain_locked", since)
@@ -349,19 +353,20 @@ class CredentialService:
         )
 
     def _base(self, name: str, now: datetime) -> CredentialRow:
+        required_by = json.dumps(self.sources_for(name))
         row = self._rows.get(name)
         if row is not None:
-            return row
+            # The registry's current map wins over a row stored before a settings change.
+            return row.model_copy(update={"required_by": required_by})
         return CredentialRow(
             name=name,
             service=GCLOUD_ADC_SERVICE if name == GOOGLE_SIGNIN else f"research-mcp/{name}",
-            required_by=json.dumps(self.sources_for(name)),
+            required_by=required_by,
             state="missing",
             updated_at=now,
         )
 
     async def _refresh(self, name: str, now: datetime, **extra: Any) -> None:
-        row = self._base(name, now).model_copy(update=extra)
         fields: dict[str, Any]
         if name == GOOGLE_SIGNIN:
             # Validated by refreshing the token (free); the token itself is dropped here.
@@ -375,7 +380,7 @@ class CredentialService:
             }
             if self._adc_state is SecretState.INVALID:
                 fields["last_result"] = REFRESH_REFUSED
-            elif row.last_result == REFRESH_REFUSED:
+            elif self._base(name, now).last_result == REFRESH_REFUSED:
                 fields["last_result"] = None
         else:
             meta = await anyio.to_thread.run_sync(self._provider.metadata, _ref(name))
@@ -384,7 +389,8 @@ class CredentialService:
                 "fingerprint": None if secret is None else secret.fingerprint,
                 "keychain_modified_at": None if meta is None else meta.modified_at,
             }
-        row = row.model_copy(update=fields)
+        # The row is read after the provider calls, so it is the latest one.
+        row = self._base(name, now).model_copy(update={**extra, **fields})
         await self._settle(row, now)
 
     def _override(self, name: str) -> datetime | None:
@@ -511,13 +517,15 @@ class CredentialService:
     async def on_reload(self, changed: list[str]) -> None:
         """The port ``credentials_changed``: store the new fingerprints, clear the last
         result and probe the sources that use them (LLD-health-v3 5.7; HLTH-FR-23)."""
-        await self._load()
         names = [n for n in changed if n in self._users]
-        now = self._clock.now()
-        for name in names:
-            await self._refresh(name, now, last_result=None)
-            fingerprint = self._rows[name].fingerprint
-            _log.info("credential reloaded", extra={"credential": name, "fp": fingerprint})
+        async with self._mutex:
+            await self._load()
+            now = self._clock.now()
+            for name in names:
+                await self._refresh(name, now, last_result=None)
+                fingerprint = self._rows[name].fingerprint
+                _log.info("credential reloaded", extra={"credential": name, "fp": fingerprint})
+        # Outside the lock: the probes report back through on_probe and on_auth_result.
         sources = sorted({s for n in names for s in self.sources_for(n)})
         if sources:
             await self._run_probes(sources)
@@ -525,11 +533,19 @@ class CredentialService:
     # @spec HLTH-21
     async def on_expiry_header(self, name: str, expires_at: datetime) -> None:
         """A provider expiry, for example GitHub's token expiration header on any call."""
+        async with self._mutex:
+            await self._expiry(name, expires_at)
+
+    async def _expiry(self, name: str, expires_at: datetime) -> None:
         await self._change(name, expires_at=expires_at.astimezone(UTC))
 
     async def on_auth_result(self, name: str, detail_code: str | None, ok: bool) -> None:
         """A probe or call with the credential: success validates it, an authentication
         failure makes it ``invalid`` with the code kept; other failures say nothing."""
+        async with self._mutex:
+            await self._auth(name, detail_code, ok)
+
+    async def _auth(self, name: str, detail_code: str | None, ok: bool) -> None:
         if ok:
             now = self._clock.now()
             await self._change(name, last_validated_at=now, last_result="ok", last_used_at=now)
@@ -541,6 +557,10 @@ class CredentialService:
     async def on_quota(self, source: str, remaining: str | None) -> None:
         """A quota reading (GitHub ``/rate_limit``, the SerpAPI account endpoint, Brave's
         rate-limit headers); the source's ``quota_remaining`` follows it."""
+        async with self._mutex:
+            await self._quota_reading(source, remaining)
+
+    async def _quota_reading(self, source: str, remaining: str | None) -> None:
         if not remaining:
             return
         await self._load()
@@ -563,11 +583,12 @@ class CredentialService:
         registered = self._registry.get(source)
         if registered is None or registered.spec.auth is None:
             return
-        await self.on_quota(source, result.quota_remaining)
-        for name in registered.spec.auth.secrets:
-            if result.credential_expires_at is not None:
-                await self.on_expiry_header(name, result.credential_expires_at)
-            await self.on_auth_result(name, result.detail_code, result.ok)
+        async with self._mutex:
+            await self._quota_reading(source, result.quota_remaining)
+            for name in registered.spec.auth.secrets:
+                if result.credential_expires_at is not None:
+                    await self._expiry(name, result.credential_expires_at)
+                await self._auth(name, result.detail_code, result.ok)
 
     def evaluate(self, name: str) -> CredentialStateView:
         """The stored state with its day count, for ``EvalInputs.required_credentials``."""

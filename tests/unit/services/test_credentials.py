@@ -7,6 +7,7 @@ credential and nothing touches the network.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import sqlite3
 from collections.abc import AsyncIterator
@@ -485,3 +486,24 @@ async def test_google_signin_sync_validates_by_refreshing(store: StateStore) -> 
     await h.service.sync()
     row = await store.credential_get(GOOGLE_SIGNIN)
     assert row is not None and (row.state, row.last_result) == ("invalid", "refresh_refused")
+
+
+async def test_concurrent_updates_are_not_lost(store: StateStore) -> None:
+    """@spec HLTH-20: an authentication failure that arrives while sync awaits the
+    Keychain is kept, and a stored row takes the registry's current required_by."""
+    stale = CredentialRow(
+        name="SERPAPI_API_KEY",
+        service="research-mcp/SERPAPI_API_KEY",
+        required_by='["gone"]',
+        state="ok",
+        updated_at=NOW - timedelta(days=1),
+    )
+    await store.credential_put(stale)
+    h = Harness(store, google=FakeCredentials(NOW + timedelta(hours=1)))
+    await asyncio.gather(
+        h.service.sync(), h.service.on_auth_result("SERPAPI_API_KEY", "auth_failed", ok=False)
+    )
+    row = await store.credential_get("SERPAPI_API_KEY")
+    assert row is not None
+    assert (row.state, row.last_result) == ("invalid", "auth_failed")
+    assert row.required_by == '["serpapi"]'
