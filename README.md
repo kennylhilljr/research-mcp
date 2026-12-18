@@ -14,7 +14,7 @@ v2 is a clean rebuild of v1 (`my-research-mcp-server`), which stays read-only un
 
 ## Build status
 
-Milestone M0 is in progress. Core, platform (HTTP client, secrets, stores, logging, rate limits, downloader), three source adapters (arXiv, Crossref, OpenAlex), federated search, and the MCP app are built. The daemon process, cache lifecycle, health monitoring, local UI, and migration from v1 are planned for M1 through M4.
+Milestone M0 is done ([M0 handoff](docs/build/M0-handoff-v1.md)): core, platform (HTTP client, secrets, stores, logging, rate limits, downloader), three source adapters (arXiv, Crossref, OpenAlex), federated search, the MCP app, the daemon with its stdio shim, and the CLI with `install` and `doctor` are built. Milestone M1 ([plan v6](docs/build/M1-plan-v6.md)) is in progress: the Google sign-in provider, the `web` group's gating and site sets, and the GitHub, OpenCitations, Crossref updates, ERIC and Vertex AI Search adapters are merged; the rest of the source catalog, citations, health monitoring and credentials are next. Cache lifecycle, the local UI, and migration from v1 are planned for M2 through M4.
 
 ## What it does
 
