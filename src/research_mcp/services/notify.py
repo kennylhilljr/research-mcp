@@ -68,15 +68,20 @@ OSASCRIPT_LINES = (
 
 # Section 4: a click-through path is under /ui/ with no query and no fragment.
 _UI_PATH = re.compile(r"^/ui/[A-Za-z0-9/_.\-]*$")
-# A URL is cut at its first ? or # (HLTH-FR-34): a token with ``://``, or a bare host
-# name or address (``localhost``, ``a.b``) with an optional port and path. Each token is
-# matched from its start with possessive groups, so the cost is linear in the text.
-_TOKEN = re.compile(r"\S+")
-_BARE_HOST = re.compile(
-    r"(?:localhost|(?:[A-Za-z0-9\-]++\.)++[A-Za-z0-9\-]++)(?::\d++)?(?:/[^?#]*+)?"
+# A URL is cut at its first ? or # (HLTH-FR-34): one with a scheme (or ``mailto:``), or a
+# bare host name or address with an optional port and path, starting anywhere a host name
+# cannot continue (after ``=``, ``"``, ``(`` and so on). The query runs to the end of the
+# token; only a trailing run of closing marks and sentence punctuation is kept. Starts
+# are boundaries only, the groups are possessive and the path is bounded, so a long or
+# hostile text costs linear time.
+_URL_QUERY = re.compile(
+    r"(?<![A-Za-z0-9.\-])"
+    r"((?:[A-Za-z][A-Za-z0-9+.\-]*+://|mailto:)[^\s?#]{0,2048}+"
+    r"|(?:localhost|[A-Za-z0-9\-]++(?:\.[A-Za-z0-9\-]++)++\.?)(?::\d++)?(?:/[^\s?#]{0,2048}+)?)"
+    r"([?#]\S+)"
 )
-_LEADING = "([<{\"'"
-_QUERY_END = ")>\"'"
+_PAIRS = {"(": ")", "[": "]", "{": "}", "<": ">"}
+_TRAILING = re.compile(r"[)\]}>\"'.,;:!]*$")
 _LOOPBACK_NAMES = frozenset({"localhost"})
 
 # Unresolved items for the digest (5.8): states that are not a problem.
@@ -161,23 +166,23 @@ def safe_ui_path(path: str | None) -> str:
 
 def strip_url_queries(text: str) -> str:
     """Cut every URL in ``text`` at its first ``?`` or ``#`` (HLTH-FR-34)."""
-    return _TOKEN.sub(_cut_token, text)
+    return _URL_QUERY.sub(_cut_query, text)
 
 
-def _cut_token(match: re.Match[str]) -> str:
-    token = match.group(0)
-    marks = [i for i in (token.find("?"), token.find("#")) if i > 0]
-    if not marks:
-        return token
-    cut = min(marks)
-    head = token[:cut]
-    if "://" not in head and not _BARE_HOST.fullmatch(head.lstrip(_LEADING)):
-        return token
-    rest = token[cut:]
-    end = next((i for i, c in enumerate(rest) if c in _QUERY_END), len(rest))
-    if end <= 1:
-        return token  # a bare "?" ends a sentence; there is no query to cut
-    return token[:cut] + rest[end:]
+def _cut_query(match: re.Match[str]) -> str:
+    query = match.group(2)
+    tail = _TRAILING.search(query)
+    if tail is None or tail.start() <= 1:
+        return match.group(1)
+    # A closing mark whose opener is inside the query (``?k=[REDACTED]``) goes with it.
+    opened = {c: query.count(o, 0, tail.start()) for o, c in _PAIRS.items()}
+    kept = []
+    for char in tail.group(0):
+        if opened.get(char, 0) > 0:
+            opened[char] -= 1
+        else:
+            kept.append(char)
+    return match.group(1) + "".join(kept)
 
 
 def parse_quiet_hours(text: str) -> tuple[time, time] | None:

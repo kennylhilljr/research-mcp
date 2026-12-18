@@ -463,9 +463,23 @@ async def test_text_has_no_secret_or_url_query(store: StateStore) -> None:
     )
     assert strip_url_queries("Is it down? Yes. Really?") == "Is it down? Yes. Really?"
     assert strip_url_queries('url="https://x.org/a?k=v"') == 'url="https://x.org/a"'
-    long_text = "a." * 20_000 + "?x=1"
+    for leaky, cut in (
+        ("url=example.com/p?t=1", "url=example.com/p"),
+        ('{"url":"example.com/p?t=1"}', '{"url":"example.com/p"}'),
+        ("[link](example.com/p?t=1)", "[link](example.com/p)"),
+        ("a,example.com/p?t=1", "a,example.com/p"),
+        ("GET /search?u=https://x.org/p?token=abc", "GET /search?u=https://x.org/p"),
+        ("see?https://x.org/p?token=abc", "see?https://x.org/p"),
+        ("https://x.org/a?k=a)b=secret", "https://x.org/a"),
+        ("https://x.org/a?k=v.", "https://x.org/a."),
+        ("mailto:a@b.com?subject=x", "mailto:a@b.com"),
+        ("example.com.?t=1", "example.com."),
+        ("(https://x.org/a?k=[REDACTED])", "(https://x.org/a)"),
+    ):
+        assert strip_url_queries(leaky) == cut, leaky
     started = time_module.perf_counter()
-    strip_url_queries(long_text)
+    for long_text in ("a." * 20_000 + "?x=1", "x://," * 10_000 + "?x=1", "a,b" * 20_000):
+        strip_url_queries(long_text)
     assert time_module.perf_counter() - started < 1.0  # linear, not quadratic
 
 
