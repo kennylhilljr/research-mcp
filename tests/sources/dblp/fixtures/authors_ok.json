@@ -1,0 +1,78 @@
+{
+  "result": {
+    "query": "Xiangyue* Zhang*",
+    "status": {
+      "@code": "200",
+      "text": "OK"
+    },
+    "time": {
+      "@unit": "msecs",
+      "text": "2.30"
+    },
+    "completions": {
+      "@total": "1",
+      "@computed": "1",
+      "@sent": "1",
+      "c": {
+        "@sc": "1",
+        "@dc": "19",
+        "@oc": "19",
+        "@id": "24324004",
+        "text": "zhang"
+      }
+    },
+    "hits": {
+      "@total": "19",
+      "@computed": "19",
+      "@sent": "3",
+      "@first": "0",
+      "hit": [
+        {
+          "@score": "3",
+          "@id": "4187479",
+          "info": {
+            "author": "Xiangyue Zhang",
+            "url": "https://dblp.org/pid/250/1932"
+          },
+          "url": "URL#4187479"
+        },
+        {
+          "@score": "3",
+          "@id": "4187480",
+          "info": {
+            "author": "Xiangyue Zhang 0001",
+            "notes": {
+              "note": {
+                "@type": "affiliation",
+                "text": "Northeastern University, Faculty of Robot Science and Engineering, Shenyang, China"
+              }
+            },
+            "url": "https://dblp.org/pid/250/1932-1"
+          },
+          "url": "URL#4187480"
+        },
+        {
+          "@score": "3",
+          "@id": "4187481",
+          "info": {
+            "author": "Xiangyue Zhang 0002",
+            "notes": {
+              "note": [
+                {
+                  "@type": "uname",
+                  "text": "章湘粤"
+                },
+                {
+                  "@type": "affiliation",
+                  "text": "University of Tokyo, Japan"
+                }
+              ]
+            },
+            "url": "https://dblp.org/pid/250/1932-2"
+          },
+          "url": "URL#4187481"
+        }
+      ]
+    }
+  }
+}

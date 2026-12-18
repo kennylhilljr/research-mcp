@@ -1,16 +1,19 @@
 """Grouping, merging, ``get_work``, ``to_csl`` and ``authors`` (LLD-search-v3 5.3, 5.8).
 
-Every source is a scripted in-memory adapter registered through ``extra_adapters``; no
-adapter module is discovered and nothing reaches the network.
+Every source is a scripted in-memory adapter registered through ``extra_adapters``, except
+in the one test that runs the real dblp adapter over a recorded answer; nothing reaches the
+network.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, cast
 
+import httpx
 import pytest
 from pydantic import BaseModel
 
@@ -19,6 +22,7 @@ from research_mcp.core.errors import ErrorCode, HttpError, ToolError
 from research_mcp.core.ids import Identifier, IdentifierError
 from research_mcp.core.models import Author, AuthorRecord, OaLocation, Provenance, Work, WorkRecord
 from research_mcp.core.specs import RateSpec
+from research_mcp.platform.http import HttpClient
 from research_mcp.services.works import (
     Group,
     WorkLookupError,
@@ -31,7 +35,7 @@ from research_mcp.services.works import (
 from research_mcp.settings import Settings, SourceSettings
 from research_mcp.sources.base import Capability, SourceContext, SourceSpec
 from research_mcp.sources.registry import SourceRegistry
-from research_mcp.testing.clock import FakeClock
+from research_mcp.testing.clock import FakeClock, FakeSleeper
 
 NOW = datetime(2026, 10, 23, 12, tzinfo=UTC)
 Get = Callable[[Identifier], Awaitable[WorkRecord | None]]
@@ -559,7 +563,7 @@ async def test_authors_merge() -> None:
             )
         ),
     )
-    # dblp serves authors once its catalog row declares the capability (issue #50).
+    # dblp serves authors (PRD-sources-v6 catalog row 12).
     harness.add(
         spec("dblp", capabilities=AUTHORS_ONLY),
         authors=lists(
@@ -595,6 +599,110 @@ async def test_authors_merge() -> None:
         ("openalex", "ok", 2),
         ("orcid", "ok", 1),
     ]
+
+
+class _NoCredentials:
+    def secret_for(self, source: str) -> None:
+        return None
+
+
+class _Calls:
+    def record(self, call: Any) -> None:
+        pass
+
+
+class _Body(httpx.AsyncByteStream):
+    """A response body the client streams, as a real connection's is."""
+
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self.data
+
+
+async def test_authors_merge_receives_dblp_records() -> None:
+    """@spec SRCH-31: the authors tool gets dblp's people from the real dblp adapter (a
+    recorded author search answer) and merges them with another source's by a shared dblp
+    pid and name."""
+    fixture = Path(__file__).parents[1] / "sources/dblp/fixtures/authors_ok.json"
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        body = _Body(fixture.read_bytes())
+        return httpx.Response(200, headers={"content-type": "application/json"}, stream=body)
+
+    harness = Harness()
+    harness.add(
+        spec("openalex", capabilities=AUTHORS_ONLY),
+        authors=lists(
+            person(
+                "openalex",
+                "Zhang, Xiangyue",
+                ("openalex_author", "A7"),
+                ("dblp_pid", "250/1932-2"),
+                works=40,
+            )
+        ),
+    )
+    config = OfflineSettings()
+    clock = FakeClock(NOW)
+    holder: dict[str, HttpClient] = {}
+
+    def ctx_for(source: SourceSpec) -> SourceContext:
+        return SourceContext(
+            http=holder["http"],
+            mcp=None,
+            settings=SourceSettings(),
+            clock=clock,
+            contact_email=None,
+        )
+
+    registry = SourceRegistry(
+        config,
+        ctx_for,
+        has_credential=lambda name: False,
+        modules=["research_mcp.sources.dblp"],
+        extra_adapters=harness.adapters,
+    )
+    holder["http"] = HttpClient(
+        registry,
+        _NoCredentials(),
+        _Calls(),
+        clock,
+        FakeSleeper(clock),
+        None,
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        found, statuses = await WorksService(registry, config).authors(query="Xiangyue Zhang")
+    finally:
+        await holder["http"].aclose()
+
+    assert [str(r.url).split("?")[0] for r in seen] == ["https://api.dblp.org/v1/search/author/api"]
+    assert [(s.source, s.state, s.count) for s in statuses] == [
+        ("dblp", "ok", 3),
+        ("openalex", "ok", 1),
+    ]
+    by_pid = {
+        next(i.value for i in r.ids if i.scheme == "dblp_pid"): r
+        for r in found
+        if any(i.scheme == "dblp_pid" for i in r.ids)
+    }
+    assert sorted(by_pid) == ["250/1932", "250/1932-1", "250/1932-2"]
+    tokyo = by_pid["250/1932-2"]
+    assert tokyo.found_in == ["openalex", "dblp"]
+    assert tokyo.fuzzy  # joined on name and the shared pid
+    assert tokyo.works_count == 40
+    assert tokyo.affiliations == ["University of Tokyo, Japan"]
+    assert {(i.scheme, i.value) for i in tokyo.ids} == {
+        ("openalex_author", "A7"),
+        ("dblp_pid", "250/1932-2"),
+    }
+    # The homonyms with other pids stay separate people found only in dblp.
+    assert [by_pid[p].found_in for p in ("250/1932", "250/1932-1")] == [["dblp"], ["dblp"]]
+    assert len(found) == 3
 
 
 def test_merge_authors_rules() -> None:
