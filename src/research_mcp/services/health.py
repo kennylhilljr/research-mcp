@@ -15,21 +15,25 @@ import math
 import sqlite3
 import statistics
 import uuid
+from calendar import monthrange
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Literal, Protocol
+from urllib.parse import quote
+
+import aiosqlite
 
 from research_mcp.core.context import correlation_id
 from research_mcp.core.models import CallRecord, Clock, ProbeResult
 from research_mcp.platform.stores import (
+    BUSY_TIMEOUT_MS,
     CACHE_MIGRATIONS,
     CallRollupRow,
     Migrator,
     SourceHealthRow,
     StateStore,
-    read_schema_version,
 )
 from research_mcp.services.credentials import (
     GOOGLE_SIGNIN,
@@ -137,7 +141,25 @@ def _summary(call: CallRecord) -> CallSummary:
 def _months_ago(when: datetime, months: int) -> datetime:
     month = when.month - 1 - months
     year, month = when.year + month // 12, month % 12 + 1
-    return when.replace(year=year, month=month, day=min(when.day, 28))
+    return when.replace(year=year, month=month, day=min(when.day, monthrange(year, month)[1]))
+
+
+def local_midnight(now: datetime) -> datetime:
+    """The start of today in the system time zone, as a UTC time (right on DST days)."""
+    return datetime.combine(now.astimezone().date(), time()).astimezone().astimezone(UTC)
+
+
+async def _read_cache_db(path: Path) -> int:
+    """Open ``cache.db`` read-only, run ``SELECT 1`` and return ``PRAGMA user_version``."""
+    uri = f"file:{quote(str(path))}?mode=ro"
+    async with aiosqlite.connect(uri, uri=True, isolation_level=None) as conn:
+        await conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+        async with conn.execute("SELECT 1") as cursor:
+            if await cursor.fetchone() != (1,):
+                raise sqlite3.DatabaseError("SELECT 1 failed")
+        async with conn.execute("PRAGMA user_version") as cursor:
+            row = await cursor.fetchone()
+    return int(row[0]) if row else 0
 
 
 def _split_quota(text: str | None) -> tuple[str | None, str | None]:
@@ -215,8 +237,7 @@ class HealthService:
             self._shape_ok[row.source] = False if failed_shape else None
         now = self._clock.now()
         self._day = now.astimezone().date()
-        midnight = next_local_midnight(now) - timedelta(days=1)
-        self._calls_today = await self._store.call_counts_since(midnight)
+        self._calls_today = await self._store.call_counts_since(local_midnight(now))
 
     # Telemetry (LLD-health-v3 5.3; HLTH-1)
 
@@ -561,7 +582,7 @@ class HealthService:
         if not self._cache_db.is_file():
             return Evaluation("down", "cache.db is missing.", "Start the daemon to create it.")
         try:
-            version = await read_schema_version(self._cache_db)
+            version = await _read_cache_db(self._cache_db)
         except (sqlite3.Error, OSError):
             return Evaluation("down", "cache.db cannot be opened.", "Run `research-mcp doctor`.")
         if version > Migrator(CACHE_MIGRATIONS).latest:

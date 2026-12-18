@@ -11,7 +11,7 @@ import json
 import random
 import sqlite3
 from collections.abc import AsyncIterator, Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -32,7 +32,13 @@ from research_mcp.platform.stores import (
     StateStore,
 )
 from research_mcp.services.credentials import CredentialService
-from research_mcp.services.health import SHAPE_REASON, DiskSample, HealthService
+from research_mcp.services.health import (
+    SHAPE_REASON,
+    DiskSample,
+    HealthService,
+    _months_ago,
+    local_midnight,
+)
 from research_mcp.services.health_eval import HealthEvent
 from research_mcp.settings import Settings, SourceSettings
 from research_mcp.sources.base import SourceContext, SourceSpec
@@ -502,3 +508,16 @@ async def test_health_evaluate_clears_cooloffs_and_writes_changes(
     row = await store.source_health_get("fake")
     assert row is not None and row.state != "rate_limited"
     assert row.updated_at == NOW + timedelta(seconds=121)
+
+
+def test_retention_and_day_boundaries() -> None:
+    """@spec HLTH-1: the rollup cutoff is exactly 13 calendar months back, and the daily
+    count starts at the real local midnight, also on a DST change day."""
+    assert _months_ago(datetime(2027, 12, 31, 5, tzinfo=UTC), 13) == datetime(
+        2026, 11, 30, 5, tzinfo=UTC
+    )
+    assert _months_ago(datetime(2027, 10, 31, tzinfo=UTC), 13) == datetime(2026, 9, 30, tzinfo=UTC)
+    assert _months_ago(datetime(2028, 1, 31, tzinfo=UTC), 13) == datetime(2026, 12, 31, tzinfo=UTC)
+    for now in (datetime(2026, 11, 1, 20, tzinfo=UTC), datetime(2026, 3, 8, 20, tzinfo=UTC)):
+        start = local_midnight(now).astimezone()
+        assert start.time() == time(0) and start.date() == now.astimezone().date()
