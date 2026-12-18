@@ -413,17 +413,47 @@ class IntegrityService:
         return work_ids[-1], newly
 
     async def _recheck_job(self, ctx: JobContext) -> JsonValue:
-        """The ``integrity_recheck`` handler: pages of 50, the cursor stored after each."""
-        newly: list[str] = []
-        pages = 0
-        after = ctx.cursor
+        """The ``integrity_recheck`` handler: pages of 50, the cursor stored after each.
+
+        The cursor carries the last work id and the summary so far, so a resumed job still
+        reports the works it found newly retracted before it stopped.
+        """
+        state = _RecheckCursor.load(ctx.cursor)
         while True:
-            page = await self._recheck_page(after)
+            page = await self._recheck_page(state.after)
             if page is None:
                 break
-            after, found = page
-            newly.extend(found)
-            pages += 1
-            await ctx.checkpoint(after)
-        result: dict[str, JsonValue] = {"pages": pages, "newly_retracted": list(newly)}
+            state.after, found = page
+            state.newly_retracted.extend(found)
+            state.pages += 1
+            await ctx.checkpoint(state.dump())
+        result: dict[str, JsonValue] = {
+            "pages": state.pages,
+            "newly_retracted": list(state.newly_retracted),
+        }
         return result
+
+
+@dataclass
+class _RecheckCursor:
+    """The resume state of an ``integrity_recheck`` job, stored as JSON in ``jobs.cursor``."""
+
+    after: str | None = None
+    pages: int = 0
+    newly_retracted: list[str] = field(default_factory=list)
+
+    @classmethod
+    def load(cls, raw: str | None) -> _RecheckCursor:
+        if raw is None:
+            return cls()
+        data = json.loads(raw)
+        return cls(
+            after=data["after"],
+            pages=int(data["pages"]),
+            newly_retracted=[str(i) for i in data["newly_retracted"]],
+        )
+
+    def dump(self) -> str:
+        return json.dumps(
+            {"after": self.after, "pages": self.pages, "newly_retracted": self.newly_retracted}
+        )

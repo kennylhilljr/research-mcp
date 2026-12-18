@@ -83,6 +83,8 @@ def _openalex(doi: str, number: int, retracted: bool) -> dict[str, Any]:
 
 # Golden fixtures: the upstream bodies of each DOI, and the finding they must produce. The
 # Retraction Watch entries carry Crossref's "source": "retraction-watch" and a "record-id".
+# They sit in "update-to", the field the crossref_updates adapter reads today; a real article
+# lists its notices in "updated-by" (test_recorded_retraction_watch_response, issue #75).
 RW = {"source": "retraction-watch", "record-id": 41723}
 GOLDEN: list[dict[str, Any]] = [
     {
@@ -450,7 +452,7 @@ async def test_cache_recheck_is_a_resumable_job(cache_db: Database, state_db: Da
 
     assert job.state == "succeeded"
     assert job.result == {"pages": 1, "newly_retracted": ["w1", "w3"]}
-    assert job.cursor == "w5"
+    assert job.cursor is not None and json.loads(job.cursor)["after"] == "w5"
     assert await stored_status(cache_db, "w1") == ("retracted", NOW.isoformat())
     assert await stored_status(cache_db, "w2") == ("ok", NOW.isoformat())
     assert await stored_status(cache_db, "w4") == ("unknown", None)
@@ -468,3 +470,91 @@ async def test_cache_recheck_needs_the_job_service() -> None:
     with pytest.raises(ToolError) as missing:
         await service.check_integrity("cache")
     assert missing.value.code is ErrorCode.INTERNAL
+
+
+class ResumedContext:
+    """The parts of ``JobContext`` the recheck handler uses, starting from a stored cursor."""
+
+    def __init__(self, cursor: str | None) -> None:
+        self.cursor = cursor
+        self.checkpoints: list[str] = []
+
+    async def checkpoint(self, cursor: str) -> None:
+        self.cursor = cursor
+        self.checkpoints.append(cursor)
+
+
+async def test_resumed_recheck_keeps_the_earlier_summary(cache_db: Database) -> None:
+    """@spec SRCH-33: a recheck job resumed from its cursor continues after the stored work id
+    and still reports the works found newly retracted before it stopped."""
+    async with cache_db.write() as conn:
+        await insert_work(conn, "w1", doi="10.1000/rw.retracted", status="retracted")
+        await insert_work(conn, "w2", doi="10.1000/rw.only", status="ok")
+    http = FakeHttp(golden_routes())
+    service = make_service(http, cache=CacheStore(cache_db))
+    ctx = ResumedContext(json.dumps({"after": "w1", "pages": 1, "newly_retracted": ["w1"]}))
+
+    result = await service._recheck_job(cast(Any, ctx))
+
+    assert result == {"pages": 2, "newly_retracted": ["w1", "w2"]}
+    assert not any("rw.retracted" in url for _, url in http.calls)  # w1 is not re-checked
+    assert json.loads(ctx.checkpoints[-1]) == {
+        "after": "w2",
+        "pages": 2,
+        "newly_retracted": ["w1", "w2"],
+    }
+
+
+# A real Crossref response for a retracted article, trimmed to the fields that matter and
+# recorded 2026-12-17 (public bibliographic metadata; no credential was used). Crossref puts
+# the article's notices, Retraction Watch records included, in "updated-by".
+RECORDED_DOI = "10.1016/s0140-6736(97)11096-0"
+RECORDED_CROSSREF: dict[str, Any] = {
+    "status": "ok",
+    "message-type": "work",
+    "message": {
+        "DOI": RECORDED_DOI,
+        "type": "journal-article",
+        "title": [
+            "RETRACTED: Ileal-lymphoid-nodular hyperplasia, non-specific colitis, and"
+            " pervasive developmental disorder in children"
+        ],
+        "updated-by": [
+            {
+                "DOI": "10.1016/s0140-6736(04)15715-2",
+                "type": "correction",
+                "label": "Correction",
+                "source": "retraction-watch",
+                "record-id": "17269",
+                "updated": {"date-parts": [[2004, 3, 6]]},
+            },
+            {
+                "DOI": "10.1016/s0140-6736(10)60175-4",
+                "type": "retraction",
+                "label": "Retraction",
+                "source": "retraction-watch",
+                "record-id": "4036",
+                "updated": {"date-parts": [[2010, 2, 6]]},
+            },
+        ],
+    },
+}
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="crossref_updates reads update-to, not updated-by (issue #75, M1-13 scope)",
+)
+async def test_recorded_retraction_watch_response() -> None:
+    """@spec SRCH-33: a recorded Crossref response whose Retraction Watch records sit in
+    updated-by is reported as retracted with both notices."""
+    http = FakeHttp({crossref_url(RECORDED_DOI): RECORDED_CROSSREF})
+    service = make_service(http)
+
+    report, _, _ = await service.check_integrity([RECORDED_DOI])
+
+    assert report.findings[0].status == "retracted"
+    assert as_tuples(report, RECORDED_DOI) == [
+        ("correction", "crossref_updates", "10.1016/s0140-6736(04)15715-2", date(2004, 3, 6)),
+        ("retraction", "crossref_updates", "10.1016/s0140-6736(10)60175-4", date(2010, 2, 6)),
+    ]
