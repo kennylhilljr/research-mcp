@@ -1,6 +1,11 @@
 """The shared HTTP client: host policy, scoped credentials, rate limits, retries, byte cap
 and call telemetry (LLD-platform-v2 2.2, 4.4, 5.3 and 6.1).
 
+``post_mcp`` is the one exchange the upstream MCP client (``platform/mcp_client.py``) needs:
+a JSON-RPC POST whose reply is ``application/json`` or ``text/event-stream`` and whose
+``Mcp-Session-Id`` header names the session (MCP streamable HTTP; LLD-sources-v3 5.6). It
+goes through the same policy, rate limit, byte cap, retries and telemetry as every call.
+
 Adapters reach the network only through ``HttpPort``. ``HttpClient`` is its one
 implementation; the daemon builds one and shares it, so the per-source rate limits in its
 ``RateRegistry`` hold across every client of the daemon.
@@ -49,6 +54,9 @@ VERTEX_ORIGIN = "https://discoveryengine.googleapis.com"
 USER_PROJECT_HEADER = "X-Goog-User-Project"
 # The codings ``capped_body`` can inflate under a cap; nothing else is asked for.
 ACCEPT_ENCODING = "gzip, deflate"
+# MCP streamable HTTP: the session header and the reply types a client accepts.
+MCP_SESSION_HEADER = "Mcp-Session-Id"
+MCP_ACCEPT = "application/json, text/event-stream"
 
 _WBITS = {"gzip": 16 + zlib.MAX_WBITS, "x-gzip": 16 + zlib.MAX_WBITS, "deflate": zlib.MAX_WBITS}
 # Longer waits are reported as one day; they fail at once either way (MAX_RETRY_AFTER_S).
@@ -57,6 +65,10 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 # A Vertex path is /<version>/projects/<project>/...; the project id comes from settings.
 _PROJECT_ID = re.compile(r"[a-z0-9][a-z0-9.:-]{0,99}")
 _VERTEX = httpx.URL(VERTEX_ORIGIN)
+# A session id is visible ASCII (MCP streamable HTTP); the length bound is a design value.
+_SESSION_ID = re.compile(r"[\x21-\x7e]{1,1024}")
+# Event stream lines end in CRLF, LF or CR, and nothing else (str.splitlines splits more).
+_EVENT_LINE = re.compile(r"\r\n|\r|\n")
 _log = logging.getLogger(__name__)
 
 
@@ -238,6 +250,85 @@ async def capped_body(response: httpx.Response, cap: int) -> AsyncGenerator[byte
     yield inflater.flush()
 
 
+@dataclass(frozen=True)
+class McpReply:
+    """One MCP exchange: the status, the session the server named and its JSON-RPC messages."""
+
+    status: int
+    session_id: str | None
+    messages: list[JsonValue]
+
+
+def _media_type(headers: httpx.Headers) -> str:
+    value: str = headers.get("content-type", "")
+    return value.split(";")[0].strip().lower()
+
+
+# @spec SRC-22
+def parse_event_stream(content: bytes) -> list[JsonValue]:
+    """The JSON messages of a ``text/event-stream`` body (the HTML event stream format).
+
+    Each event's ``data`` lines are joined with newlines and parsed as JSON. Events whose
+    type is not ``message``, comments, ``id`` and ``retry`` fields, events with empty data
+    and an event the stream ends before dispatching (no blank line after it) are skipped,
+    as the format says. A body that is not UTF-8 or an event that is not JSON is
+    ``upstream_error``.
+    """
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError:
+        raise HttpError(ErrorCode.UPSTREAM_ERROR, detail="malformed_body") from None
+    text = text.removeprefix("\ufeff")
+    messages: list[JsonValue] = []
+    data: list[str] = []
+    event = ""
+    # The last piece follows the last line end: empty, or a line the stream cut off.
+    # Neither is a blank line, so neither dispatches; what is pending at the end is dropped.
+    for line in _EVENT_LINE.split(text)[:-1]:
+        if line == "":
+            if "".join(data) and event in ("", "message"):
+                try:
+                    messages.append(cast(JsonValue, _json.loads("\n".join(data))))
+                except ValueError:
+                    raise HttpError(ErrorCode.UPSTREAM_ERROR, detail="malformed_body") from None
+            data, event = [], ""
+            continue
+        if line.startswith(":"):
+            continue
+        name, _, value = line.partition(":")
+        value = value.removeprefix(" ")
+        if name == "data":
+            data.append(value)
+        elif name == "event":
+            event = value
+    return messages
+
+
+def _mcp_messages(result: _Attempt) -> list[JsonValue]:
+    """The JSON-RPC messages of a 2xx MCP reply: none, one, a batch, or an event stream."""
+    media = _media_type(result.headers)
+    if media == "text/event-stream":
+        return parse_event_stream(result.content)
+    if not result.content.strip():
+        return []
+    if media != "application/json":
+        raise HttpError(ErrorCode.UPSTREAM_ERROR, status=result.status, detail="content type")
+    try:
+        body = cast(JsonValue, _json.loads(result.content))
+    except ValueError:
+        raise HttpError(ErrorCode.UPSTREAM_ERROR, status=result.status) from None
+    return list(body) if isinstance(body, list) else [body]
+
+
+def _session_id(headers: httpx.Headers) -> str | None:
+    value: str | None = headers.get(MCP_SESSION_HEADER)
+    if value is None:
+        return None
+    if not _SESSION_ID.fullmatch(value):
+        raise HttpError(ErrorCode.UPSTREAM_ERROR, detail="session id")
+    return value
+
+
 @dataclass
 class _Attempt:
     """What one attempt produced; ``error`` is ``None`` for a 2xx response."""
@@ -350,6 +441,33 @@ class HttpClient:
             status=result.status or 0,
             content_type=result.headers.get("content-type", ""),
             text=text,
+        )
+
+    # @spec SRC-22
+    async def post_mcp(
+        self,
+        url: str,
+        *,
+        source: str,
+        json: JsonValue,
+        headers: Mapping[str, str] | None = None,
+        max_bytes: int | None = None,
+        auth: AuthUse = AuthUse.SPEC,
+    ) -> McpReply:
+        """POST one JSON-RPC message to an MCP endpoint and read every reply message.
+
+        The reply is read whole under the byte cap and the source's deadline, so the server
+        must close the event stream after its response, as MCP streamable HTTP says it
+        should. The ``Mcp-Session-Id`` the server sends is returned, never logged.
+        """
+        send_headers = {"Accept": MCP_ACCEPT, **(headers or {})}
+        result, _ = await self._request(
+            "POST", "post_mcp", url, source, None, send_headers, json, max_bytes, auth
+        )
+        return McpReply(
+            status=result.status or 0,
+            session_id=_session_id(result.headers),
+            messages=_mcp_messages(result),
         )
 
     @staticmethod

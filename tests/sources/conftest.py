@@ -5,8 +5,13 @@ scan of ``research_mcp.sources`` finds, plus the fake adapter from
 ``research_mcp.testing.adapters``. ``Harness`` serves one fixture for every request through
 an ``httpx.MockTransport``, with a ``FakeClock``, a ``FakeSleeper``, a fake contact address
 and ``FakeProvider`` secrets, so no check reaches the network, the Keychain or a real clock.
-``MCP_FACTORY`` builds the adapters' ``SourceContext.mcp`` over the harness's
-``HttpClient``; it is None until an upstream MCP port exists (LLD-sources-v3 5.6).
+``MCP_FACTORY`` builds an upstream MCP adapter's ``SourceContext.mcp``: an ``McpClient``
+over the harness's ``HttpClient``, so conformance sees real HTTP traffic for
+``aws_knowledge`` and ``ms_learn`` (LLD-sources-v3 5.6). For such an adapter the mock
+upstream is an MCP server: ``McpServerFake`` answers the session handshake and ``serve``
+answers each ``tools/call`` with the fixture, a recorded JSON-RPC reply given the
+request's id. Error and oversize replies answer every request, the handshake included.
+Other adapters get ``mcp=None``.
 """
 
 from __future__ import annotations
@@ -23,11 +28,13 @@ import pytest
 
 from research_mcp.core.models import CallRecord
 from research_mcp.platform.http import HttpClient
+from research_mcp.platform.mcp_client import McpClient
 from research_mcp.platform.secrets import FakeProvider, SecretCache, SecretRef
 from research_mcp.settings import Settings
 from research_mcp.sources.base import McpUpstreamPort, SourceAdapter, SourceContext, SourceSpec
+from research_mcp.sources.mcp_upstream import UpstreamMcpAdapter
 from research_mcp.sources.registry import RegisteredSource, SourceRegistry
-from research_mcp.testing.adapters import FAKE_SPEC, FakeAdapter
+from research_mcp.testing.adapters import FAKE_SPEC, FakeAdapter, McpServerFake
 from research_mcp.testing.clock import FakeClock, FakeSleeper
 
 SOURCES_TESTS = Path(__file__).parent
@@ -35,8 +42,24 @@ CONTACT_EMAIL = "conformance@research-mcp.dev"
 CONTENT_TYPES = {".json": "application/json", ".xml": "application/atom+xml"}
 
 McpFactory = Callable[[HttpClient], McpUpstreamPort]
-# The harness's default MCP factory; None gives adapters ``SourceContext.mcp = None``.
-MCP_FACTORY: McpFactory | None = None
+# The harness's MCP factory for upstream MCP adapters; every other adapter gets None.
+MCP_FACTORY: McpFactory | None = McpClient
+_DEFAULT_MCP: Any = object()
+
+
+def is_mcp_upstream(source: RegisteredSource) -> bool:
+    return issubclass(source.adapter_cls, UpstreamMcpAdapter)
+
+
+def replayed(content: bytes, request_id: Any) -> bytes:
+    """A recorded JSON-RPC reply as the answer to ``request_id``; other bytes unchanged."""
+    try:
+        message = json.loads(content)
+    except ValueError:
+        return content
+    if not isinstance(message, dict) or "id" not in message:
+        return content
+    return json.dumps({**message, "id": request_id}).encode()
 
 
 class OfflineSettings(Settings):
@@ -174,6 +197,7 @@ class Harness:
             transport=httpx.MockTransport(self._handle),
         )
         self.mcp = None if mcp is None else mcp(self.http)
+        self.mcp_server = McpServerFake() if is_mcp_upstream(source) else None
         self.adapter: SourceAdapter = source.adapter_cls(source.spec, self._context(source.spec))
 
     def _credentials(self) -> SecretCache:
@@ -201,6 +225,15 @@ class Harness:
 
     def serve(self, fixture: Fixture) -> None:
         headers = {"content-type": fixture.content_type}
+        if self.mcp_server is not None:
+
+            def answer(request: httpx.Request, request_id: Any) -> httpx.Response:
+                body = replayed(fixture.content, request_id)
+                return httpx.Response(200, headers=headers, stream=WireBody(body))
+
+            self.mcp_server.on_call = answer
+            self.respond = self.mcp_server.handle
+            return
         self.respond = lambda request: httpx.Response(
             200, headers=headers, stream=WireBody(fixture.content)
         )
@@ -241,7 +274,9 @@ async def harness_for() -> AsyncIterator[Any]:
     """Build a ``Harness`` for a registered source; every one is closed after the test."""
     made: list[Harness] = []
 
-    def build(source: RegisteredSource, mcp: McpFactory | None = MCP_FACTORY) -> Harness:
+    def build(source: RegisteredSource, mcp: McpFactory | None = _DEFAULT_MCP) -> Harness:
+        if mcp is _DEFAULT_MCP:
+            mcp = MCP_FACTORY if is_mcp_upstream(source) else None
         made.append(Harness(source, mcp))
         return made[-1]
 
