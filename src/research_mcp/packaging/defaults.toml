@@ -2,6 +2,8 @@
 # layer, below ~/.config/research-mcp/config.toml and the RESEARCH_MCP_* environment.
 # A site_sets.<name> or sources.<id> table in the config replaces the entry of the same
 # name here and leaves the others; a site set with an empty list is removed (3.2).
+# Every v1 endpoint is carried forward here or by a registered source (SRC-FR-17).
+# @spec SRC-26
 
 [site_sets]
 # v1's docs-domain list, verbatim (SRC-FR-18).
@@ -35,7 +37,8 @@ v1_docs = [
 ]
 
 # The four DSpace repositories v1 searched (catalog rows 24 to 27; LLD-sources-v3 5.12).
-# The owner confirms the Harvard, Cornell and Penn base URLs and every title before M1-29.
+# Base URLs are v1's DSPACE8_REPOS; the values and titles were confirmed on issue #44
+# (M1-29), with Penn titled as its server reports itself.
 
 [sources.dspace_mit]
 instance_of = "dspace"
@@ -54,7 +57,7 @@ base_url = "https://ecommons.cornell.edu/server/api"
 
 [sources.dspace_penn]
 instance_of = "dspace"
-title = "Penn repository"
+title = "ScholarlyCommons at Penn"
 base_url = "https://repository.upenn.edu/server/api"
 
 # The six docs sites of v1's crawl projects, with their seeds and filters (3.3).
@@ -88,8 +91,8 @@ path_prefixes = ["/vault/docs"]
 seed_urls = ["https://developer.hashicorp.com/vault/docs"]
 follow_links = true
 
-# The seed pages only. The owner confirms these four URLs before M1-29: no approved
-# document lists them, and they follow the Syncope site's /docs/<version>/ layout.
+# The seed pages only: v1's four Syncope seeds, confirmed on issue #44 (M1-29). No
+# approved document lists them; they follow the Syncope site's /docs/<version>/ layout.
 [sources.docs_site_syncope]
 instance_of = "docs_site"
 title = "Apache Syncope documentation"
