@@ -37,7 +37,9 @@ from research_mcp.sources.base import Capability, SourceContext, SourceSpec, tra
 ADAPTER_VERSION = "1"
 
 _HOST = "api.core.ac.uk"
-_SEARCH_URL = f"https://{_HOST}/v3/search/works"
+# The trailing slash is part of the path: without it CORE answers 301, and the shared HTTP
+# client does not follow redirects.
+_SEARCH_URL = f"https://{_HOST}/v3/search/works/"
 _WORKS_URL = f"https://{_HOST}/v3/works"
 _PROBE_DOI = "10.7717/peerj.4375"
 

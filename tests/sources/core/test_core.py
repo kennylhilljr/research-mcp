@@ -58,7 +58,7 @@ async def test_core_sends_its_key_only_to_core_and_maps_works(
     page = await harness.adapter.search(SearchRequest(query="open access", limit=1))
     request = harness.requests[0]
     assert request.url.host == "api.core.ac.uk"
-    assert request.url.path == "/v3/search/works"
+    assert request.url.path == "/v3/search/works/"
     assert request.headers["authorization"] == "Bearer fake-core_api_key"
     assert request.url.params["q"] == "open access"
     assert page.next_cursor == "1"
@@ -102,7 +102,7 @@ async def test_core_get_by_core_id_and_by_doi(harness_for: Any, fixtures_of: Any
     record = await by_doi.adapter.get(Identifier("doi", "10.7717/peerj.4375"))
     assert record is not None
     request = by_doi.requests[0]
-    assert request.url.path == "/v3/search/works"
+    assert request.url.path == "/v3/search/works/"
     assert request.url.params["q"] == 'doi:"10.7717/peerj.4375"'
     assert request.url.params["limit"] == "1"
 
