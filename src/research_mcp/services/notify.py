@@ -79,10 +79,10 @@ _TOKEN = re.compile(r"\S+")
 _MARK = re.compile(r"[?#]")
 _HOST_START = re.compile(r"(?<![A-Za-z0-9.\-])[A-Za-z0-9\-]")
 _BARE_URL = re.compile(
-    r"(?:localhost|[A-Za-z0-9\-]++(?:\.[A-Za-z0-9\-]++)++\.?)(?::\d++)?(?:/[^?#]*+)?"
+    r"(?:(?i:localhost)|[A-Za-z0-9\-]++(?:\.[A-Za-z0-9\-]++)++\.?)(?::\d++)?(?:/[^?#]*+)?"
 )
 _PAIRS = {"(": ")", "[": "]", "{": "}", "<": ">"}
-_TRAILING = re.compile(r"[)\]}>\"'.,;:!]*$")
+_TRAILING = ")]}>\"'.,;:!"
 _LOOPBACK_NAMES = frozenset({"localhost"})
 
 # Unresolved items for the digest (5.8): states that are not a problem.
@@ -185,7 +185,8 @@ def _cut_token(match: re.Match[str]) -> str:
     begin = 0
     for mark in _MARK.finditer(token):
         at = mark.start()
-        if at > 0 and _is_url(token[begin:at]):
+        # A mark with nothing after it but closing marks ends a sentence: no query.
+        if at > 0 and len(token[at:].rstrip(_TRAILING)) > 1 and _is_url(token[begin:at]):
             return token[:at] + _kept(token[at:])
         begin = at + 1
     return token
@@ -194,12 +195,10 @@ def _cut_token(match: re.Match[str]) -> str:
 def _kept(query: str) -> str:
     """The trailing closers and punctuation of ``query`` that do not close a mark opened
     inside it (``?k=[REDACTED])`` keeps only the ``)``)."""
-    tail = _TRAILING.search(query)
-    if tail is None:
-        return ""
-    opened = {c: query.count(o, 0, tail.start()) for o, c in _PAIRS.items()}
+    body = query.rstrip(_TRAILING)
+    opened = {c: body.count(o) for o, c in _PAIRS.items()}
     kept = []
-    for char in tail.group(0):
+    for char in query[len(body) :]:
         if opened.get(char, 0) > 0:
             opened[char] -= 1
         else:
