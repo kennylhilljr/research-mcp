@@ -2,23 +2,26 @@
 
 Building the app creates nothing. Its lifespan creates every component in dependency order
 (secrets, stores, the HTTP client, sources and services, the MCP session manager, jobs,
-the scheduler) and closes them in reverse. One deny-by-default ``AuthGate`` stands in front
-of every mount: the Host and Origin check on every path, then the credential the path's
-request class needs (LLD-security-v2 4.3 E3, 5.2). The UI mounts arrive with the UI
-component; until then every ``/ui`` path is refused, because no UI session can exist.
+the scheduler) and closes them in reverse. The M1 wires live here too (M1 plan v6 2.1):
+the health, credential and notify services, the registry's ``health`` and ``calls_today``
+ports, the call sink feeding ``HealthService.on_calls``, the ``notify_webhook`` policy, the
+upstream MCP client, the Google sign-in routing and the M1 scheduler jobs. One
+deny-by-default ``AuthGate`` stands in front of every mount: the Host and Origin check on
+every path, then the credential the path's request class needs (LLD-security-v2 4.3 E3,
+5.2). The UI mounts arrive with the UI component; until then every ``/ui`` path is
+refused, because no UI session can exist.
 """
 
 from __future__ import annotations
 
 import getpass
-import json
 import logging
 import math
 import secrets as stdlib_secrets
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import time, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -33,17 +36,23 @@ from starlette.routing import Mount, Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from research_mcp.core.models import CallRecord, Clock, Sleeper
+from research_mcp.core.specs import SourcePolicy
 from research_mcp.core.timeutil import SystemClock
 from research_mcp.mcp_app.server import Services, build_mcp
+from research_mcp.mcp_app.tools_ops import ReadyChecks, StatusService, redacted_json
 from research_mcp.platform import auth
+from research_mcp.platform.google_adc import GoogleAdcProvider
 from research_mcp.platform.http import HttpClient
 from research_mcp.platform.jobs import JobService
 from research_mcp.platform.logging import rotate_stderr_log
+from research_mcp.platform.mcp_client import McpClient
 from research_mcp.platform.redact import Redactor
-from research_mcp.platform.scheduler import Every, Scheduler
+from research_mcp.platform.scheduler import Daily, Every, Scheduler
 from research_mcp.platform.secrets import (
     KeychainProvider,
+    Secret,
     SecretCache,
+    SecretMeta,
     SecretProvider,
     SecretRef,
     SecretState,
@@ -59,8 +68,18 @@ from research_mcp.platform.stores import (
 )
 from research_mcp.services.citations import CitationsService
 from research_mcp.services.cite import CiteService
+from research_mcp.services.credentials import GOOGLE_SIGNIN, CredentialService
 from research_mcp.services.federation import FederationService, store_recorder
+from research_mcp.services.health import HealthService
+from research_mcp.services.health_eval import HealthEvent
 from research_mcp.services.integrity import IntegrityService
+from research_mcp.services.notify import (
+    WEBHOOK_SOURCE,
+    WEBHOOK_TOKEN,
+    NotifierPort,
+    NotifyService,
+    webhook_policy,
+)
 from research_mcp.services.works import WorksService
 from research_mcp.settings import Settings, SourceSettings
 from research_mcp.sources.base import SourceAdapter, SourceContext, SourceSpec
@@ -76,7 +95,12 @@ FLUSH_S = 1.0
 LOG_ROTATE_S = 15 * 60
 READY_TICK_MAX = timedelta(minutes=3)
 STDERR_LOG = "daemon.err.log"
+HEALTH_EVALUATE_S = 60  # LLD-health-v3 7
+LOCAL_TARGETS_S = 15 * 60  # LLD-health-v3 7
+CREDENTIAL_SYNC_S = 60 * 60  # hourly and at start (LLD-health-v3 7)
+DIGEST_AT = time(8, 0)  # local time (LLD-platform-v3 5.5)
 _UNREADABLE = (SecretState.LOCKED, SecretState.ERROR)
+_NOT_PROBED = frozenset({"disabled", "unconfigured"})
 
 CredentialsChanged = Callable[[list[str]], Awaitable[None]]
 
@@ -102,17 +126,73 @@ class Runtime:
     mcp_asgi: ASGIApp | None = None
     jobs: JobService | None = None
     scheduler: Scheduler | None = None
+    health: HealthService | None = None
+    credentials: CredentialService | None = None
+    notify: NotifyService | None = None
+    status: StatusService | None = None
     credentials_changed: CredentialsChanged = _nothing_changed
 
 
 class _StoreSink:
-    """The HTTP client's ``CallSink``: buffered in ``StateStore``, flushed every second."""
+    """The HTTP client's ``CallSink``: buffered in ``StateStore``, flushed every second.
+
+    Once the health service exists the record goes through ``HealthService.record``, which
+    marks probe calls ``op = "probe"`` before buffering them (LLD-health-v3 5.4)."""
 
     def __init__(self, state: StateStore) -> None:
         self._state = state
+        self.health: HealthService | None = None
 
     def record(self, call: CallRecord) -> None:
-        self._state.record_call(call)
+        if self.health is not None:
+            self.health.record(call)
+        else:
+            self._state.record_call(call)
+
+
+class ProviderRouter:
+    """A ``SecretProvider`` that sends ``gcloud_adc`` references to the Google sign-in
+    provider and every other reference to the Keychain provider (LLD-platform-v3 4.2)."""
+
+    def __init__(self, keychain: SecretProvider, google: SecretProvider) -> None:
+        self._keychain, self._google = keychain, google
+
+    def _for(self, ref: SecretRef) -> SecretProvider:
+        return self._google if ref.backend == "gcloud_adc" else self._keychain
+
+    def get(self, ref: SecretRef) -> tuple[SecretState, Secret | None]:
+        return self._for(ref).get(ref)
+
+    def metadata(self, ref: SecretRef) -> SecretMeta | None:
+        return self._for(ref).metadata(ref)
+
+    def set(self, ref: SecretRef, value: str) -> None:
+        self._for(ref).set(ref, value)
+
+
+class _Policies:
+    """The HTTP client's ``PolicyResolver``: the registry, plus the ``notify_webhook``
+    pseudo-source built from ``notify.webhook_url`` (LLD-health-v3 5.8)."""
+
+    def __init__(self, registry: SourceRegistry, webhook: SourcePolicy | None) -> None:
+        self._registry, self._webhook = registry, webhook
+
+    def policy(self, source: str) -> SourcePolicy:
+        if source == WEBHOOK_SOURCE and self._webhook is not None:
+            return self._webhook
+        return self._registry.policy(source)
+
+
+def _webhook(settings: Settings, *, log: bool = False) -> SourcePolicy | None:
+    url = settings.notify.webhook_url
+    if url is None:
+        return None
+    try:
+        return webhook_policy(url)
+    except ValueError:  # the message is fixed text; the URL is never logged
+        if log:
+            _log.warning("notify.webhook_disabled", extra={"code": "bad_url"})
+        return None
 
 
 class _SearchWriter:
@@ -217,20 +297,36 @@ def _refuse(status: int, error: str) -> Response:
     return JSONResponse({"error": error}, status_code=status, headers=extra)
 
 
-def _secret_refs(
+def secret_refs(
     settings: Settings, registry: SourceRegistry
 ) -> tuple[dict[str, SecretRef], dict[str, str]]:
-    """The daemon token and every Keychain item a source declares, from validated settings."""
+    """The daemon token, every Keychain item a source declares and, when the webhook is
+    set, ``NOTIFY_WEBHOOK_TOKEN``, from validated settings.
+
+    ``GOOGLE_SIGNIN`` is a ``gcloud_adc`` reference (LLD-platform-v3 4.2), routed to the
+    Google sign-in provider. It is read only while a source that uses it is enabled, so a
+    daemon with every Google source off never opens gcloud's files.
+    """
     refs = {auth.DAEMON_TOKEN: SecretRef.parse(settings.server.token)}
     sources: dict[str, str] = {}
     for source in registry.all():
         spec_auth = source.spec.auth
         if spec_auth is None:
             continue
-        for name in spec_auth.secrets:
-            refs.setdefault(name, SecretRef("keychain", name, f"research-mcp/{name}"))
-        if spec_auth.secrets:
-            sources[source.spec.id] = spec_auth.secrets[0]
+        enabled = registry.view(source.spec.id)[0].enabled
+        names = [n for n in spec_auth.secrets if n != GOOGLE_SIGNIN or enabled]
+        for name in names:
+            if name == GOOGLE_SIGNIN:
+                refs.setdefault(name, SecretRef("gcloud_adc", name, ""))
+            else:
+                refs.setdefault(name, SecretRef("keychain", name, f"research-mcp/{name}"))
+        if names:
+            sources[source.spec.id] = names[0]
+    if _webhook(settings) is not None:
+        refs.setdefault(
+            WEBHOOK_TOKEN, SecretRef("keychain", WEBHOOK_TOKEN, f"research-mcp/{WEBHOOK_TOKEN}")
+        )
+        sources[WEBHOOK_SOURCE] = WEBHOOK_TOKEN
     return refs, sources
 
 
@@ -250,12 +346,17 @@ def build_app(
     adapters: Iterable[tuple[SourceSpec, type[SourceAdapter]]] | None = None,
     launchctl: LaunchctlPort | None = None,
     redactor: Redactor | None = None,
+    google_adc: SecretProvider | None = None,
+    notifier: NotifierPort | None = None,
 ) -> Starlette:
     """The daemon's Starlette app. The keyword arguments are the test seams.
 
     The daemon passes only ``redactor`` (the one its logging uses) and so gets the real
-    Keychain, network, clock and discovered adapters. ``launchctl`` is the ``LaunchctlPort``
-    seam (``FakeLaunchctl`` in tests). No signal handler is installed here.
+    Keychain, Google sign-in, network, clock, notifier and discovered adapters.
+    ``launchctl`` is the ``LaunchctlPort`` seam (``FakeLaunchctl`` in tests). ``google_adc``
+    serves ``gcloud_adc`` references; with a ``secrets`` seam and no ``google_adc`` the
+    seam serves them too, so a test never reads the real sign-in. ``notifier`` is the macOS
+    channel (``FakeNotifier`` in tests). No signal handler is installed here.
     """
     runtime = Runtime(settings, redactor or Redactor(), clock or SystemClock())
     reload_lock = anyio.Lock()
@@ -277,13 +378,17 @@ def build_app(
     @asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
         async with AsyncExitStack() as stack:
+            keychain = secrets or KeychainProvider(getpass.getuser())
+            google = google_adc or secrets or GoogleAdcProvider(clock=runtime.clock)
             await _start(
                 runtime,
                 stack,
-                provider=secrets,
+                provider=ProviderRouter(keychain, google),
                 transport=transport,
                 sleeper=sleeper or _AnyioSleeper(),
                 adapters=adapters,
+                reload=reload_credentials,
+                notifier=notifier,
             )
             yield
 
@@ -314,20 +419,23 @@ async def _start(
     runtime: Runtime,
     stack: AsyncExitStack,
     *,
-    provider: SecretProvider | None,
+    provider: SecretProvider,
     transport: httpx.AsyncBaseTransport | None,
     sleeper: Sleeper,
     adapters: Iterable[tuple[SourceSpec, type[SourceAdapter]]] | None,
+    reload: Callable[[], Awaitable[list[str]]],
+    notifier: NotifierPort | None,
 ) -> None:
     """Create every component in order; ``stack`` closes them in reverse."""
     settings, clock = runtime.settings, runtime.clock
+    mcp_client: McpClient | None = None
 
     def context(spec: SourceSpec) -> SourceContext:
         if runtime.http is None:  # adapters are built on first selection, after the client
             raise RuntimeError("the HTTP client is not open")
         return SourceContext(
             http=runtime.http,
-            mcp=None,
+            mcp=mcp_client,
             settings=settings.sources.get(spec.id) or SourceSettings(),
             clock=clock,
             contact_email=settings.contact.email,
@@ -336,16 +444,26 @@ async def _start(
     def has_credential(name: str) -> bool:
         return runtime.secrets is not None and runtime.secrets.get(name) is not None
 
+    # The registry is built before the health service, which needs it; these ports read
+    # the health service once it exists (SRC-28, SRC-29).
+    def health_state(source: str) -> str | None:
+        return None if runtime.health is None else runtime.health.state(source)
+
+    def calls_today(source: str) -> int:
+        return 0 if runtime.health is None else runtime.health.calls_today(source)
+
     registry = SourceRegistry(
         settings,
         context,
         has_credential=has_credential,
+        health=health_state,
+        calls_today=calls_today,
         clock=clock,
         modules=None if adapters is None else [],
         extra_adapters=adapters or (),
     )
-    refs, by_source = _secret_refs(settings, registry)
-    cache = SecretCache(provider or KeychainProvider(getpass.getuser()), refs, by_source)
+    refs, by_source = secret_refs(settings, registry)
+    cache = SecretCache(provider, refs, by_source)
     await anyio.to_thread.run_sync(cache.load)
     for name in refs:
         runtime.redactor.register(cache.get(name))
@@ -356,11 +474,39 @@ async def _start(
     store = CacheStore(await _open(stack, Path(paths.data_dir) / "cache.db", CACHE_MIGRATIONS))
     runtime.state, runtime.cache = state, store
 
-    http = HttpClient(
-        registry, cache, _StoreSink(state), clock, sleeper, settings.contact.email, transport
-    )
+    sink = _StoreSink(state)
+    policies = _Policies(registry, _webhook(settings, log=True))
+    http = HttpClient(policies, cache, sink, clock, sleeper, settings.contact.email, transport)
     stack.push_async_callback(http.aclose)
     runtime.http, runtime.registry = http, registry
+    mcp_client = McpClient(http)
+
+    notify = NotifyService(
+        state,
+        clock,
+        runtime.redactor,
+        http=http,
+        notifier=notifier,
+        macos=settings.notify.macos,
+        webhook_url=settings.notify.webhook_url,
+        quiet_hours=settings.notify.quiet_hours,
+    )
+
+    async def run_probes(sources: list[str]) -> None:
+        if runtime.health is not None:
+            await runtime.health.run_probes(sources)
+
+    async def emit(event: HealthEvent) -> None:
+        await notify.emit(event)
+
+    credentials = CredentialService(
+        state, cache, provider, registry, clock, settings, reload, emit, run_probes
+    )
+    health = HealthService(state, registry, credentials, clock, settings, emit)
+    await health.load()
+    sink.health = health
+    runtime.notify, runtime.credentials, runtime.health = notify, credentials, health
+    runtime.credentials_changed = credentials.on_reload
 
     token = cache.get(auth.DAEMON_TOKEN)
     # Without a daemon token no request passes the gate, so a random key loses nothing.
@@ -382,7 +528,20 @@ async def _start(
         citations=CitationsService(registry, settings, key),
         cite=CiteService(store, http, works.get_work, deadline_s=settings.federation.deadline_s),
         integrity=IntegrityService(registry, settings, clock, cache=store, works=works, jobs=jobs),
+        status=StatusService(
+            settings=settings,
+            registry=registry,
+            health=health,
+            credentials=credentials,
+            notify=notify,
+            state=state,
+            jobs=jobs,
+            ready=_ready_for(runtime),
+            clock=clock,
+            secrets=cache,
+        ),
     )
+    runtime.status = services.status
     mcp = build_mcp(services)
     mcp_asgi = mcp.streamable_http_app()
     await stack.enter_async_context(mcp.session_manager.run())
@@ -400,15 +559,65 @@ async def _start(
     # Every 15 minutes and once at start (LLD-platform-v3 5.10): the scheduler's first tick,
     # which ``tasks.start`` awaits below, runs it whatever its stored due time.
     scheduler.add("log_rotate", Every(LOG_ROTATE_S, at_start=True), log_rotate)
+    _add_m1_jobs(scheduler, health, credentials, notify)
     runtime.scheduler = scheduler
 
-    stack.push_async_callback(_flush, state)  # after the loops stop, before the stores close
+    # After the loops stop, before the stores close.
+    stack.push_async_callback(_flush, state, health)
     stack.push_async_callback(searches.drain)
     tasks = await stack.enter_async_context(anyio.create_task_group())
     stack.callback(tasks.cancel_scope.cancel)
     await tasks.start(scheduler.run)
-    tasks.start_soon(_flush_every_second, state)
+    # The probes are added after the first tick, which ``tasks.start`` awaits, so a start
+    # never waits on upstream calls; the next tick runs every probe that is due.
+    _add_probes(scheduler, registry, health)
+    tasks.start_soon(_flush_every_second, state, health)
     tasks.start_soon(searches.run)
+
+
+def _add_m1_jobs(
+    scheduler: Scheduler,
+    health: HealthService,
+    credentials: CredentialService,
+    notify: NotifyService,
+) -> None:
+    """The M1 scheduler jobs (LLD-health-v3 7; LLD-platform-v3 5.5; M1 plan v6 2.2)."""
+
+    async def rollup() -> None:
+        await health.health_rollup()
+
+    async def local_targets() -> None:
+        await health.probe_local_targets()
+
+    async def digest() -> None:
+        await notify.digest()
+
+    scheduler.add("credential_sync", Every(CREDENTIAL_SYNC_S, at_start=True), credentials.sync)
+    scheduler.add("health_evaluate", Every(HEALTH_EVALUATE_S), health.health_evaluate)
+    scheduler.add_rollup(rollup)
+    scheduler.add("local_targets", Every(LOCAL_TARGETS_S), local_targets)
+    scheduler.add("digest", Daily(DIGEST_AT), digest)
+
+
+def _add_probes(scheduler: Scheduler, registry: SourceRegistry, health: HealthService) -> None:
+    """One ``probe:<source>`` job per enabled source (LLD-health-v3 5.4). The job probes
+    only while the source is configured, so a source whose key arrives with a reload gets
+    its cadence without a restart (enabling a source needs one: settings are read at
+    start)."""
+
+    def job(source: str) -> Callable[[], Awaitable[None]]:
+        async def probe() -> None:
+            [view] = registry.view(source)
+            if view.enabled and view.state not in _NOT_PROBED:
+                await health.run_probe(source)
+
+        return probe
+
+    for registered in registry.all():
+        [view] = registry.view(registered.spec.id)
+        if view.enabled:
+            source = registered.spec.id
+            scheduler.add_probe(source, registered.spec.probe.cadence_s, job(source))
 
 
 async def _open(stack: AsyncExitStack, path: Path, migrations: Path) -> Database:
@@ -418,31 +627,50 @@ async def _open(stack: AsyncExitStack, path: Path, migrations: Path) -> Database
     return db
 
 
-async def _flush(state: StateStore) -> None:
+async def _flush(state: StateStore, health: HealthService | None = None) -> None:
+    """Write the buffered calls, then hand the batch to ``HealthService.on_calls``
+    (LLD-health-v3 5.3)."""
     try:
-        await state.flush()
+        batch = await state.flush()
     except Exception:  # noqa: BLE001 - telemetry loss is a warning, never a crash
         _log.warning("calls.flush_failed", extra={"operation": "flush"})
+        return
+    if health is None or not batch:
+        return
+    try:
+        await health.on_calls(batch)
+    except Exception:  # noqa: BLE001 - a failed evaluation is a warning, never a crash
+        _log.warning("health.on_calls_failed", extra={"operation": "on_calls"})
 
 
-async def _flush_every_second(state: StateStore) -> None:
+async def _flush_every_second(state: StateStore, health: HealthService | None = None) -> None:
     while True:
         await anyio.sleep(FLUSH_S)
-        await _flush(state)
+        await _flush(state, health)
 
 
 async def _healthz(request: Request) -> Response:
     return JSONResponse({"status": "ok", "version": __version__})
 
 
+def _ready_for(runtime: Runtime) -> Callable[[], Awaitable[ReadyChecks]]:
+    async def ready() -> ReadyChecks:
+        """The three readiness checks of ``/readyz`` (LLD-health-v3 5.10)."""
+        return ReadyChecks(
+            stores=await _stores_ok(runtime),
+            scheduler=_scheduler_ok(runtime),
+            keychain=_keychain_ok(runtime),
+        )
+
+    return ready
+
+
 def _readyz_for(runtime: Runtime) -> Callable[[Request], Awaitable[Response]]:
+    ready = _ready_for(runtime)
+
     async def readyz(request: Request) -> Response:
         """200 when the stores answer, the scheduler ticked recently and the Keychain reads."""
-        checks = {
-            "stores": await _stores_ok(runtime),
-            "scheduler": _scheduler_ok(runtime),
-            "keychain": _keychain_ok(runtime),
-        }
+        checks = (await ready()).model_dump()
         if all(checks.values()):
             return JSONResponse({"status": "ok", "checks": checks})
         failed = [name for name, ok in checks.items() if not ok]
@@ -478,20 +706,15 @@ def _keychain_ok(runtime: Runtime) -> bool:
 
 
 def _status_for(runtime: Runtime) -> Callable[[Request], Awaitable[Response]]:
+    # @spec HLTH-42
     async def status(request: Request) -> Response:
-        """Sources and jobs, redacted; the health component adds the rest of StatusReport."""
-        registry, jobs = runtime.registry, runtime.jobs
-        if registry is None or jobs is None:
+        """The ``StatusReport``, every string redacted on the response path (LLD-health-v3
+        5.10). It holds credential metadata and fingerprints, never a value."""
+        service = runtime.status
+        if service is None or runtime.jobs is None:
             return _refuse(503, "starting")
-        payload = {
-            "version": __version__,
-            "sources": [{"id": view.id, "state": view.state} for view in registry.view()],
-            "jobs": [
-                job.model_dump(mode="json", include={"job_id", "kind", "state", "progress"})
-                for job in await jobs.list()
-            ],
-        }
-        text = runtime.redactor.redact(json.dumps(payload))
+        report = await service.status_report()
+        text = redacted_json(report, runtime.redactor)
         return Response(text, media_type="application/json")
 
     return status
