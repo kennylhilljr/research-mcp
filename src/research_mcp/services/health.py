@@ -276,7 +276,11 @@ class HealthService:
         names = self._secrets(source)
         expiring = [c for c in calls if c.cred_expires_at]
         when = parse_expiry_header(expiring[-1].cred_expires_at) if expiring else None
+        real = [c for c in calls if c.op != PROBE]
         for name in names:
+            if real:
+                # Every real call uses the credential, whatever its outcome (5.3).
+                await self._credentials.on_used(name, real[-1].ts)
             if when is not None:
                 await self._credentials.on_expiry_header(name, when)
             # The newest real call that says something about the credential decides.
