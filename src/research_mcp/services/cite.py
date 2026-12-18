@@ -2,6 +2,8 @@
 
 A work with a DOI is formatted by DOI content negotiation at ``doi.org``, through the
 ``doi_resolver`` helper spec and its rate limit, while ``cite.doi_negotiation`` is on.
+The setting is off by default until the outbound host question in issue #78 is decided
+(LLD-search-v5 7.2): ``doi.org`` redirects every negotiation, so it could only fail.
 Every other work, and every failed negotiation, is formatted here from the stored CSL
 snapshot (``works.csl_json``), or from ``to_csl`` of a work resolved by ``get_work`` when
 none is stored. ``bibtex`` and ``ris`` are fixed serializers; ``text`` uses ``citeproc-py``
@@ -136,14 +138,14 @@ class CiteService:
         resolve: Resolve,
         *,
         collection_members: Members | None = None,
-        doi_negotiation: bool = True,
+        doi_negotiation: bool = False,
         deadline_s: float = 8.0,
         text_formatter: TextFormatter | None = None,
         text_available: Callable[[], bool] = citeproc_installed,
     ) -> None:
         """``resolve`` is ``WorksService.get_work``; ``collection_members`` is the cache
         component's collection lookup (M2), absent until then; ``doi_negotiation`` is the
-        ``cite.doi_negotiation`` setting (LLD-search-v4 7.2)."""
+        ``cite.doi_negotiation`` setting, off by default (LLD-search-v5 7.2)."""
         self._works = works
         self._http = http
         self._resolve = resolve
