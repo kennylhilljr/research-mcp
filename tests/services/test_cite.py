@@ -122,10 +122,16 @@ async def store(tmp_path: Path) -> AsyncIterator[CacheStore]:
 
 
 class ScriptedHttp:
-    """An ``HttpPort`` whose ``get_text`` answers from a script and records each call."""
+    """An ``HttpPort`` whose ``get_text`` answers from a script and records each call; the
+    reply has the media type that was asked for, or ``content_type`` when given."""
 
-    def __init__(self, answer: Callable[[str, Mapping[str, str]], Awaitable[str]]) -> None:
+    def __init__(
+        self,
+        answer: Callable[[str, Mapping[str, str]], Awaitable[str]],
+        content_type: str | None = None,
+    ) -> None:
         self.answer = answer
+        self.content_type = content_type
         self.calls: list[tuple[str, str, dict[str, str]]] = []
 
     async def get_text(
@@ -133,7 +139,9 @@ class ScriptedHttp:
     ) -> TextResponse:
         self.calls.append((url, source, dict(headers or {})))
         text = await self.answer(url, headers or {})
-        return TextResponse(url=url, status=200, content_type="text/plain", text=text)
+        asked = (headers or {}).get("Accept", "text/plain")
+        content_type = self.content_type or f"{asked}; charset=utf-8"
+        return TextResponse(url=url, status=200, content_type=content_type, text=text)
 
     async def get_json(self, *args: Any, **kwargs: Any) -> JsonValue:
         raise AssertionError("cite only uses get_text")
@@ -382,7 +390,8 @@ async def test_doi_negotiation_uses_doi_resolver(store: CacheStore) -> None:
             body = Body(ra_reply(doi, agency).encode())
             return httpx.Response(200, headers={"content-type": "application/json"}, stream=body)
         body = Body(f" {bibtex}\n".encode())
-        return httpx.Response(200, headers={"content-type": "text/plain"}, stream=body)
+        content_type = request.headers["accept"]
+        return httpx.Response(200, headers={"content-type": content_type}, stream=body)
 
     clock = FakeClock(T0)
     sink = Recorder()
@@ -539,6 +548,26 @@ async def test_only_crossref_and_datacite_are_asked(store: CacheStore) -> None:
         result, warnings = await service(store, http).cite(["doi:10.1234/abc"])
         assert [(i.work_id, i.source) for i in result.items] == [("w1", "csl_snapshot")]
         assert [c[0] for c in http.calls] == ["https://doi.org/ra/10.1234/abc"]
+        assert warnings == [
+            "DOI content negotiation failed for 1 item(s); they were formatted from the CSL "
+            "snapshot"
+        ]
+
+
+async def test_reply_of_another_media_type_is_not_a_citation(store: CacheStore) -> None:
+    """@spec SRCH-32: an agency reply whose media type is not the one asked for (a JSON:API
+    metadata record, an HTML page) is not taken as the citation; the item is formatted from
+    the CSL snapshot with the negotiation warning."""
+
+    async def answer(url: str, headers: Mapping[str, str]) -> str:
+        if url.startswith("https://doi.org/ra/"):
+            return ra_reply(url.removeprefix("https://doi.org/ra/"), "DataCite")
+        return json.dumps({"data": {"id": "10.1234/abc", "type": "dois"}})
+
+    for format in ("bibtex", "csl-json", "ris", "text"):
+        http = ScriptedHttp(answer, content_type="application/vnd.api+json; charset=utf-8")
+        result, warnings = await service(store, http).cite(["doi:10.1234/abc"], format=format)
+        assert [(i.work_id, i.source) for i in result.items] == [("w1", "csl_snapshot")]
         assert warnings == [
             "DOI content negotiation failed for 1 item(s); they were formatted from the CSL "
             "snapshot"

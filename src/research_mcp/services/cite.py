@@ -303,6 +303,8 @@ class CiteService:
             )
         except HttpError:
             return
+        if _media_type(response.content_type) != _media_type(accept):
+            return
         text = _negotiated_text(response.text, format)
         if text is not None:
             entry.text = text
@@ -380,6 +382,11 @@ def agency_url(doi: str, reply: str) -> str | None:
     if agency == "DataCite":
         return f"https://{doi_resolver.DATACITE_HOST}/dois/{quote(doi, safe='/')}"
     return None
+
+
+def _media_type(value: str) -> str:
+    """The bare media type of a ``Content-Type`` or ``Accept`` value, lowercased."""
+    return value.split(";", 1)[0].strip().lower()
 
 
 def _negotiated_text(text: str, format: str) -> str | None:
