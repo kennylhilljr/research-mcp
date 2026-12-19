@@ -216,9 +216,13 @@ async def check_oversize(
 
 
 async def check_probe(source: RegisteredSource, harness_for: HarnessFor, fx: Any) -> list[Any]:
-    """8. ``probe`` is ok and shape_ok against ``get_ok``, not shape_ok against ``malformed``."""
+    """8. ``probe`` is ok and shape_ok against ``get_ok``, not shape_ok against ``malformed``.
+
+    An adapter whose probe reads a different endpoint from ``get`` (GitHub's ``/rate_limit``,
+    LLD-health-v3 5.7) ships an extra ``probe_ok`` fixture, served here instead of
+    ``get_ok``; the seven fixtures stay required."""
     good = harness_for(source)
-    good.serve(fx["get_ok"])
+    good.serve(fx.get("probe_ok", fx["get_ok"]))
     result = await good.adapter.probe()
     assert (result.ok, result.shape_ok) == (True, True)
     bad = harness_for(source)

@@ -17,7 +17,7 @@ date: 2026-10-22
 
 # LLD: Sources (v4)
 
-**Changes in v4** (draft, 2026-12-17). Closes a gap found while building M1-15 (GitHub issue #57): a non-instance source had no way to declare a required setting, so `google_pse` with its key and `enabled = true` but no `sources.google_pse.engine_id` was listed `ok` and its calls went out without `cx`. SRC-28 already requires web sources to stay off "until their settings and credential are present". Added: the optional module-level `REQUIRED_SETTINGS` (2.3), selection row 4a (5.2), the `google_pse` row note in 3.2 and 5.7, the skip text in 6 and the SRC-28 test in 9; the module contract is versioned to [source adapter v2](../contracts/source-adapter-v2.md) (draft). Rows keep their numbers, so citations of rows 5 to 8 stay valid. Nothing else changes.
+**Changes in v4** (draft, 2026-12-17). Closes a gap found while building M1-15 (GitHub issue #57): a non-instance source had no way to declare a required setting, so `google_pse` with its key and `enabled = true` but no `sources.google_pse.engine_id` was listed `ok` and its calls went out without `cx`. SRC-28 already requires web sources to stay off "until their settings and credential are present". Added: the optional module-level `REQUIRED_SETTINGS` (2.3), selection row 4a (5.2), the `google_pse` row note in 3.2 and 5.7, the skip text in 6 and the SRC-28 test in 9; the module contract is versioned to [source adapter v2](../contracts/source-adapter-v2.md) (draft). Rows keep their numbers, so citations of rows 5 to 8 stay valid. Also (GitHub issue #76): the GitHub probe calls `GET https://api.github.com/rate_limit` as LLD-health-v3 5.7 requires and returns `quota_remaining` as `<left>/<limit>` from `resources.core`; because that reply differs from `get_ok`, conformance check 8 (5.3) serves an optional eighth fixture `probe_ok` when an adapter ships one (3.4; source adapter v2), and the seven stay required. Question 11.1 records the Vertex console URL gap from the same issue and the ops decision on it (keep the engine resource name), pending the owner's Gate 3 review. Nothing else changes.
 
 This LLD carries the sources design out of [SPEC v5](../spec/SPEC-v5.md) section 4 (sources), with sections 5, 9 and 13 where they touch the `web` group and the inventory. Detail that SPEC-v2 held in its sections 4 (specs, models and the source contract) and 5.1 to 5.5 (registry, fixtures and conformance, live check, new-source checklist, site sets, docs sites and web search) is kept here under the same subsection numbers that SPEC-v5 section 4 cites. Requirements and criteria are in [PRD-sources v5](../prd/components/PRD-sources-v5.md); the cross-cutting security rules are in [PRD-security v3](../prd/components/PRD-security-v3.md) and [LLD-security v2](LLD-security-v2.md); platform types, the HTTP client and the flag table are in [LLD-platform v2](LLD-platform-v2.md); the test plan is [test plan v4](../test/test-plan-v4.md) (draft). Code paths: `src/research_mcp/sources` and `tests/sources` (`sdd.config.json`). The machine-readable contract is [source adapter v1](../contracts/source-adapter-v1.md) (draft, new).
 
@@ -343,6 +343,7 @@ Each source has a fixtures folder, `tests/sources/<id>/fixtures/` (an instance k
 | `err_5xx` | JSON |
 | `malformed` | A broken body |
 | `oversize.marker` | A marker only; the test generates the large body |
+| `probe_ok` (optional) | The reply of the probe endpoint, for an adapter whose `probe` reads a different endpoint from `get` (GitHub's `/rate_limit`); conformance check 8 uses it instead of `get_ok` (5.3) |
 
 Body fixtures use the upstream's format: `.json` for JSON APIs, `.xml` for Atom (arXiv). Fixtures are recorded with credentials removed (repository rule: no secrets in fixtures). The live check writes refreshed ones to `_review/` only (5.4).
 
@@ -493,7 +494,7 @@ Discovery and instances are in 2.3 and 3.2. `FederationService.search` calls `re
 5. A malformed body raises `upstream_error`, never `KeyError`, `TypeError` or `ValueError`.
 6. An oversize body raises `too_large` before the whole body is read.
 7. Every request goes to a host in `spec.hosts`.
-8. `probe` returns `ok=True, shape_ok=True` against `get_ok`, and `shape_ok=False` against `malformed`.
+8. `probe` returns `ok=True, shape_ok=True` against `get_ok` (or against `probe_ok` when the adapter ships that optional fixture because its probe reads a different endpoint from `get`, as GitHub's `/rate_limit` does, LLD-health-v3 5.7), and `shape_ok=False` against `malformed`.
 
 Run a single source with `-k <id>`. The fake adapter in `research_mcp.testing.adapters` carries its own seven fixtures in memory and is registered through `extra_adapters`, so the suite runs in M0-09 before any real adapter exists (SRC-6). A source that declares `needs_contact` or an `auth` gets a fake contact address and a `FakeProvider` secret from `tests/sources/conftest.py`. A conformance run also asserts the seven fixture files exist for the adapter (SRC-FR-8) and, for each adapter that declares an `error_classifier`, that its test file exercises it.
 
@@ -778,13 +779,15 @@ Owner checks that touch this component: OC-11 (a new free source added in one wo
 
 > **Owner:** A · **Persona:** `component-designer`
 
-All four questions are answered (owner decisions, 2026-10-22; section 10) and no question is open. Divergences for other documents are listed in 5.13. Dependencies on sibling LLDs: LLD-platform v2 (no `sources.entry_points` setting is added; the `cite` extra and the four search settings are listed in LLD-search v2 12), LLD-security v2 (no change; adapters in-tree only), LLD-cache-v2 (no change) and LLD-health v2 (`calls_today` stays the web count; no rename).
+The four questions of v3 are answered (owner decisions, 2026-10-22; section 10); question 11.1 below is decided by ops, pending the owner's Gate 3 review. Divergences for other documents are listed in 5.13. Dependencies on sibling LLDs: LLD-platform v2 (no `sources.entry_points` setting is added; the `cite` extra and the four search settings are listed in LLD-search v2 12), LLD-security v2 (no change; adapters in-tree only), LLD-cache-v2 (no change) and LLD-health v2 (`calls_today` stays the web count; no rename).
+
+- [x] Decided (11.1, GitHub issue #76; ops decision, 2026-12-19, reversible): LLD-health-v3 5.7 says the Google sign-in fix text gives the engine's console page, "built by the Vertex adapter's instance settings", with no query. `VertexInstance` has no console URL field, and a Google console link needs `?project=`, which the fix text may not carry. So the credential service names the engine resource (`projects/<p>/locations/<l>/collections/default_collection/engines/<id>`) instead: it needs no new setting, carries no query and identifies the engine exactly. No console URL setting is added. The owner can reverse this at the Gate 3 review of v4 by choosing an optional, validated console URL setting on `VertexInstance`.
 
 ### Gate 3: Detailed design reviewed
 
-The first row is the Gate 3 approval of v3, kept as history. The changes in v4 (2.3, 3.2, 5.2 row 4a, 5.7, 6 and 9) have not had a Gate 3 review; the second row is open until the owner reviews them.
+The first row is the Gate 3 approval of v3, kept as history. The changes in v4 (2.3, 3.2, 5.2 row 4a, 5.3 check 8, 5.7, 6, 9 and the ops decision in 11.1) have not had a Gate 3 review; the second row is open until the owner reviews them.
 
 | Reviewer | Date | Contracts | Schema | AuthZ | Notes |
 | --- | --- | --- | --- | --- | --- |
 | Kenny Hill (Engineering) | 2026-10-23 | approved (source-adapter-v1) | approved: none (adds no table, column or migration) | approved (security-reviewer persona drafted/reviewed; control owner Kenny Hill) | Approved in chat; recorded by Claude in the owner's name at his direction |
-| Kenny Hill (Engineering) | pending | pending: optional module-level `REQUIRED_SETTINGS` (2.3; source-adapter-v2) | no change | no change | Selection row 4a for issue #57; Gate 3 review of v4 not yet done |
+| Kenny Hill (Engineering) | pending | pending: optional module-level `REQUIRED_SETTINGS` (2.3; source-adapter-v2) | no change | no change | Selection row 4a for issue #57; conformance check 8 `probe_ok` and question 11.1 for issue #76; Gate 3 review of v4 not yet done |
