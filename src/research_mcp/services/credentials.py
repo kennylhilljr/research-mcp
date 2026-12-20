@@ -551,17 +551,20 @@ class CredentialService:
 
     async def on_auth_result(self, name: str, detail_code: str | None, ok: bool) -> None:
         """A probe or call with the credential: success validates it, an authentication
-        failure makes it ``invalid`` with the code kept; other failures say nothing."""
+        failure makes it ``invalid`` with the code kept; other failures say nothing.
+        It does not record use; ``on_used`` does (LLD-health-v3 5.3)."""
         async with self._mutex:
             await self._auth(name, detail_code, ok)
 
+    # @spec HLTH-33
     async def _auth(self, name: str, detail_code: str | None, ok: bool) -> None:
+        # Never touches last_used_at: a probe is not use (HLTH-FR-33), and a real call
+        # has already set it through on_used, which HealthService._apply_calls calls
+        # first (LLD-health-v3 5.3).
         if ok:
-            now = self._clock.now()
-            await self._change(name, last_validated_at=now, last_result="ok", last_used_at=now)
+            await self._change(name, last_validated_at=self._clock.now(), last_result="ok")
         elif detail_code in INVALID_CODES:
-            # The failed call used the credential: an invalid key in use notifies at once.
-            await self._change(name, last_result=detail_code, last_used_at=self._clock.now())
+            await self._change(name, last_result=detail_code)
 
     # @spec HLTH-1, HLTH-33
     async def on_used(self, name: str, at: datetime) -> None:
