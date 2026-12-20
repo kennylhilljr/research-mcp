@@ -481,6 +481,10 @@ async def _start(
     runtime.http, runtime.registry = http, registry
     mcp_client = McpClient(http)
 
+    async def active_keys() -> set[str]:
+        # The health service is built after the notify service; read it at call time.
+        return set() if runtime.health is None else await runtime.health.active_keys()
+
     notify = NotifyService(
         state,
         clock,
@@ -490,6 +494,7 @@ async def _start(
         macos=settings.notify.macos,
         webhook_url=settings.notify.webhook_url,
         quiet_hours=settings.notify.quiet_hours,
+        active_keys=active_keys,
     )
 
     async def run_probes(sources: list[str]) -> None:

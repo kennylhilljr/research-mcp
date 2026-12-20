@@ -31,6 +31,7 @@ from research_mcp.platform.stores import (
     BUSY_TIMEOUT_MS,
     CACHE_MIGRATIONS,
     CallRollupRow,
+    CredentialRow,
     Migrator,
     SourceHealthRow,
     StateStore,
@@ -39,11 +40,14 @@ from research_mcp.services.credentials import (
     GOOGLE_SIGNIN,
     INVALID_CODES,
     CredentialService,
+    days_left,
     metered_probe_due,
+    milestone,
     parse_expiry_header,
     quota_pct,
 )
 from research_mcp.services.health_eval import (
+    QUOTA_LOW_PCT,
     CallSummary,
     EvalInputs,
     Evaluation,
@@ -167,6 +171,20 @@ def _split_quota(text: str | None) -> tuple[str | None, str | None]:
         return None, None
     left, sep, limit = text.partition("/")
     return left.strip() or None, (limit.strip() or None) if sep else None
+
+
+_DISK_WARN = ("degraded", "down")
+
+
+def _compact(when: datetime) -> str:
+    return when.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _same_disk_warning(source: str, old: str, new: str) -> bool:
+    """A move of ``local_disk`` between ``degraded`` and ``down`` stays in the one warning
+    episode, so its ``since`` (and the ``disk_warning`` key) is kept: one notice for the
+    episode, shown until the disk is ``ok`` again (LLD-health-v3 5.8)."""
+    return source == "local_disk" and old in _DISK_WARN and new in _DISK_WARN
 
 
 class HealthService:
@@ -483,7 +501,7 @@ class HealthService:
         self._evals[source] = ev
         changed = row.state != ev.state
         update: dict[str, Any] = {"state": ev.state, "reason": ev.reason, "fix_hint": ev.fix_hint}
-        if changed:
+        if changed and not _same_disk_warning(source, row.state, ev.state):
             update["updated_at"] = now
         if registered is not None:
             update["enabled"] = self._registry.view(source)[0].enabled
@@ -503,7 +521,7 @@ class HealthService:
         """Events of a state change (``old`` is the previous state; None when unchanged)
         and the deprecation milestones (LLD-health-v3 5.8)."""
         changed = old is not None
-        since = row.updated_at.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+        since = _compact(row.updated_at)
         source = row.source
         if changed and ev.state == "down" and registered is not None:
             await self._send(
@@ -529,8 +547,7 @@ class HealthService:
                         f"source_deprecated:{source}:{shutdown}:{step}",
                     )
                 )
-        warn = ("degraded", "down")
-        if source == "local_disk" and changed and ev.state in warn and old not in warn:
+        if source == "local_disk" and changed and ev.state in _DISK_WARN and old not in _DISK_WARN:
             await self._send(
                 HealthEvent(
                     "disk_warning",
@@ -552,6 +569,71 @@ class HealthService:
                     body=ev.reason or "",
                 )
             )
+
+    # @spec HLTH-32
+    async def active_keys(self) -> set[str]:
+        """The dedupe keys of every notice whose condition still holds, rebuilt from
+        ``source_health`` (sources and local targets) and ``credentials``. The UI banner
+        shows a stored notice only while its key is in this set (HLTH-FR-32;
+        LLD-health-v3 5.8, "Resolved and the banner"). Each key is the exact string the
+        emitter built: ``_events`` here and ``CredentialService._events`` and
+        ``_mark_locked``."""
+        now = self._clock.now()
+        health_rows = await self._store.source_health_list()
+        quotas = {r.source: r.quota_remaining for r in health_rows}
+        keys = {k for row in health_rows if (k := self._health_key(row, now)) is not None}
+        for cred in await self._store.credential_list():
+            keys.update(self._credential_keys(cred, now, quotas))
+        return keys
+
+    def _health_key(self, row: SourceHealthRow, now: datetime) -> str | None:
+        since = _compact(row.updated_at)
+        if row.source == "local_disk":
+            return f"disk_warning:{since}" if row.state in _DISK_WARN else None
+        if row.source == "local_archive":
+            return f"archive_unavailable:{since}" if row.state == "down" else None
+        registered = self._registry.get(row.source)
+        if row.source.startswith("local_") or registered is None:
+            return None  # source events are only sent for registered sources
+        if not self._registry.view(row.source)[0].enabled:
+            return None  # a disabled source raises nothing, even before its next evaluation
+        if row.state == "down":
+            return f"source_down:{row.source}:{since}"
+        if row.state != "deprecated":
+            return None
+        days = registered.spec.deprecated_days(now.astimezone().date())
+        if days is None:
+            return None
+        step = next((m for m in DEPRECATION_MILESTONES if m >= days), None)
+        if step is None:
+            return None
+        return f"source_deprecated:{row.source}:{registered.spec.shutdown_on}:{step}"
+
+    def _credential_keys(
+        self, row: CredentialRow, now: datetime, quotas: dict[str, str | None]
+    ) -> list[str]:
+        since = _compact(row.updated_at)
+        if row.name not in self._credentials.names:
+            return []  # a stale row of a credential no source uses any more
+        if row.state == "keychain_locked":
+            return [f"keychain_locked:{since}"]
+        users = self._credentials.enabled_sources_for(row.name)
+        if not users:
+            return []  # the emitters raise nothing for it either
+        if row.state == "invalid":
+            return [f"credential_invalid:{row.name}:{since}"]
+        if row.state == "quota_low":
+            return [
+                f"quota_low:{source}:{since}"
+                for source in users
+                if (pct := quota_pct(quotas.get(source))) is not None and pct < QUOTA_LOW_PCT
+            ]
+        if row.state == "expiring_soon":
+            expiry = row.expires_at or row.rotate_by
+            mark = None if expiry is None else milestone(days_left(expiry, now))
+            if expiry is not None and mark is not None:
+                return [f"credential_expiring:{row.name}:{expiry.date().isoformat()}:{mark}"]
+        return []
 
     async def _send(self, event: HealthEvent) -> None:
         if event.dedupe_key not in self._emitted:

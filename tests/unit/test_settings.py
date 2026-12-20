@@ -3,6 +3,7 @@
 import os
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 from pydantic import ValidationError
@@ -373,6 +374,45 @@ def test_webhook_accepts_plain_url() -> None:
     """@spec PLAT-8: A webhook URL without credentials is accepted."""
     url = "https://notify.invalid/inbox"
     assert Settings(notify={"webhook_url": url}).notify.webhook_url == url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://notify.invalid/inbox",
+        "http://10.0.0.5/hook",
+        "http://localhost.notify.invalid/hook",
+        "http://0.0.0.0:9000/hook",
+    ],
+)
+def test_webhook_http_needs_loopback_host(url: str) -> None:
+    """@spec PLAT-8: settings refuse a plain-http webhook URL to a host that is not loopback,
+    the same rule webhook_policy applies at send time, and never echo the host."""
+    host = urlsplit(url).hostname
+    assert host is not None
+    message = "notify.webhook_url may use http only for a loopback host"
+    for build in (
+        lambda: Settings(notify={"webhook_url": url}),
+        lambda: NotifySettings(webhook_url=url),
+    ):
+        with pytest.raises(ValidationError, match=message) as caught:
+            build()
+        assert host not in str(caught.value) and host not in caught.value.json()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:8787/hook",
+        "http://localhost/hook",
+        "http://[::1]:9000/hook",
+        "https://notify.invalid/inbox",
+    ],
+)
+def test_webhook_http_loopback_accepted(url: str) -> None:
+    """@spec PLAT-8: a plain-http webhook URL to a loopback host, and any https URL, is
+    accepted unchanged."""
+    assert NotifySettings(webhook_url=url).webhook_url == url
 
 
 def test_rotate_by_is_utc(monkeypatch: pytest.MonkeyPatch) -> None:

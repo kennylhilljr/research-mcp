@@ -21,15 +21,17 @@ import pytest
 
 from research_mcp.core.errors import HttpError
 from research_mcp.core.models import ProbeResult, SearchRequest
-from research_mcp.core.specs import RateSpec
+from research_mcp.core.specs import AuthSpec, RateSpec
 from research_mcp.platform.http import HttpClient
 from research_mcp.platform.scheduler import PROBE_JITTER, Scheduler, probe_job
 from research_mcp.platform.secrets import FakeProvider, SecretCache
 from research_mcp.platform.stores import (
     CACHE_MIGRATIONS,
     STATE_MIGRATIONS,
+    CredentialRow,
     Database,
     Migrator,
+    SourceHealthRow,
     StateStore,
 )
 from research_mcp.services.credentials import CredentialService
@@ -114,6 +116,7 @@ class Harness:
         archive: FakeArchive | None = None,
         disk: FakeDisk | None = None,
         has_module: Callable[[str], bool] = lambda m: False,
+        extra: SourceSpec | None = None,
     ) -> None:
         self.clock = FakeClock(NOW)
         self.sleeper = FakeSleeper(self.clock)
@@ -134,7 +137,7 @@ class Harness:
             calls_today=lambda s: self.health.calls_today(s),
             clock=self.clock,
             modules=[],
-            extra_adapters=[(self.spec, FakeAdapter)],
+            extra_adapters=[(self.spec, FakeAdapter)] + ([(extra, FakeAdapter)] if extra else []),
         )
         self.cache = SecretCache(FakeProvider({}), {})
         self.http = HttpClient(
@@ -530,3 +533,168 @@ def test_retention_and_day_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
     finally:
         monkeypatch.undo()
         systime.tzset()
+
+
+def _compact(when: datetime) -> str:
+    return when.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+
+
+async def test_active_keys_follow_source_and_local_states(
+    store: StateStore, tmp_path: Path
+) -> None:
+    """@spec HLTH-32: active_keys() holds the key of every source_down, disk_warning and
+    archive_unavailable notice while its state holds, and drops it once the state is ok."""
+    archive, disk = FakeArchive(), FakeDisk()
+    h = Harness(store, tmp_path, archive=archive, disk=disk)
+    await h.health.load()
+    h.upstream.routes["/works/probe"] = reply({"error": "busy"}, 503)
+    await h.health.run_probe("fake", force=True)
+    h.upstream.routes["/works/probe"] = reply({"items": [{"name": "renamed"}]})
+    await h.health.run_probe("fake", force=True)
+    gib = 1024**3
+    archive.value = "unavailable"
+    disk.sample = DiskSample(cache_bytes=gib, free_cache_vol=2 * gib, free_archive_vol=None)
+    await h.health.probe_local_targets()
+    kinds = {"source_down", "disk_warning", "archive_unavailable"}
+    emitted = {e.dedupe_key for e in h.events if e.kind in kinds}
+    assert len(emitted) == 3
+    assert emitted <= await h.health.active_keys()
+    # Disabled after a restart, before its next evaluation: the stored down row raises nothing.
+    off = Harness(store, tmp_path, spec=dataclasses.replace(FAKE_SPEC, enabled_by_default=False))
+    assert not any(k.startswith("source_down:") for k in await off.health.active_keys())
+
+    await h.health.apply_probe("fake", ProbeResult(ok=True, latency_ms=3, shape_ok=True))
+    archive.value = "ok"
+    disk.sample = DiskSample(cache_bytes=gib, free_cache_vol=100 * gib, free_archive_vol=None)
+    await h.health.probe_local_targets()
+    assert not emitted & await h.health.active_keys()
+
+
+async def test_active_keys_keep_the_disk_warning_from_degraded_to_down(
+    store: StateStore, tmp_path: Path
+) -> None:
+    """@spec HLTH-32: a disk that goes from degraded to down stays in one warning episode:
+    no second notice, the first notice stays active until the disk is ok, and a later
+    episode gets a new key."""
+    disk = FakeDisk()
+    h = Harness(store, tmp_path, disk=disk)
+    await h.health.load()
+    gib = 1024**3
+    disk.sample = DiskSample(cache_bytes=gib, free_cache_vol=10 * gib, free_archive_vol=None)
+    assert (await h.health.probe_local_targets())["local_disk"].state == "degraded"
+    [first] = [e.dedupe_key for e in h.events if e.kind == "disk_warning"]
+    assert first == f"disk_warning:{_compact(NOW)}"
+
+    h.clock.advance(900)
+    disk.sample = DiskSample(cache_bytes=gib, free_cache_vol=2 * gib, free_archive_vol=None)
+    assert (await h.health.probe_local_targets())["local_disk"].state == "down"
+    assert [e.dedupe_key for e in h.events if e.kind == "disk_warning"] == [first]
+    assert first in await h.health.active_keys()
+
+    h.clock.advance(900)
+    disk.sample = DiskSample(cache_bytes=gib, free_cache_vol=10 * gib, free_archive_vol=None)
+    assert (await h.health.probe_local_targets())["local_disk"].state == "degraded"
+    assert first in await h.health.active_keys()
+
+    h.clock.advance(900)
+    disk.sample = DiskSample(cache_bytes=gib, free_cache_vol=100 * gib, free_archive_vol=None)
+    assert (await h.health.probe_local_targets())["local_disk"].state == "ok"
+    assert not any(k.startswith("disk_warning:") for k in await h.health.active_keys())
+
+    h.clock.advance(900)
+    disk.sample = DiskSample(cache_bytes=gib, free_cache_vol=2 * gib, free_archive_vol=None)
+    await h.health.probe_local_targets()
+    keys = [e.dedupe_key for e in h.events if e.kind == "disk_warning"]
+    assert len(keys) == 2 and keys[1] != first and keys[1] in await h.health.active_keys()
+
+
+async def test_active_keys_deprecated_milestones(store: StateStore, tmp_path: Path) -> None:
+    """@spec HLTH-32: a deprecated source's key follows the current milestone, also before
+    the next evaluation, and goes away when the source is no longer deprecated."""
+    spec = dataclasses.replace(FAKE_SPEC, shutdown_on=NOW.date() + timedelta(days=20))
+    h = Harness(store, tmp_path, spec=spec)
+    await h.health.load()
+    await h.health.evaluate("fake")
+    [event] = [e for e in h.events if e.kind == "source_deprecated"]
+    assert event.dedupe_key == f"source_deprecated:fake:{spec.shutdown_on}:30"
+    assert event.dedupe_key in await h.health.active_keys()
+
+    h.clock.advance(15 * 86_400)
+    keys = await h.health.active_keys()
+    assert f"source_deprecated:fake:{spec.shutdown_on}:7" in keys
+    assert event.dedupe_key not in keys
+
+    row = await store.source_health_get("fake")
+    assert row is not None
+    await store.source_health_put(row.model_copy(update={"state": "ok"}))
+    assert not any(k.startswith("source_deprecated:") for k in await h.health.active_keys())
+
+
+async def test_active_keys_from_credential_rows(store: StateStore, tmp_path: Path) -> None:
+    """@spec HLTH-32: credential notices (invalid, expiring, quota low, Keychain locked)
+    are active while the credential row holds the state; a quota key needs the source's
+    own quota to be low. A row of a credential that no enabled source uses gives no key,
+    as the emitters raise nothing for it."""
+    auth = AuthSpec(
+        secrets=("FAKE_API_KEY", "INVALID_KEY", "EXPIRING_KEY", "LOCKED_KEY", "OK_KEY"),
+        required=False,
+        placement="header",
+        param="x-api-key",
+        origins=("https://api.fake-source.org",),
+        signup_url="",
+    )
+    h = Harness(store, tmp_path, spec=dataclasses.replace(FAKE_SPEC, auth=auth))
+    assert h.credentials.sources_for("FAKE_API_KEY") == ["fake"]
+    c = _compact(NOW)
+    expiry = NOW + timedelta(days=5)
+
+    async def put(name: str, state: str, **extra: Any) -> None:
+        await store.credential_put(
+            CredentialRow(
+                name=name,
+                service=f"research-mcp/{name}",
+                required_by="[]",
+                state=state,
+                updated_at=NOW,
+                **extra,
+            )
+        )
+
+    async def quota(remaining: str) -> None:
+        await store.source_health_put(
+            SourceHealthRow(source="fake", state="ok", updated_at=NOW, quota_remaining=remaining)
+        )
+
+    await put("INVALID_KEY", "invalid")
+    await put("EXPIRING_KEY", "expiring_soon", expires_at=expiry)
+    await put("LOCKED_KEY", "keychain_locked")
+    await put("OK_KEY", "ok")
+    await put("FAKE_API_KEY", "quota_low")
+    await put("STALE_KEY", "invalid")  # no source uses it any more
+    await quota("5/100")
+    held = {
+        f"credential_invalid:INVALID_KEY:{c}",
+        f"credential_expiring:EXPIRING_KEY:{expiry.date().isoformat()}:7",
+        f"keychain_locked:{c}",
+    }
+    assert await h.health.active_keys() == held | {f"quota_low:fake:{c}"}
+
+    await quota("90/100")
+    assert await h.health.active_keys() == held
+
+    # A disabled source sharing a credential with an enabled one gets no quota key.
+    shared = dataclasses.replace(FAKE_SPEC, id="fake_off", auth=auth, enabled_by_default=False)
+    mixed = Harness(store, tmp_path, spec=dataclasses.replace(FAKE_SPEC, auth=auth), extra=shared)
+    assert mixed.credentials.sources_for("FAKE_API_KEY") == ["fake", "fake_off"]
+    await store.source_health_put(
+        SourceHealthRow(source="fake_off", state="ok", updated_at=NOW, quota_remaining="5/100")
+    )
+    assert await mixed.health.active_keys() == held
+
+    off = dataclasses.replace(FAKE_SPEC, auth=auth, enabled_by_default=False)
+    disabled = Harness(store, tmp_path, spec=off)
+    assert await disabled.health.active_keys() == {f"keychain_locked:{c}"}
+
+    for name in ("INVALID_KEY", "EXPIRING_KEY", "LOCKED_KEY", "FAKE_API_KEY"):
+        await put(name, "ok")
+    assert await h.health.active_keys() == set()
