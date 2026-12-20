@@ -595,6 +595,8 @@ class HealthService:
         registered = self._registry.get(row.source)
         if row.source.startswith("local_") or registered is None:
             return None  # source events are only sent for registered sources
+        if not self._registry.view(row.source)[0].enabled:
+            return None  # a disabled source raises nothing, even before its next evaluation
         if row.state == "down":
             return f"source_down:{row.source}:{since}"
         if row.state != "deprecated":

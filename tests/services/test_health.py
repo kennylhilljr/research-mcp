@@ -559,6 +559,9 @@ async def test_active_keys_follow_source_and_local_states(
     emitted = {e.dedupe_key for e in h.events if e.kind in kinds}
     assert len(emitted) == 3
     assert emitted <= await h.health.active_keys()
+    # Disabled after a restart, before its next evaluation: the stored down row raises nothing.
+    off = Harness(store, tmp_path, spec=dataclasses.replace(FAKE_SPEC, enabled_by_default=False))
+    assert not any(k.startswith("source_down:") for k in await off.health.active_keys())
 
     await h.health.apply_probe("fake", ProbeResult(ok=True, latency_ms=3, shape_ok=True))
     archive.value = "ok"
