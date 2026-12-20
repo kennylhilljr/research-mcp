@@ -88,6 +88,7 @@ def test_defaults(tmp_path: Path) -> None:
             "fuzzy_merge": True,
             "record_searches": True,
         },
+        "cite": {"doi_negotiation": True},
         "logging": {"debug": False},
         "cache": {
             "retention_days": 120,
@@ -175,6 +176,20 @@ base_url = "https://repository.invalid"
     assert settings.federation.default_groups == ["reference"]
 
 
+def test_cite_doi_negotiation_from_toml_and_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """@spec PLAT-8: cite.doi_negotiation is a settings key that TOML and env override."""
+    assert Settings().cite.doi_negotiation is True
+    write_config(tmp_path, "[cite]\ndoi_negotiation = false\n")
+    assert Settings().cite.doi_negotiation is False
+    monkeypatch.setenv("RESEARCH_MCP_CITE__DOI_NEGOTIATION", "true")
+    assert Settings().cite.doi_negotiation is True
+    write_config(tmp_path, "[cite]\nunknown = 1\n")
+    with pytest.raises(ValidationError, match="cite.unknown"):
+        Settings()
+
+
 def test_typed_web_source_defaults() -> None:
     """@spec PLAT-8: Typed SourceSettings input gets the same web defaults as a table."""
     typed = Settings(
@@ -201,6 +216,7 @@ def test_typed_web_source_defaults() -> None:
         ("CACHE__REVIEW_TIME_LOCAL", "25:00", "cache.review_time_local"),
         ("LIMITS__RESPONSE_BYTES", "0", "limits.response_bytes"),
         ("WEB__STRATEGY", "random", "web.strategy"),
+        ("CITE__DOI_NEGOTIATION", "maybe", "cite.doi_negotiation"),
         ("ARCHIVE__TARGET", "relative/path", "archive.target"),
         ("SITE_SETS", '{"Bad-Name": []}', "site_sets"),
     ],
