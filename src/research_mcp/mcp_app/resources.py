@@ -1,7 +1,7 @@
 """MCP resources: ``research://sources`` (M0, LLD-search-v2 2.3) and ``research://status``
 (M1, LLD-health-v3 2.2)."""
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pydantic import TypeAdapter
 
@@ -9,14 +9,17 @@ from research_mcp.mcp_app.server import Services
 from research_mcp.sources.registry import SourceView
 
 if TYPE_CHECKING:
-    from mcp.server.fastmcp import FastMCP
+    from mcp.server.mcpserver import MCPServer
 
 
-def register(mcp: "FastMCP", services: Services) -> None:
+def register(mcp: "MCPServer[Any]", services: Services) -> None:
     # @spec SRC-8
     @mcp.resource("research://sources", mime_type="application/json")
-    def sources() -> str:
-        """Every source with its state and, when it cannot run, the exact fix."""
+    async def sources() -> str:
+        """Every source with its state and, when it cannot run, the exact fix.
+
+        Async so it runs on the event loop: mcp 2.x runs a sync handler on a worker
+        thread, and the registry is not shared across threads."""
         views = services.registry.view()
         return TypeAdapter(list[SourceView]).dump_json(views).decode()
 

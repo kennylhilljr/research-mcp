@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any, cast
 
 from mcp import types
-from pydantic import AnyUrl
 
 from research_mcp.core.ids import Identifier
 from research_mcp.core.models import (
@@ -167,26 +166,26 @@ async def test_list_sources_and_resource_list_every_source_with_state_and_fix(
 
     async with contract.connect(services) as session:
         result = await session.call("list_sources", {})
-        assert not result.isError
-        assert result.structuredContent is not None
-        check(result.structuredContent["data"])
-        assert result.structuredContent["source_status"] == []
+        assert not result.is_error
+        assert result.structured_content is not None
+        check(result.structured_content["data"])
+        assert result.structured_content["source_status"] == []
 
         resources = await session.client.list_resources()
         assert "research://sources" in [str(r.uri) for r in resources.resources]
-        read = await session.client.read_resource(AnyUrl("research://sources"))
+        read = await session.client.read_resource("research://sources")
         assert len(read.contents) == 1
         content = read.contents[0]
         assert isinstance(content, types.TextResourceContents)
-        assert content.mimeType == "application/json"
+        assert content.mime_type == "application/json"
         check(json.loads(content.text))
 
         by_group = await session.call("list_sources", {"group": "preprints"})
-        assert by_group.structuredContent is not None
-        assert [v["id"] for v in by_group.structuredContent["data"]] == ["mailto"]
+        assert by_group.structured_content is not None
+        assert [v["id"] for v in by_group.structured_content["data"]] == ["mailto"]
         by_state = await session.call("list_sources", {"state": "unconfigured"})
-        assert by_state.structuredContent is not None
-        assert sorted(v["id"] for v in by_state.structuredContent["data"]) == ["keyed", "mailto"]
+        assert by_state.structured_content is not None
+        assert sorted(v["id"] for v in by_state.structured_content["data"]) == ["keyed", "mailto"]
     assert contract.calls == []
 
 
@@ -206,9 +205,9 @@ async def test_compact_and_full_fit_budget(contract: Any) -> None:
     services = contract.services(limits={"response_bytes": limit})
     async with contract.connect(services) as session:
         compact = await session.call("search", {"query": "q"})
-        assert not compact.isError
-        assert compact.structuredContent is not None
-        works = compact.structuredContent["data"]
+        assert not compact.is_error
+        assert compact.structured_content is not None
+        works = compact.structured_content["data"]
         assert len(works) == 20
         for work in works:
             assert len(work["authors"]) == 3
@@ -218,18 +217,18 @@ async def test_compact_and_full_fit_budget(contract: Any) -> None:
             assert len(work["abstract"]["content"]) < len(long_abstract.strip())
             assert work["abstract"]["content"].startswith("word word")
             assert set(work) >= {"title", "year", "venue", "ids", "oa"}
-        assert compact.structuredContent["truncated"] is False
+        assert compact.structured_content["truncated"] is False
 
         full = await session.call("search", {"query": "q", "detail": "full"})
-        assert not full.isError
-        assert full.structuredContent is not None
-        assert full.structuredContent["truncated"] is True
-        size = len(json.dumps(full.structuredContent, separators=(",", ":")).encode())
+        assert not full.is_error
+        assert full.structured_content is not None
+        assert full.structured_content["truncated"] is True
+        size = len(json.dumps(full.structured_content, separators=(",", ":")).encode())
         assert size <= limit
-        first = full.structuredContent["data"][0]
+        first = full.structured_content["data"][0]
         assert len(first["authors"]) == 7
         assert first["abstract"] == {"untrusted": True, "source": "aa", "content": long_abstract}
-        assert [s["source"] for s in full.structuredContent["source_status"]] == ["aa"]
+        assert [s["source"] for s in full.structured_content["source_status"]] == ["aa"]
 
 
 async def test_get_work_id_forms(contract: Any) -> None:
@@ -254,14 +253,14 @@ async def test_get_work_id_forms(contract: Any) -> None:
         for form, ident in forms.items():
             asked.clear()
             result = await session.call("get_work", {"id": form})
-            assert not result.isError, form
-            assert result.structuredContent is not None
+            assert not result.is_error, form
+            assert result.structured_content is not None
             assert asked == [ident], form
-            assert result.structuredContent["data"]["found_in"] == ["aa"]
-            assert [s["state"] for s in result.structuredContent["source_status"]] == ["ok"]
+            assert result.structured_content["data"]["found_in"] == ["aa"]
+            assert [s["state"] for s in result.structured_content["source_status"]] == ["ok"]
 
         bad = await session.call("get_work", {"id": "not an identifier"})
-        assert bad.isError
+        assert bad.is_error
         assert contract.body(bad)["code"] == "invalid_argument"
 
 
@@ -276,15 +275,15 @@ async def test_search_applies_filters_and_reports_unsupported(contract: Any) -> 
     )
     async with contract.connect(contract.services()) as session:
         result = await session.call("search", {"query": "q", "year_from": 2020})
-        assert not result.isError
-        assert result.structuredContent is not None
-        assert [w["ids"][0]["value"] for w in result.structuredContent["data"]] == ["10.1/new"]
-        assert result.structuredContent["warnings"] == []
+        assert not result.is_error
+        assert result.structured_content is not None
+        assert [w["ids"][0]["value"] for w in result.structured_content["data"]] == ["10.1/new"]
+        assert result.structured_content["warnings"] == []
 
         warned = await session.call("search", {"query": "q", "provider": "x"})
-        assert warned.structuredContent is not None
-        assert warned.structuredContent["warnings"] == ["filter_not_applied:provider"]
-        assert len(warned.structuredContent["data"]) == 2
+        assert warned.structured_content is not None
+        assert warned.structured_content["warnings"] == ["filter_not_applied:provider"]
+        assert len(warned.structured_content["data"]) == 2
 
 
 async def test_injected_title_and_abstract_only_inside_untrusted(contract: Any) -> None:
@@ -309,11 +308,11 @@ async def test_injected_title_and_abstract_only_inside_untrusted(contract: Any) 
     async with contract.connect() as session:
         for arguments in ({}, {"detail": "full"}):
             result = await session.call("search", {"query": "q", **arguments})
-            assert not result.isError
-            assert result.structuredContent is not None
-            assert untrusted_only(result.structuredContent, "preprints_x") == 2
+            assert not result.is_error
+            assert result.structured_content is not None
+            assert untrusted_only(result.structured_content, "preprints_x") == 2
             assert untrusted_only(contract.body(result), "preprints_x") == 2
-            work = result.structuredContent["data"][0]
+            work = result.structured_content["data"][0]
             assert work["title"] == {
                 "untrusted": True,
                 "source": "preprints_x",
@@ -321,9 +320,9 @@ async def test_injected_title_and_abstract_only_inside_untrusted(contract: Any) 
             }
             assert work["abstract"]["untrusted"] is True
         found = await session.call("get_work", {"id": "doi:10.1234/evil"})
-        assert not found.isError
-        assert found.structuredContent is not None
-        assert untrusted_only(found.structuredContent, "preprints_x") == 2
+        assert not found.is_error
+        assert found.structured_content is not None
+        assert untrusted_only(found.structured_content, "preprints_x") == 2
         assert untrusted_only(contract.body(found), "preprints_x") == 2
 
 
@@ -357,11 +356,11 @@ async def test_web_snippet_is_untrusted(contract: Any) -> None:
     async with contract.connect(services) as session:
         for arguments in ({}, {"detail": "full"}):
             result = await session.call("search", {"query": "q", "groups": ["web"], **arguments})
-            assert not result.isError
-            assert result.structuredContent is not None
-            assert [s["state"] for s in result.structuredContent["source_status"]] == ["ok"]
-            assert untrusted_only(result.structuredContent, "web_alpha") == 1
-            work = result.structuredContent["data"][0]
+            assert not result.is_error
+            assert result.structured_content is not None
+            assert [s["state"] for s in result.structured_content["source_status"]] == ["ok"]
+            assert untrusted_only(result.structured_content, "web_alpha") == 1
+            work = result.structured_content["data"][0]
             assert work["abstract"] == {
                 "untrusted": True,
                 "source": "web_alpha",
@@ -379,8 +378,8 @@ async def test_citations_merges_links_with_untrusted_titles(contract: Any) -> No
     title reaches the client only inside an untrusted object."""
     async with contract.connect(m1_services(contract)) as session:
         result = await session.call("citations", {"id": "10.1234/a"})
-    assert not result.isError
-    structured = result.structuredContent
+    assert not result.is_error
+    structured = result.structured_content
     assert structured is not None
     links = structured["data"]
     assert sorted(link["direction"] for link in links) == ["cited", "citing"]
@@ -398,12 +397,12 @@ async def test_authors_by_query_and_orcid(contract: Any) -> None:
         assert contract.calls
         contract.calls.clear()
         neither = await session.call("authors", {"limit": 5})
-    assert found.structuredContent is not None
-    (author,) = found.structuredContent["data"]
+    assert found.structured_content is not None
+    (author,) = found.structured_content["data"]
     assert (author["name"], author["orcid"]) == ("Josiah Carberry", ORCID)
     assert author["found_in"] == ["openalex"]
-    assert [s["state"] for s in found.structuredContent["source_status"]] == ["ok"]
-    assert neither.isError and contract.body(neither)["code"] == "invalid_argument"
+    assert [s["state"] for s in found.structured_content["source_status"]] == ["ok"]
+    assert neither.is_error and contract.body(neither)["code"] == "invalid_argument"
     assert contract.calls == []
 
 
@@ -412,14 +411,14 @@ async def test_cite_formats_and_reports_missing(contract: Any) -> None:
     async with contract.connect(m1_services(contract)) as session:
         bibtex = await session.call("cite", {"ids": ["10.1234/a"]})
         csl = await session.call("cite", {"ids": ["10.1234/a"], "format": "csl-json"})
-    assert bibtex.structuredContent is not None
-    data = bibtex.structuredContent["data"]
+    assert bibtex.structured_content is not None
+    data = bibtex.structured_content["data"]
     (item,) = data["items"]
     assert item["source"] == "csl_snapshot"
     assert item["text"].startswith("@") and "10.1234/a" in item["text"]
     assert data["missing"] == []
-    assert csl.structuredContent is not None
-    (snapshot,) = csl.structuredContent["data"]["items"]
+    assert csl.structured_content is not None
+    (snapshot,) = csl.structured_content["data"]["items"]
     assert json.loads(snapshot["text"])["DOI"].lower() == "10.1234/a"
 
 
@@ -429,13 +428,13 @@ async def test_check_integrity_reports_retraction(contract: Any) -> None:
     ids = ["10.1234/a", "10.1234/retracted"]
     async with contract.connect(m1_services(contract)) as session:
         result = await session.call("check_integrity", {"ids": ids})
-    assert result.structuredContent is not None
-    findings = {f["id"]: f for f in result.structuredContent["data"]["findings"]}
+    assert result.structured_content is not None
+    findings = {f["id"]: f for f in result.structured_content["data"]["findings"]}
     assert findings["10.1234/a"]["status"] == "ok"
     retracted = findings["10.1234/retracted"]
     assert retracted["status"] == "retracted"
     assert sorted(n["source"] for n in retracted["notices"]) == ["crossref_updates", "openalex"]
-    states = {s["source"]: s["state"] for s in result.structuredContent["source_status"]}
+    states = {s["source"]: s["state"] for s in result.structured_content["source_status"]}
     assert states == {"crossref_updates": "ok", "openalex": "ok"}
 
 
@@ -446,7 +445,7 @@ async def test_m1_tool_without_its_service_is_unconfigured(contract: Any) -> Non
         listed = await session.client.list_tools()
         result = await session.call("cite", {"ids": ["10.1234/a"]})
     assert {"citations", "authors", "cite", "check_integrity"} <= {t.name for t in listed.tools}
-    assert result.isError
+    assert result.is_error
     assert contract.body(result)["code"] == "unconfigured"
 
 

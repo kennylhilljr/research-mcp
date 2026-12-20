@@ -14,7 +14,7 @@ import httpx
 import pytest
 from mcp import types
 from mcp.client.session import ClientSession
-from mcp.shared.exceptions import McpError
+from mcp.shared.exceptions import MCPError
 from mcp.shared.memory import create_client_server_memory_streams
 from mcp.shared.message import SessionMessage
 from starlette.applications import Starlette
@@ -143,11 +143,11 @@ async def test_full_mcp_session_through_shim(tmp_path: Path) -> None:
         shim = make_shim(settings, daemon, launchctl, FakeSleeper(FakeClock(NOW)))
         async with shim_session(shim) as client:
             init = await client.initialize()
-            assert init.serverInfo.name == "research-mcp"
+            assert init.server_info.name == "research-mcp"
             tools = await client.list_tools()
             assert {"search", "get_work", "list_sources"} <= {tool.name for tool in tools.tools}
             found = await client.call_tool("search", {"query": "fake"})
-            assert not found.isError
+            assert not found.is_error
             body = result_text(found)
             assert [work["title"]["content"] for work in body["data"]] == ["A fake work"]
             assert [status["state"] for status in body["source_status"]] == ["ok"]
@@ -179,17 +179,17 @@ async def test_down_daemon_starts_via_launchctl_then_one_error(tmp_path: Path) -
     ):
         tasks.start_soon(shim.relay, shim_streams[0], shim_streams[1])
         read, write = client_streams
-        await write.send(SessionMessage(types.JSONRPCMessage(request)))
+        await write.send(SessionMessage(request))
         with anyio.fail_after(5):
             reply = await read.receive()
-        await write.send(SessionMessage(types.JSONRPCMessage(note)))  # no reply for a note
+        await write.send(SessionMessage(note))  # no reply for a note
         with anyio.move_on_after(0.2):
             extra = await read.receive()
             pytest.fail(f"a second message came back: {extra}")
         tasks.cancel_scope.cancel()
 
     assert isinstance(reply, SessionMessage)
-    error = reply.message.root
+    error = reply.message
     assert isinstance(error, types.JSONRPCError) and error.id == 7
     assert error.error.message == UNREACHABLE_MESSAGE
     assert error.error.data == {"code": "internal", "retryable": True}
@@ -259,7 +259,7 @@ async def test_stateless_restart_and_initialize_replay(tmp_path: Path) -> None:
         before = len(daemon.requests)
         daemon.session_errors = 1
         found = await client.call_tool("search", {"query": "fake"})
-        assert not found.isError
+        assert not found.is_error
         assert daemon.methods()[before:] == [
             "tools/call",
             "initialize",
@@ -270,7 +270,7 @@ async def test_stateless_restart_and_initialize_replay(tmp_path: Path) -> None:
         # A second session error on the same request is not replayed again.
         before = len(daemon.requests)
         daemon.session_errors = 2
-        with pytest.raises(McpError):
+        with pytest.raises(MCPError):
             await client.list_tools()
         assert daemon.methods()[before:] == [
             "tools/list",

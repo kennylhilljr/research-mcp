@@ -200,12 +200,12 @@ async def test_serpapi_key_echoed_by_the_upstream_is_redacted_in_tool_results(
     echoed["organic_results"][0]["snippet"] = f"api_key={KEY}"
     harness.respond = reply(200, echoed)
     result = await search("single sign on")
-    assert result.isError is not True
+    assert result.is_error is not True
     assert "Leaked" in result.model_dump_json(), "the echoed title must reach the result"
 
     harness.respond = reply(401, {"error": f"Invalid API key {KEY}"})
     failed = await search("single sign on")
-    assert failed.isError is True
+    assert failed.is_error is True
 
     text = result.model_dump_json() + failed.model_dump_json()
     for form in forms(KEY):

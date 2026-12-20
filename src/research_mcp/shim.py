@@ -107,7 +107,7 @@ def _error(
 ) -> types.JSONRPCMessage:
     data = {"code": code, "retryable": retryable}
     error = types.ErrorData(code=types.INTERNAL_ERROR, message=message, data=data)
-    return types.JSONRPCMessage(types.JSONRPCError(jsonrpc="2.0", id=request_id, error=error))
+    return types.JSONRPCError(jsonrpc="2.0", id=request_id, error=error)
 
 
 class Shim:
@@ -156,14 +156,13 @@ class Shim:
     # @spec PLAT-72, PLAT-77
     async def handle(self, message: types.JSONRPCMessage) -> types.JSONRPCMessage | None:
         """Relay one message; return the reply for a request, ``None`` for anything else."""
-        root = message.root
         payload = message.model_dump(by_alias=True, mode="json", exclude_none=True)
-        method = getattr(root, "method", None)
+        method = getattr(message, "method", None)
         if method == "initialize":
             self._initialize = payload
         elif method == "notifications/initialized":
             self._initialized = payload
-        if not isinstance(root, types.JSONRPCRequest):
+        if not isinstance(message, types.JSONRPCRequest):
             # Notifications and responses get no reply, so a failure to deliver is dropped.
             try:
                 await self._send(payload, start=False)
@@ -173,13 +172,13 @@ class Shim:
         try:
             response = await self._post(payload, replay=method != "initialize")
         except _Unreachable:
-            return _error(root.id, UNREACHABLE_MESSAGE, "internal", True)
+            return _error(message.id, UNREACHABLE_MESSAGE, "internal", True)
         except _AuthRefused:
-            return _error(root.id, AUTH_FAILED_MESSAGE, "auth_failed", False)
+            return _error(message.id, AUTH_FAILED_MESSAGE, "auth_failed", False)
         try:
-            return types.JSONRPCMessage.model_validate_json(response.content)
+            return types.jsonrpc_message_adapter.validate_json(response.content)
         except ValidationError:
-            return _error(root.id, BAD_REPLY_MESSAGE, "internal", True)
+            return _error(message.id, BAD_REPLY_MESSAGE, "internal", True)
 
     async def _post(self, payload: dict[str, Any], *, replay: bool) -> httpx.Response:
         response = await self._send(payload, start=True)

@@ -119,11 +119,11 @@ async def test_search_structured_content(contract: Any) -> None:
     contract.add(contract.spec("bb"), contract.page(contract.record("bb", "10.1/a")))
     async with contract.connect() as session:
         listed = await session.client.list_tools()
-        schemas = {tool.name: tool.outputSchema for tool in listed.tools}
+        schemas = {tool.name: tool.output_schema for tool in listed.tools}
         for detail in ("compact", "full"):
             result = await session.call("search", {"query": "q", "detail": detail})
-            assert not result.isError
-            structured = result.structuredContent
+            assert not result.is_error
+            structured = result.structured_content
             assert structured is not None
             assert set(structured) == ENVELOPE
             jsonschema.validate(structured, schemas["search"])
@@ -158,10 +158,10 @@ async def test_m1_tools_structured_content(
     that matches each tool's output schema, with the text content carrying the same JSON."""
     async with contract.connect(m1_services(contract)) as session:
         listed = await session.client.list_tools()
-        schemas = {t.name: t.outputSchema for t in listed.tools}
+        schemas = {t.name: t.output_schema for t in listed.tools}
         result = await session.call(tool, arguments)
-    assert not result.isError, contract.body(result)
-    structured = result.structuredContent
+    assert not result.is_error, contract.body(result)
+    structured = result.structured_content
     assert structured is not None
     assert set(structured) == ENVELOPE
     assert schemas[tool] is not None and set(schemas[tool]["properties"]) == ENVELOPE
@@ -247,7 +247,7 @@ async def test_bad_arguments_rejected_before_source_call(
     contract.add(contract.spec("aa"), contract.page(contract.record("aa", "10.1/a")))
     async with contract.connect(m1_services(contract)) as session:
         result = await session.call(tool, arguments)
-    assert result.isError
+    assert result.is_error
     error = contract.body(result)
     assert set(error) == ERROR_FIELDS
     assert error["code"] == "invalid_argument"
@@ -264,21 +264,22 @@ async def test_every_tool_declares_annotations(contract: Any) -> None:
     for tool in tools.values():
         hints = tool.annotations
         assert hints is not None, tool.name
+        wire = hints.model_dump(by_alias=True)
         for hint in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
-            assert isinstance(getattr(hints, hint), bool), (tool.name, hint)
-        assert hints.readOnlyHint is True
-        assert hints.destructiveHint is False
-    assert tools["search"].annotations and tools["search"].annotations.openWorldHint is True
-    assert tools["get_work"].annotations and tools["get_work"].annotations.openWorldHint is True
+            assert isinstance(wire.get(hint), bool), (tool.name, hint)
+        assert hints.read_only_hint is True
+        assert hints.destructive_hint is False
+    assert tools["search"].annotations and tools["search"].annotations.open_world_hint is True
+    assert tools["get_work"].annotations and tools["get_work"].annotations.open_world_hint is True
     listing = tools["list_sources"].annotations
-    assert listing is not None and listing.openWorldHint is False
+    assert listing is not None and listing.open_world_hint is False
     for name in M1_TOOLS:  # LLD-search-v4 2.1: RO, OW
         hints = tools[name].annotations
-        assert hints is not None and hints.openWorldHint is True, name
-        assert hints.idempotentHint is True, name
+        assert hints is not None and hints.open_world_hint is True, name
+        assert hints.idempotent_hint is True, name
     ops = tools["ops_status"].annotations
-    assert ops is not None and ops.openWorldHint is False and ops.idempotentHint is True
-    assert tools["ops_status"].inputSchema.get("properties", {}) == {}
+    assert ops is not None and ops.open_world_hint is False and ops.idempotent_hint is True
+    assert tools["ops_status"].input_schema.get("properties", {}) == {}
 
 
 async def test_instructions_state_untrusted_and_owner_decision_rules(contract: Any) -> None:
@@ -313,8 +314,8 @@ async def test_internal_error_has_no_exception_text(
     caplog.set_level(logging.INFO, logger="research_mcp")
     async with contract.connect(services) as session:
         result = await session.call("get_work", {"id": "10.1/a"})
-    assert result.isError
-    assert result.structuredContent is None
+    assert result.is_error
+    assert result.structured_content is None
     error = contract.body(result)
     assert set(error) == ERROR_FIELDS
     assert error["code"] == "internal"
@@ -360,11 +361,11 @@ async def test_successful_result_strings_are_redacted(contract: Any) -> None:
     contract.add(contract.spec("aa"), contract.page(echoed))
     async with contract.connect() as session:
         result = await session.call("search", {"query": "q"})
-    assert not result.isError
-    assert SECRET not in json.dumps(result.structuredContent)
+    assert not result.is_error
+    assert SECRET not in json.dumps(result.structured_content)
     assert SECRET not in result.content[0].model_dump_json()
-    assert result.structuredContent is not None
-    title = result.structuredContent["data"][0]["title"]
+    assert result.structured_content is not None
+    title = result.structured_content["data"][0]["title"]
     assert title["untrusted"] is True and title["content"].startswith("Leaked ")
 
 
@@ -394,16 +395,16 @@ async def test_result_never_exceeds_response_bytes(contract: Any) -> None:
     async with contract.connect(services) as session:
         for tool, arguments in calls:
             result = await session.call(tool, arguments)
-            assert not result.isError, tool
-            assert result.structuredContent is not None
-            assert size(result.structuredContent) <= limit, tool
+            assert not result.is_error, tool
+            assert result.structured_content is not None
+            assert size(result.structured_content) <= limit, tool
             assert len(result.content[0].model_dump()["text"].encode()) <= limit, tool
-            assert result.structuredContent["truncated"] is True, tool
+            assert result.structured_content["truncated"] is True, tool
 
     tiny = contract.services(limits={"response_bytes": 64})
     async with contract.connect(tiny) as session:
         result = await session.call("search", {"query": "q"})
-    assert result.isError
+    assert result.is_error
     assert contract.body(result)["code"] == "too_large"
 
 
