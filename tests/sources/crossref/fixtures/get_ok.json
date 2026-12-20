@@ -16,7 +16,8 @@
     "container-title": ["Journal of Examples"],
     "issued": { "date-parts": [[2020, 5, 1]] },
     "abstract": "<jats:p>An example abstract.</jats:p>",
-    "update-to": [
+    "update-to": null,
+    "updated-by": [
       {
         "DOI": "10.1037/0003-066X.59.1.30",
         "type": "correction",
