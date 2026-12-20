@@ -276,9 +276,10 @@ class CredentialService:
     def sources_for(self, name: str) -> list[str]:
         return [s.spec.id for s in self._users.get(name, [])]
 
-    def notifies(self, name: str) -> bool:
-        """Whether an enabled source uses ``name``; only then does it raise events."""
-        return bool(self._enabled_users(name))
+    def enabled_sources_for(self, name: str) -> list[str]:
+        """The enabled sources that use ``name``; a credential raises events only for
+        these (7, feature flags)."""
+        return [s.spec.id for s in self._enabled_users(name)]
 
     def row(self, name: str) -> CredentialRow | None:
         return self._rows.get(name)
@@ -460,7 +461,7 @@ class CredentialService:
 
     async def _events(self, row: CredentialRow, view: CredentialStateView, changed: bool) -> None:
         name = row.name
-        if not self.notifies(name):
+        if not self._enabled_users(name):
             return  # a credential no enabled source uses raises nothing (7, feature flags)
         since = _compact(row.updated_at)
         fix = self.fix_text(name)
@@ -496,7 +497,7 @@ class CredentialService:
                 )
             )
         elif view.state == "quota_low" and changed:
-            for source in self.sources_for(name):
+            for source in self.enabled_sources_for(name):
                 pct = quota_pct(self._quota.get(source))
                 if pct is None or pct >= QUOTA_LOW_PCT:
                     continue

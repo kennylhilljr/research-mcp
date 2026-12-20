@@ -116,6 +116,7 @@ class Harness:
         archive: FakeArchive | None = None,
         disk: FakeDisk | None = None,
         has_module: Callable[[str], bool] = lambda m: False,
+        extra: SourceSpec | None = None,
     ) -> None:
         self.clock = FakeClock(NOW)
         self.sleeper = FakeSleeper(self.clock)
@@ -136,7 +137,7 @@ class Harness:
             calls_today=lambda s: self.health.calls_today(s),
             clock=self.clock,
             modules=[],
-            extra_adapters=[(self.spec, FakeAdapter)],
+            extra_adapters=[(self.spec, FakeAdapter)] + ([(extra, FakeAdapter)] if extra else []),
         )
         self.cache = SecretCache(FakeProvider({}), {})
         self.http = HttpClient(
@@ -677,6 +678,15 @@ async def test_active_keys_from_credential_rows(store: StateStore, tmp_path: Pat
 
     await quota("90/100")
     assert await h.health.active_keys() == held
+
+    # A disabled source sharing a credential with an enabled one gets no quota key.
+    shared = dataclasses.replace(FAKE_SPEC, id="fake_off", auth=auth, enabled_by_default=False)
+    mixed = Harness(store, tmp_path, spec=dataclasses.replace(FAKE_SPEC, auth=auth), extra=shared)
+    assert mixed.credentials.sources_for("FAKE_API_KEY") == ["fake", "fake_off"]
+    await store.source_health_put(
+        SourceHealthRow(source="fake_off", state="ok", updated_at=NOW, quota_remaining="5/100")
+    )
+    assert await mixed.health.active_keys() == held
 
     off = dataclasses.replace(FAKE_SPEC, auth=auth, enabled_by_default=False)
     disabled = Harness(store, tmp_path, spec=off)

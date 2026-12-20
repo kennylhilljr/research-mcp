@@ -615,14 +615,15 @@ class HealthService:
             return []  # a stale row of a credential no source uses any more
         if row.state == "keychain_locked":
             return [f"keychain_locked:{since}"]
-        if not self._credentials.notifies(row.name):
+        users = self._credentials.enabled_sources_for(row.name)
+        if not users:
             return []  # the emitters raise nothing for it either
         if row.state == "invalid":
             return [f"credential_invalid:{row.name}:{since}"]
         if row.state == "quota_low":
             return [
                 f"quota_low:{source}:{since}"
-                for source in self._credentials.sources_for(row.name)
+                for source in users
                 if (pct := quota_pct(quotas.get(source))) is not None and pct < QUOTA_LOW_PCT
             ]
         if row.state == "expiring_soon":
