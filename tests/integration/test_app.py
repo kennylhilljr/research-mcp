@@ -164,6 +164,17 @@ async def test_lifespan_opens_and_closes_everything(tmp_path: Path) -> None:
     assert provider.argv  # the token was read through the provider, once at start
 
 
+@pytest.mark.parametrize("negotiate", [True, False])
+async def test_cite_service_follows_the_doi_negotiation_setting(
+    tmp_path: Path, negotiate: bool
+) -> None:
+    """@spec PLAT-8: build_app passes cite.doi_negotiation to CiteService (LLD-platform-v4 7.1)."""
+    settings = offline_settings(tmp_path, cite={"doi_negotiation": negotiate})
+    app, _ = make_app(settings)
+    async with running(app):
+        assert app.state.runtime.services.cite._negotiate_on is negotiate
+
+
 async def test_healthz_and_readyz(tmp_path: Path) -> None:
     """@spec PLAT-70: /healthz and /readyz answer without a credential; readyz checks parts."""
     settings = offline_settings(tmp_path)

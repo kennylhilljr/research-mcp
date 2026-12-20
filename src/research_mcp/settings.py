@@ -152,6 +152,11 @@ class FederationSettings(_Config):
     record_searches: bool = True
 
 
+class CiteSettings(_Config):
+    # LLD-platform-v4 7.1; off formats from the stored snapshot only (LLD-search-v5 5.9).
+    doi_negotiation: bool = True
+
+
 class LoggingSettings(_Config):
     debug: bool = False
 
@@ -303,6 +308,7 @@ class Settings(BaseSettings):
     contact: ContactSettings = Field(default_factory=ContactSettings)
     limits: LimitSettings = Field(default_factory=LimitSettings)
     federation: FederationSettings = Field(default_factory=FederationSettings)
+    cite: CiteSettings = Field(default_factory=CiteSettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
     cache: CacheSettings = Field(default_factory=CacheSettings)
     archive: ArchiveSettings = Field(default_factory=ArchiveSettings)

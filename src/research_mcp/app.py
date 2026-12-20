@@ -531,7 +531,13 @@ async def _start(
         works=works,
         redactor=runtime.redactor,
         citations=CitationsService(registry, settings, key),
-        cite=CiteService(store, http, works.get_work, deadline_s=settings.federation.deadline_s),
+        cite=CiteService(
+            store,
+            http,
+            works.get_work,
+            doi_negotiation=settings.cite.doi_negotiation,
+            deadline_s=settings.federation.deadline_s,
+        ),
         integrity=IntegrityService(registry, settings, clock, cache=store, works=works, jobs=jobs),
         status=StatusService(
             settings=settings,
