@@ -1,4 +1,4 @@
-"""The ``cite`` service and the ``doi_resolver`` helper spec (LLD-search-v4 5.9).
+"""The ``cite`` service and the ``doi_resolver`` helper spec (LLD-search-v5 5.9).
 
 Works come from a real ``cache.db`` built by the migrations. DOI content negotiation goes
 through the real registry and ``HttpClient`` over a mock transport, or through a scripted
@@ -29,6 +29,7 @@ from research_mcp.services.cite import (
     INSTALL_HINT,
     CiteService,
     _bibtex_keys,
+    agency_url,
     format_text,
     to_bibtex,
     to_ris,
@@ -121,10 +122,16 @@ async def store(tmp_path: Path) -> AsyncIterator[CacheStore]:
 
 
 class ScriptedHttp:
-    """An ``HttpPort`` whose ``get_text`` answers from a script and records each call."""
+    """An ``HttpPort`` whose ``get_text`` answers from a script and records each call; the
+    reply has the media type that was asked for, or ``content_type`` when given."""
 
-    def __init__(self, answer: Callable[[str, Mapping[str, str]], Awaitable[str]]) -> None:
+    def __init__(
+        self,
+        answer: Callable[[str, Mapping[str, str]], Awaitable[str]],
+        content_type: str | None = None,
+    ) -> None:
         self.answer = answer
+        self.content_type = content_type
         self.calls: list[tuple[str, str, dict[str, str]]] = []
 
     async def get_text(
@@ -132,7 +139,9 @@ class ScriptedHttp:
     ) -> TextResponse:
         self.calls.append((url, source, dict(headers or {})))
         text = await self.answer(url, headers or {})
-        return TextResponse(url=url, status=200, content_type="text/plain", text=text)
+        asked = (headers or {}).get("Accept", "text/plain")
+        content_type = self.content_type or f"{asked}; charset=utf-8"
+        return TextResponse(url=url, status=200, content_type=content_type, text=text)
 
     async def get_json(self, *args: Any, **kwargs: Any) -> JsonValue:
         raise AssertionError("cite only uses get_text")
@@ -143,6 +152,25 @@ class ScriptedHttp:
 
 async def refuse(url: str, headers: Mapping[str, str]) -> str:
     raise HttpError(ErrorCode.UPSTREAM_ERROR, status=500)
+
+
+def ra_reply(doi: str, agency: str) -> str:
+    """``doi.org``'s registration agency reply for ``doi``."""
+    return json.dumps([{"DOI": doi, "RA": agency}])
+
+
+def via_agency(
+    answer: Callable[[str, Mapping[str, str]], Awaitable[str]], agency: str = "Crossref"
+) -> Callable[[str, Mapping[str, str]], Awaitable[str]]:
+    """``answer`` for the agency's negotiation service, after ``doi.org`` names ``agency``."""
+
+    async def scripted(url: str, headers: Mapping[str, str]) -> str:
+        prefix = "https://doi.org/ra/"
+        if url.startswith(prefix):
+            return ra_reply(url.removeprefix(prefix), agency)
+        return await answer(url, headers)
+
+    return scripted
 
 
 class Resolver:
@@ -336,14 +364,15 @@ class NoCredentials:
 
 
 async def test_doi_negotiation_uses_doi_resolver(store: CacheStore) -> None:
-    """@spec SRCH-32: a work with a DOI is formatted by content negotiation at doi.org,
-    through the ``doi_resolver`` helper spec (host ``doi.org`` only, its own rate limit),
-    and the helper is never a listed or selectable source."""
+    """@spec SRCH-32: a work with a DOI is formatted by content negotiation at its
+    registration agency, named by doi.org, through the ``doi_resolver`` helper spec (hosts
+    ``doi.org``, ``api.crossref.org`` and ``api.datacite.org`` only, issue #78; its own rate
+    limit), and the helper is never a listed or selectable source."""
     assert doi_resolver.SPEC.id == "doi_resolver"
     assert Capability.SEARCH not in doi_resolver.SPEC.capabilities
     registry = registry_with_resolver()
     policy = registry.policy("doi_resolver")
-    assert policy.hosts == frozenset({"doi.org"})
+    assert policy.hosts == frozenset({"doi.org", "api.crossref.org", "api.datacite.org"})
     assert policy.rate == RateSpec(rps=2, burst=2, concurrency=2)
     assert [h.id for h in registry.helpers()] == ["doi_resolver"]
     assert registry.all() == [] and registry.view() == []
@@ -354,8 +383,15 @@ async def test_doi_negotiation_uses_doi_resolver(store: CacheStore) -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
+        path = request.url.path
+        if request.url.host == "doi.org" and path.startswith("/ra/"):
+            doi = path.removeprefix("/ra/")
+            agency = "DataCite" if doi.startswith("10.5555/") else "Crossref"
+            body = Body(ra_reply(doi, agency).encode())
+            return httpx.Response(200, headers={"content-type": "application/json"}, stream=body)
         body = Body(f" {bibtex}\n".encode())
-        return httpx.Response(200, headers={"content-type": "text/plain"}, stream=body)
+        content_type = request.headers["accept"]
+        return httpx.Response(200, headers={"content-type": content_type}, stream=body)
 
     clock = FakeClock(T0)
     sink = Recorder()
@@ -376,8 +412,9 @@ async def test_doi_negotiation_uses_doi_resolver(store: CacheStore) -> None:
             ["https://doi.org/10.1234/ABC", "doi:10.5555/new(1)z"], format="bibtex"
         )
         text, _ = await cite.cite(["doi:10.1234/abc"], format="text", style="mla")
+        # Another agency's service (doi.org redirects DataCite DOIs there) stays blocked.
         with pytest.raises(HttpError) as blocked:
-            await client.get_text("https://api.crossref.org/works", source="doi_resolver")
+            await client.get_text("https://data.crosscite.org/10.1/x", source="doi_resolver")
     finally:
         await client.aclose()
     assert blocked.value.code is ErrorCode.BLOCKED_BY_POLICY
@@ -387,38 +424,43 @@ async def test_doi_negotiation_uses_doi_resolver(store: CacheStore) -> None:
         (None, "doi_negotiation", bibtex),
     ]
     assert text.items[0].source == "doi_negotiation"
-    assert {r.url.host for r in seen} == {"doi.org"}
-    assert [r.url.raw_path.decode() for r in seen] == [
-        "/10.1234/abc",
-        "/10.5555/new%281%29z",
-        "/10.1234/abc",
-    ]
-    assert [r.headers["accept"] for r in seen] == [
-        "application/x-bibtex",
-        "application/x-bibtex",
-        "text/x-bibliography; style=modern-language-association",
+    asked = sorted((r.url.host, r.url.raw_path.decode(), r.headers["accept"]) for r in seen)
+    assert asked == [
+        ("api.crossref.org", "/v1/works/10.1234%2Fabc/transform", "application/x-bibtex"),
+        (
+            "api.crossref.org",
+            "/v1/works/10.1234%2Fabc/transform",
+            "text/x-bibliography; style=modern-language-association",
+        ),
+        ("api.datacite.org", "/dois/10.5555/new%281%29z", "application/x-bibtex"),
+        ("doi.org", "/ra/10.1234/abc", "application/json"),
+        ("doi.org", "/ra/10.1234/abc", "application/json"),
+        ("doi.org", "/ra/10.5555/new%281%29z", "application/json"),
     ]
     assert {c.source for c in sink.calls} == {"doi_resolver"}
 
 
 async def test_accept_header_of_each_format(store: CacheStore) -> None:
-    """Each format asks doi.org for its own media type; CSL-JSON is checked to be JSON."""
+    """Each format asks the agency for its own media type; CSL-JSON is checked to be JSON."""
     csl = json.dumps({"type": "article-journal", "title": "Deep learning for cats"})
 
     async def answer(url: str, headers: Mapping[str, str]) -> str:
         return csl if "csl+json" in headers["Accept"] else "TY  - JOUR\nER  - "
 
-    http = ScriptedHttp(answer)
+    http = ScriptedHttp(via_agency(answer))
     cite = service(store, http, doi_negotiation=True)
     for format in ("csl-json", "ris"):
         result, warnings = await cite.cite(["doi:10.1234/abc"], format=format)
         assert result.items[0].source == "doi_negotiation" and warnings == []
     assert result.items[0].text == "TY  - JOUR\nER  -"
-    assert [c[2]["Accept"] for c in http.calls] == [
+    negotiated = [c for c in http.calls if "/ra/" not in c[0]]
+    assert [c[2]["Accept"] for c in negotiated] == [
         "application/vnd.citationstyles.csl+json",
         "application/x-research-info-systems",
     ]
-    assert {(c[0], c[1]) for c in http.calls} == {("https://doi.org/10.1234/abc", "doi_resolver")}
+    assert {(c[0], c[1]) for c in negotiated} == {
+        ("https://api.crossref.org/v1/works/10.1234%2Fabc/transform", "doi_resolver")
+    }
 
 
 async def test_failed_negotiation_falls_back_to_the_snapshot(store: CacheStore) -> None:
@@ -466,34 +508,92 @@ async def test_negotiation_off_formats_locally_with_a_warning(store: CacheStore)
     ]
 
 
-async def test_negotiation_is_off_by_default(store: CacheStore) -> None:
-    """@spec SRCH-32: ``cite.doi_negotiation`` is off by default until the outbound host
-    question in issue #78 is decided (LLD-search-v5 7.2): a work with a DOI is formatted
-    from the CSL snapshot, ``doi.org`` is never asked and no negotiation failure is
-    reported. Turned on, it negotiates through ``doi_resolver`` as before."""
-    http = ScriptedHttp(refuse)
-    cite = CiteService(store, http, Resolver())
-    result, warnings = await cite.cite(["doi:10.1234/abc"])
-    assert [(i.work_id, i.source) for i in result.items] == [("w1", "csl_snapshot")]
-    assert http.calls == []
-    assert not any("negotiation failed" in w for w in warnings)
-    assert warnings == [
-        "DOI content negotiation is off (cite.doi_negotiation); 1 item(s) with a DOI were "
-        "formatted from the CSL snapshot"
-    ]
-
+async def test_negotiation_is_on_by_default(store: CacheStore) -> None:
+    """@spec SRCH-32: ``cite.doi_negotiation`` is on by default now that ``doi_resolver``
+    may reach Crossref and DataCite (LLD-search-v5 7.2, issue #78): a work with a DOI is
+    formatted by its agency, found through ``doi.org``. Turned off, ``doi_resolver`` is
+    never called."""
     bibtex = "@article{Smith_2020, title={Deep learning for cats}}"
 
     async def answer(url: str, headers: Mapping[str, str]) -> str:
         return bibtex
 
-    on = ScriptedHttp(answer)
-    result, warnings = await CiteService(store, on, Resolver(), doi_negotiation=True).cite(
-        ["doi:10.1234/abc"]
-    )
+    on = ScriptedHttp(via_agency(answer))
+    result, warnings = await CiteService(store, on, Resolver()).cite(["doi:10.1234/abc"])
     assert [(i.source, i.text) for i in result.items] == [("doi_negotiation", bibtex)]
     assert warnings == []
-    assert [(c[0], c[1]) for c in on.calls] == [("https://doi.org/10.1234/abc", "doi_resolver")]
+    assert [(c[0], c[1]) for c in on.calls] == [
+        ("https://doi.org/ra/10.1234/abc", "doi_resolver"),
+        ("https://api.crossref.org/v1/works/10.1234%2Fabc/transform", "doi_resolver"),
+    ]
+
+    off = ScriptedHttp(refuse)
+    result, warnings = await CiteService(store, off, Resolver(), doi_negotiation=False).cite(
+        ["doi:10.1234/abc"]
+    )
+    assert [(i.work_id, i.source) for i in result.items] == [("w1", "csl_snapshot")]
+    assert off.calls == []
+
+
+async def test_only_crossref_and_datacite_are_asked(store: CacheStore) -> None:
+    """@spec SRCH-32: a DOI whose agency is not Crossref or DataCite, or for which doi.org
+    names no agency, is never sent anywhere else: it is formatted from the CSL snapshot
+    with the negotiation warning (PLAT-FR-33, issue #78)."""
+
+    async def answer(url: str, headers: Mapping[str, str]) -> str:
+        raise AssertionError(f"asked {url}")
+
+    for agency in ("mEDRA", "JaLC", "KISTI", "Airiti", "CNKI", "OP", "crossref"):
+        http = ScriptedHttp(via_agency(answer, agency))
+        result, warnings = await service(store, http).cite(["doi:10.1234/abc"])
+        assert [(i.work_id, i.source) for i in result.items] == [("w1", "csl_snapshot")]
+        assert [c[0] for c in http.calls] == ["https://doi.org/ra/10.1234/abc"]
+        assert warnings == [
+            "DOI content negotiation failed for 1 item(s); they were formatted from the CSL "
+            "snapshot"
+        ]
+
+
+async def test_reply_of_another_media_type_is_not_a_citation(store: CacheStore) -> None:
+    """@spec SRCH-32: an agency reply whose media type is not the one asked for (a JSON:API
+    metadata record, an HTML page) is not taken as the citation; the item is formatted from
+    the CSL snapshot with the negotiation warning."""
+
+    async def answer(url: str, headers: Mapping[str, str]) -> str:
+        if url.startswith("https://doi.org/ra/"):
+            return ra_reply(url.removeprefix("https://doi.org/ra/"), "DataCite")
+        return json.dumps({"data": {"id": "10.1234/abc", "type": "dois"}})
+
+    for format in ("bibtex", "csl-json", "ris", "text"):
+        http = ScriptedHttp(answer, content_type="application/vnd.api+json; charset=utf-8")
+        result, warnings = await service(store, http).cite(["doi:10.1234/abc"], format=format)
+        assert [(i.work_id, i.source) for i in result.items] == [("w1", "csl_snapshot")]
+        assert warnings == [
+            "DOI content negotiation failed for 1 item(s); they were formatted from the CSL "
+            "snapshot"
+        ]
+
+
+def test_agency_url() -> None:
+    """@spec SRCH-32: the agency reply maps to Crossref's or DataCite's negotiation URL,
+    with the DOI quoted; anything else, including a reply for another DOI, maps to none."""
+    doi = "10.1234/a#b?c"
+    assert agency_url(doi, ra_reply(doi, "Crossref")) == (
+        "https://api.crossref.org/v1/works/10.1234%2Fa%23b%3Fc/transform"
+    )
+    assert agency_url(doi, ra_reply(doi, "DataCite")) == (
+        "https://api.datacite.org/dois/10.1234/a%23b%3Fc"
+    )
+    assert agency_url("10.1/x", ra_reply("10.1/X", "Crossref")) is not None
+    for reply in (
+        ra_reply("10.9/other", "Crossref"),
+        json.dumps([{"DOI": doi, "status": "DOI does not exist"}]),
+        json.dumps([{"DOI": doi, "RA": "Crossref"}, {"DOI": doi, "RA": "DataCite"}]),
+        json.dumps({"DOI": doi, "RA": "Crossref"}),
+        "<html>moved</html>",
+        "",
+    ):
+        assert agency_url(doi, reply) is None
 
 
 def resolved_work() -> Work:
@@ -531,7 +631,7 @@ async def test_unstored_ids_resolve_through_get_work(store: CacheStore) -> None:
     ]
     assert "TI  - A resolved work" in result.items[0].text
     assert "DO  - 10.7777/resolved" in result.items[0].text
-    assert seen == ["https://doi.org/10.7777/resolved"]
+    assert seen == ["https://doi.org/ra/10.7777/resolved"]
     assert result.missing == ["pmid:404", "pmid:999"]
     assert sorted(resolve.calls) == ["pmid:123456", "pmid:404", "pmid:999"]
     assert warnings == [

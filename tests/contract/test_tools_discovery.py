@@ -101,7 +101,7 @@ def m1_services(contract: Any, **settings: Any) -> Any:
     return dataclasses.replace(
         services,
         citations=CitationsService(services.registry, services.settings, b"k" * 32),
-        cite=CiteService(NoRows(), cast(Any, None), services.works.get_work),
+        cite=CiteService(NoRows(), cast(Any, None), services.works.get_work, doi_negotiation=False),
         integrity=IntegrityService(
             services.registry, services.settings, FakeClock(NOW), works=services.works
         ),

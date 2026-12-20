@@ -1,12 +1,14 @@
 """The ``cite`` service: BibTeX, CSL-JSON, RIS and text for works (LLD-search-v4 5.9).
 
-A work with a DOI is formatted by DOI content negotiation at ``doi.org``, through the
-``doi_resolver`` helper spec and its rate limit, while ``cite.doi_negotiation`` is on.
-The setting is off by default until the outbound host question in issue #78 is decided
-(LLD-search-v5 7.2): ``doi.org`` redirects every negotiation, so it could only fail.
-Every other work, and every failed negotiation, is formatted here from the stored CSL
-snapshot (``works.csl_json``), or from ``to_csl`` of a work resolved by ``get_work`` when
-none is stored. ``bibtex`` and ``ris`` are fixed serializers; ``text`` uses ``citeproc-py``
+A work with a DOI is formatted by DOI content negotiation while ``cite.doi_negotiation``
+is on (the default, LLD-search-v5 7.2): ``doi.org`` names the DOI's registration agency,
+and the citation comes from Crossref's or DataCite's negotiation service, all through the
+``doi_resolver`` helper spec and its rate limit (issue #78). ``doi.org`` itself only
+redirects a negotiation, and the shared HTTP client follows no redirects, so the agency
+is asked directly; a DOI of any other agency is formatted locally. Every other work, and
+every failed negotiation, is formatted here from the stored CSL snapshot
+(``works.csl_json``), or from ``to_csl`` of a work resolved by ``get_work`` when none is
+stored. ``bibtex`` and ``ris`` are fixed serializers; ``text`` uses ``citeproc-py``
 from the optional ``cite`` extra with styles bundled in ``csl_styles/`` (``harvard`` uses
 the Harvard style that ships with ``citeproc-py``). An unknown format or style is rejected
 before any lookup: there is no fallback style (SRCH-INV-3).
@@ -45,13 +47,13 @@ STYLES: tuple[str, ...] = get_args(CiteStyle)
 MAX_IDS = 100
 INSTALL_HINT = "uv tool install 'research-mcp[cite]'"
 
-# The Accept header of each format at doi.org (LLD-search-v4 5.9).
+# The Accept header of each format at the agency's negotiation service (LLD-search-v5 5.9).
 _ACCEPT = {
     "bibtex": "application/x-bibtex",
     "csl-json": "application/vnd.citationstyles.csl+json",
     "ris": "application/x-research-info-systems",
 }
-# The CSL style repository id that doi.org's ``text/x-bibliography`` expects for each style
+# The CSL style repository id that the agencies' ``text/x-bibliography`` expects for each style
 # [assumption: the LLD writes ``style=<style>``; MLA and Harvard have longer ids there].
 _NEGOTIATED_STYLE = {
     "apa": "apa",
@@ -62,6 +64,8 @@ _NEGOTIATED_STYLE = {
 }
 # A citation is a few kilobytes; anything larger is not one.
 _NEGOTIATION_MAX_BYTES = 256_000
+# doi.org's registration agency reply for one DOI is under a hundred bytes.
+_AGENCY_MAX_BYTES = 4_096
 _STYLE_DIR = Path(__file__).parent / "csl_styles"
 # The style bundled with citeproc-py, by name; the others are files in ``csl_styles/``.
 _CITEPROC_BUILTIN = {"harvard": "harvard-cite-them-right"}
@@ -138,14 +142,14 @@ class CiteService:
         resolve: Resolve,
         *,
         collection_members: Members | None = None,
-        doi_negotiation: bool = False,
+        doi_negotiation: bool = True,
         deadline_s: float = 8.0,
         text_formatter: TextFormatter | None = None,
         text_available: Callable[[], bool] = citeproc_installed,
     ) -> None:
         """``resolve`` is ``WorksService.get_work``; ``collection_members`` is the cache
         component's collection lookup (M2), absent until then; ``doi_negotiation`` is the
-        ``cite.doi_negotiation`` setting, off by default (LLD-search-v5 7.2)."""
+        ``cite.doi_negotiation`` setting, on by default (LLD-search-v5 7.2)."""
         self._works = works
         self._http = http
         self._resolve = resolve
@@ -288,18 +292,34 @@ class CiteService:
 
     async def _negotiate(self, entry: _Entry, doi: str, format: str, accept: str) -> None:
         try:
+            url = await self._agency_url(doi)
+            if url is None:
+                return
             response = await self._http.get_text(
-                f"https://{doi_resolver.HOST}/{quote(doi, safe='/')}",
+                url,
                 source=doi_resolver.SPEC.id,
                 headers={"Accept": accept},
                 max_bytes=_NEGOTIATION_MAX_BYTES,
             )
         except HttpError:
             return
+        if _media_type(response.content_type) != _media_type(accept):
+            return
         text = _negotiated_text(response.text, format)
         if text is not None:
             entry.text = text
             entry.negotiated = "ok"
+
+    async def _agency_url(self, doi: str) -> str | None:
+        """The negotiation URL of ``doi`` at its registration agency, or ``None`` when
+        ``doi.org`` names no agency or one whose host is not allowed (issue #78)."""
+        response = await self._http.get_text(
+            f"https://{doi_resolver.HOST}/ra/{quote(doi, safe='/')}",
+            source=doi_resolver.SPEC.id,
+            headers={"Accept": "application/json"},
+            max_bytes=_AGENCY_MAX_BYTES,
+        )
+        return agency_url(doi, response.text)
 
     async def _finish(self, entries: Sequence[_Entry], format: str, style: str) -> CiteResult:
         local = [e for e in entries if e.text is None and e.csl is not None]
@@ -343,8 +363,34 @@ def _unique(ids: Iterable[str]) -> list[str]:
     return list(dict.fromkeys(ids))
 
 
+def agency_url(doi: str, reply: str) -> str | None:
+    """The negotiation URL for ``doi`` from ``doi.org``'s registration agency ``reply``
+    (``[{"DOI": ..., "RA": "Crossref"}]``), or ``None`` for a reply that does not name
+    Crossref or DataCite for this DOI, the only agencies allowed (issue #78)."""
+    try:
+        parsed = json.loads(reply)
+    except ValueError:
+        return None
+    if not isinstance(parsed, list) or len(parsed) != 1 or not isinstance(parsed[0], dict):
+        return None
+    agency = parsed[0].get("RA")
+    named = parsed[0].get("DOI")
+    if not isinstance(agency, str) or not isinstance(named, str) or named.lower() != doi:
+        return None
+    if agency == "Crossref":
+        return f"https://{doi_resolver.CROSSREF_HOST}/v1/works/{quote(doi, safe='')}/transform"
+    if agency == "DataCite":
+        return f"https://{doi_resolver.DATACITE_HOST}/dois/{quote(doi, safe='/')}"
+    return None
+
+
+def _media_type(value: str) -> str:
+    """The bare media type of a ``Content-Type`` or ``Accept`` value, lowercased."""
+    return value.split(";", 1)[0].strip().lower()
+
+
 def _negotiated_text(text: str, format: str) -> str | None:
-    """The body doi.org returned, or ``None`` when it is not a citation in ``format``."""
+    """The body the agency returned, or ``None`` when it is not a citation in ``format``."""
     text = text.strip()
     if not text:
         return None
@@ -641,5 +687,5 @@ def _formats(style: Any, item: Mapping[str, JsonValue]) -> bool:
 def format_text(items: Sequence[Mapping[str, JsonValue]], style: str) -> list[str | None]:
     """Each item in ``style``, formatted as one bibliography in the order given, or ``None``
     for an item the processor could not format. Numbers and year suffixes run over the
-    locally formatted items; text that doi.org formatted has its own."""
+    locally formatted items; text that an agency formatted has its own."""
     return _render(items, style)
