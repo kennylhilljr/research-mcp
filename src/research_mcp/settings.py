@@ -179,6 +179,15 @@ class ArchiveSettings(_Config):
         return value
 
 
+def _loopback_host(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class NotifySettings(_Config):
     macos: bool = True
     webhook_url: str | None = None
@@ -201,6 +210,9 @@ class NotifySettings(_Config):
             valid = False
         if not valid:
             raise ValueError("notify.webhook_url must be an http or https URL")
+        # The same rule as ``webhook_policy`` at send time (LLD-health-v3 section 10).
+        if url.scheme == "http" and not _loopback_host(url.hostname or ""):
+            raise ValueError("notify.webhook_url may use http only for a loopback host")
         # The token belongs in Keychain NOTIFY_WEBHOOK_TOKEN, sent as a bearer header.
         if "@" in url.netloc or url.query or url.fragment or "?" in value or "#" in value:
             raise ValueError(

@@ -475,6 +475,29 @@ async def test_notify_webhook_goes_through_the_http_client_with_its_token(
     assert json.loads(request.content)["type"] == "source_down"
 
 
+async def test_banners_follow_health_active_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """@spec PLAT-70: the composition passes HealthService.active_keys to NotifyService, so
+    the UI banner shows a stored notice only while its condition holds (LLD-health-v3 5.8)."""
+    settings = offline_settings(tmp_path, notify={"macos": False, "quiet_hours": "00:00-00:00"})
+    app, _ = make_app(settings)
+    async with running(app):
+        runtime = app.state.runtime
+        key = "source_down:gone:20000101T000000Z"
+        row = await runtime.notify.emit(
+            HealthEvent("source_down", "Gone is down", "critical", "/ui/", key)
+        )
+        assert row is not None
+        assert await runtime.notify.banners() == []  # no state matches the key
+
+        async def fake_keys() -> set[str]:
+            return {key}
+
+        monkeypatch.setattr(runtime.health, "active_keys", fake_keys)
+        assert [r.dedupe_key for r in await runtime.notify.banners()] == [key]
+
+
 async def test_probe_job_exists_for_a_source_configured_after_start(tmp_path: Path) -> None:
     """@spec PLAT-70: an enabled source that is unconfigured at start (its key is missing)
     still gets its probe:<source> job, which skips while the source is unconfigured, so a
