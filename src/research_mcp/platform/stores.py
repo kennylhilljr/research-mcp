@@ -106,14 +106,27 @@ async def _rollback(
         raise asyncio.CancelledError
 
 
+async def _run_settled(conn: aiosqlite.Connection, sql: str) -> None:
+    """Run a transaction-control statement that a cancelled caller cannot leave half done: on
+    any error, wait for the statement to finish on the worker thread, then roll back whatever
+    is still open (PLAT-52)."""
+    statement = asyncio.ensure_future(_run(conn, sql))
+    try:
+        await asyncio.shield(statement)
+    except BaseException:
+        await _rollback(conn, statement)
+        raise
+
+
 async def _begin_immediate(conn: aiosqlite.Connection) -> None:
     """Start a BEGIN IMMEDIATE transaction that a cancelled caller cannot leave open (PLAT-52)."""
-    begin = asyncio.ensure_future(_run(conn, "BEGIN IMMEDIATE"))
-    try:
-        await asyncio.shield(begin)
-    except BaseException:
-        await _rollback(conn, begin)
-        raise
+    await _run_settled(conn, "BEGIN IMMEDIATE")
+
+
+async def _commit(conn: aiosqlite.Connection) -> None:
+    """COMMIT; a caller cancelled while it is queued sees the commit settle, not a failed
+    ROLLBACK queued behind it (PLAT-52)."""
+    await _run_settled(conn, "COMMIT")
 
 
 async def read_schema_version(path: Path) -> int:
@@ -167,7 +180,7 @@ class Migrator:
                     for statement in statements:
                         await _run(conn, statement)
                     await _run(conn, f"PRAGMA user_version = {version}")
-                await _run(conn, "COMMIT")
+                await _commit(conn)
             except sqlite3.Error as exc:
                 await _rollback(conn)
                 raise MigrationError(f"{label}: migration {script.name} failed: {exc}") from exc
@@ -245,7 +258,7 @@ class Database:
             await _begin_immediate(conn)
             try:
                 yield conn
-                await _run(conn, "COMMIT")
+                await _commit(conn)
             except BaseException:
                 await _rollback(conn)
                 raise

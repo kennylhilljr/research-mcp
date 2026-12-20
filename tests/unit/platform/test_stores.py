@@ -318,15 +318,21 @@ async def test_failed_write_rolls_back(state_db: Database) -> None:
 WAIT = 5.0  # seconds; a bounded wait turns missing progress into a failure, not a hang
 
 
-class QueuedBegin:
-    """Stands in for stores._run. BEGIN IMMEDIATE runs in its own task that the caller's
-    cancellation cannot reach, as a statement already handed to aiosqlite's worker thread
-    still runs after its caller is cancelled."""
+class QueuedStatement:
+    """Stands in for stores._run. The watched statement (BEGIN IMMEDIATE unless told
+    otherwise) runs in its own task that the caller's cancellation cannot reach, as a
+    statement already handed to aiosqlite's worker thread still runs after its caller is
+    cancelled."""
 
     def __init__(
-        self, real_run: Callable[..., Awaitable[None]], *, begin_before_gate: bool
+        self,
+        real_run: Callable[..., Awaitable[None]],
+        *,
+        begin_before_gate: bool,
+        sql: str = "BEGIN IMMEDIATE",
     ) -> None:
         self.real_run = real_run
+        self.sql = sql
         self.begin_before_gate = begin_before_gate
         self.entered = asyncio.Event()
         self.gate = asyncio.Event()
@@ -335,7 +341,7 @@ class QueuedBegin:
     async def __call__(
         self, conn: aiosqlite.Connection, sql: str, params: Sequence[Any] = ()
     ) -> None:
-        if sql != "BEGIN IMMEDIATE":
+        if sql != self.sql:
             await self.real_run(conn, sql, params)
             return
 
@@ -354,17 +360,14 @@ class QueuedBegin:
         await asyncio.shield(job)
 
     async def settle(self, task: asyncio.Task[Any]) -> None:
-        """Release the gate and drain the caller and every queued BEGIN, whatever happened."""
+        """Release the gate and drain the caller and every queued statement, whatever
+        happened, so a failing test leaks no task into teardown or the next case."""
         self.gate.set()
-        await asyncio.wait([task, *self.jobs], timeout=WAIT)
-        if not task.done():
-            task.cancel()
-            await asyncio.wait([task], timeout=WAIT)
-        if task.done() and not task.cancelled():
-            task.exception()
-        for job in self.jobs:
-            if job.done() and not job.cancelled():
-                job.exception()
+        tasks = [task, *self.jobs]
+        _, pending = await asyncio.wait(tasks, timeout=WAIT)
+        for left in pending:
+            left.cancel()
+        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), WAIT)
 
 
 async def spin() -> None:
@@ -396,7 +399,7 @@ async def test_cancelled_write_during_begin_leaves_no_transaction(
     """@spec PLAT-52: a write() cancelled while its BEGIN IMMEDIATE is queued, before or after
     the statement runs, leaves the writer outside a transaction and the next write() succeeds."""
     real_run = stores._run
-    fake = QueuedBegin(real_run, begin_before_gate=begin_before_gate)
+    fake = QueuedStatement(real_run, begin_before_gate=begin_before_gate)
     monkeypatch.setattr(stores, "_run", fake)
     task = asyncio.create_task(insert_cancelled_row(state_db))
     try:
@@ -423,7 +426,7 @@ async def test_second_cancel_during_cleanup_keeps_lock_until_clean(
     the write lock until the transaction is rolled back, then propagates the cancellation, and
     the next write() succeeds."""
     real_run = stores._run
-    fake = QueuedBegin(real_run, begin_before_gate=False)
+    fake = QueuedStatement(real_run, begin_before_gate=False)
     monkeypatch.setattr(stores, "_run", fake)
     task = asyncio.create_task(insert_cancelled_row(state_db))
     try:
@@ -448,6 +451,36 @@ async def test_second_cancel_during_cleanup_keeps_lock_until_clean(
 
 
 @pytest.mark.parametrize("begin_before_gate", [True, False])
+async def test_cancelled_write_during_commit_propagates_cancellation(
+    state_db: Database, monkeypatch: pytest.MonkeyPatch, begin_before_gate: bool
+) -> None:
+    """@spec PLAT-52: a write() cancelled while its COMMIT is queued, before or after the
+    statement runs, raises CancelledError (not a failed ROLLBACK), keeps the committed row,
+    and leaves the writer outside a transaction with the lock free."""
+    real_run = stores._run
+    fake = QueuedStatement(real_run, begin_before_gate=begin_before_gate, sql="COMMIT")
+    monkeypatch.setattr(stores, "_run", fake)
+    task = asyncio.create_task(insert_cancelled_row(state_db))
+    try:
+        await asyncio.wait_for(fake.entered.wait(), WAIT)
+        task.cancel()
+        await spin()
+        fake.gate.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, WAIT)
+        await asyncio.wait_for(asyncio.gather(*fake.jobs), WAIT)
+    finally:
+        await fake.settle(task)
+    assert state_db._writer is not None
+    assert not state_db._writer.in_transaction
+    assert not state_db._write_lock.locked()
+    monkeypatch.setattr(stores, "_run", real_run)
+    async with state_db.read() as conn:
+        cur = await conn.execute("SELECT job FROM schedule_runs")
+        assert await cur.fetchall() == [("c",)]
+
+
+@pytest.mark.parametrize("begin_before_gate", [True, False])
 async def test_cancelled_migration_during_begin_leaves_no_transaction(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, begin_before_gate: bool
 ) -> None:
@@ -459,7 +492,7 @@ async def test_cancelled_migration_during_begin_leaves_no_transaction(
     conn = await aiosqlite.connect(path, isolation_level=None)
     try:
         real_run = stores._run
-        fake = QueuedBegin(real_run, begin_before_gate=begin_before_gate)
+        fake = QueuedStatement(real_run, begin_before_gate=begin_before_gate)
         monkeypatch.setattr(stores, "_run", fake)
         task = asyncio.create_task(Migrator(folder).apply(conn, "x.db"))
         try:
