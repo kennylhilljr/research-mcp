@@ -549,6 +549,7 @@ class CredentialService:
     async def _expiry(self, name: str, expires_at: datetime) -> None:
         await self._change(name, expires_at=expires_at.astimezone(UTC))
 
+    # @spec HLTH-33
     async def on_auth_result(self, name: str, detail_code: str | None, ok: bool) -> None:
         """A probe or call with the credential: success validates it, an authentication
         failure makes it ``invalid`` with the code kept; other failures say nothing.
@@ -556,7 +557,6 @@ class CredentialService:
         async with self._mutex:
             await self._auth(name, detail_code, ok)
 
-    # @spec HLTH-33
     async def _auth(self, name: str, detail_code: str | None, ok: bool) -> None:
         # Never touches last_used_at: a probe is not use (HLTH-FR-33), and a real call
         # has already set it through on_used, which HealthService._apply_calls calls
@@ -603,7 +603,7 @@ class CredentialService:
             if any(s.spec.id == source for s in users):
                 await self._change(name)
 
-    # @spec HLTH-25
+    # @spec HLTH-25, HLTH-33
     async def on_probe(self, source: str, result: ProbeResult) -> None:
         """Apply a source probe to the credentials it attaches: validity, expiry, quota.
 
