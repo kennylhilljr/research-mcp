@@ -276,6 +276,10 @@ class CredentialService:
     def sources_for(self, name: str) -> list[str]:
         return [s.spec.id for s in self._users.get(name, [])]
 
+    def notifies(self, name: str) -> bool:
+        """Whether an enabled source uses ``name``; only then does it raise events."""
+        return bool(self._enabled_users(name))
+
     def row(self, name: str) -> CredentialRow | None:
         return self._rows.get(name)
 
@@ -456,7 +460,7 @@ class CredentialService:
 
     async def _events(self, row: CredentialRow, view: CredentialStateView, changed: bool) -> None:
         name = row.name
-        if not self._enabled_users(name):
+        if not self.notifies(name):
             return  # a credential no enabled source uses raises nothing (7, feature flags)
         since = _compact(row.updated_at)
         fix = self.fix_text(name)

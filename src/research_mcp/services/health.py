@@ -611,10 +611,14 @@ class HealthService:
         self, row: CredentialRow, now: datetime, quotas: dict[str, str | None]
     ) -> list[str]:
         since = _compact(row.updated_at)
-        if row.state == "invalid":
-            return [f"credential_invalid:{row.name}:{since}"]
+        if row.name not in self._credentials.names:
+            return []  # a stale row of a credential no source uses any more
         if row.state == "keychain_locked":
             return [f"keychain_locked:{since}"]
+        if not self._credentials.notifies(row.name):
+            return []  # the emitters raise nothing for it either
+        if row.state == "invalid":
+            return [f"credential_invalid:{row.name}:{since}"]
         if row.state == "quota_low":
             return [
                 f"quota_low:{source}:{since}"

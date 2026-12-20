@@ -629,9 +629,10 @@ async def test_active_keys_deprecated_milestones(store: StateStore, tmp_path: Pa
 async def test_active_keys_from_credential_rows(store: StateStore, tmp_path: Path) -> None:
     """@spec HLTH-32: credential notices (invalid, expiring, quota low, Keychain locked)
     are active while the credential row holds the state; a quota key needs the source's
-    own quota to be low."""
+    own quota to be low. A row of a credential that no enabled source uses gives no key,
+    as the emitters raise nothing for it."""
     auth = AuthSpec(
-        secrets=("FAKE_API_KEY",),
+        secrets=("FAKE_API_KEY", "INVALID_KEY", "EXPIRING_KEY", "LOCKED_KEY", "OK_KEY"),
         required=False,
         placement="header",
         param="x-api-key",
@@ -665,6 +666,7 @@ async def test_active_keys_from_credential_rows(store: StateStore, tmp_path: Pat
     await put("LOCKED_KEY", "keychain_locked")
     await put("OK_KEY", "ok")
     await put("FAKE_API_KEY", "quota_low")
+    await put("STALE_KEY", "invalid")  # no source uses it any more
     await quota("5/100")
     held = {
         f"credential_invalid:INVALID_KEY:{c}",
@@ -675,6 +677,10 @@ async def test_active_keys_from_credential_rows(store: StateStore, tmp_path: Pat
 
     await quota("90/100")
     assert await h.health.active_keys() == held
+
+    off = dataclasses.replace(FAKE_SPEC, auth=auth, enabled_by_default=False)
+    disabled = Harness(store, tmp_path, spec=off)
+    assert await disabled.health.active_keys() == {f"keychain_locked:{c}"}
 
     for name in ("INVALID_KEY", "EXPIRING_KEY", "LOCKED_KEY", "FAKE_API_KEY"):
         await put(name, "ok")
