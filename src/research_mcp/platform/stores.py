@@ -77,6 +77,45 @@ async def _scalar(conn: aiosqlite.Connection, sql: str) -> Any:
     return None if row is None else row[0]
 
 
+async def _rollback(
+    conn: aiosqlite.Connection, pending: asyncio.Future[None] | None = None
+) -> None:
+    """Roll back the open transaction on ``conn``, if any, once ``pending`` (a statement already
+    handed to aiosqlite's worker thread, which runs it even if its caller is cancelled) has
+    finished. The cleanup runs to the end even if the caller is cancelled again, so a caller
+    holding the write lock keeps it until the connection is clean. A cancellation that arrives
+    meanwhile is raised once cleanup is done (PLAT-52)."""
+
+    async def settle() -> None:
+        if pending is not None:
+            await asyncio.wait([pending])
+            if not pending.cancelled():
+                pending.exception()  # mark retrieved so asyncio does not log it
+        if conn.in_transaction:
+            await _run(conn, "ROLLBACK")
+
+    work = asyncio.ensure_future(settle())
+    interrupted = False
+    while not work.done():
+        try:
+            await asyncio.shield(work)
+        except asyncio.CancelledError:
+            interrupted = True
+    work.result()
+    if interrupted:
+        raise asyncio.CancelledError
+
+
+async def _begin_immediate(conn: aiosqlite.Connection) -> None:
+    """Start a BEGIN IMMEDIATE transaction that a cancelled caller cannot leave open (PLAT-52)."""
+    begin = asyncio.ensure_future(_run(conn, "BEGIN IMMEDIATE"))
+    try:
+        await asyncio.shield(begin)
+    except BaseException:
+        await _rollback(conn, begin)
+        raise
+
+
 async def read_schema_version(path: Path) -> int:
     """``PRAGMA user_version`` of ``path``, opened read-only with the busy timeout and no
     migration, for ``doctor`` (LLD-health-v2 5.9). An unreadable file raises ``sqlite3.Error``."""
@@ -119,7 +158,7 @@ class Migrator:
         for version in range(current + 1, self.latest + 1):
             script = self.scripts[version - 1]
             statements = split_statements(script.read_text(encoding="utf-8"))
-            await _run(conn, "BEGIN IMMEDIATE")
+            await _begin_immediate(conn)
             try:
                 # Another process may have migrated while this one waited for the lock.
                 found = int(await _scalar(conn, "PRAGMA user_version"))
@@ -130,12 +169,10 @@ class Migrator:
                     await _run(conn, f"PRAGMA user_version = {version}")
                 await _run(conn, "COMMIT")
             except sqlite3.Error as exc:
-                if conn.in_transaction:
-                    await _run(conn, "ROLLBACK")
+                await _rollback(conn)
                 raise MigrationError(f"{label}: migration {script.name} failed: {exc}") from exc
             except BaseException:
-                if conn.in_transaction:
-                    await _run(conn, "ROLLBACK")
+                await _rollback(conn)
                 raise
         return max(current, self.latest)
 
@@ -205,13 +242,12 @@ class Database:
             raise RuntimeError(f"{self.path.name} is not open")
         conn = self._writer
         async with self._write_lock:
-            await _run(conn, "BEGIN IMMEDIATE")
+            await _begin_immediate(conn)
             try:
                 yield conn
                 await _run(conn, "COMMIT")
             except BaseException:
-                if conn.in_transaction:
-                    await _run(conn, "ROLLBACK")
+                await _rollback(conn)
                 raise
 
     @asynccontextmanager
