@@ -579,3 +579,66 @@ async def test_unset_credential_is_not_marked_used(
     await health.on_calls([_github_call(429, "rate_limited", 5)])
     row = await store.credential_get("GITHUB_TOKEN")
     assert row is not None and row.last_used_at is None
+
+
+async def test_probe_does_not_mark_credential_used(store: StateStore) -> None:
+    """@spec HLTH-33: a probe is not use, so a probe that finds a credential invalid
+    leaves ``last_used_at`` unset and its notice is not urgent; a later good probe
+    validates it without marking it used."""
+    h = Harness(store)
+    await h.service.sync()
+    h.upstream.on("serpapi.com", "/account.json", reply({"error": "Invalid API key."}, 401))
+    await h.service.on_probe("serpapi", await h.adapter("serpapi").probe())
+    row = await store.credential_get("SERPAPI_API_KEY")
+    assert row is not None and row.state == "invalid" and row.last_used_at is None
+    [event] = [e for e in h.events if e.kind == "credential_invalid"]
+    assert event.dedupe_key.startswith("credential_invalid:SERPAPI_API_KEY:")
+    assert event.urgent is False
+    h.upstream.on("serpapi.com", "/account.json", reply({"total_searches_left": 240}))
+    await h.service.on_probe("serpapi", await h.adapter("serpapi").probe())
+    row = await store.credential_get("SERPAPI_API_KEY")
+    assert row is not None and row.last_result == "ok"
+    assert row.last_validated_at is not None and row.last_used_at is None
+
+
+async def _invalid_after_real_use(store: StateStore, after_seconds: int) -> HealthEvent:
+    h = Harness(store)
+    await h.service.sync()
+    health = health_for(h)
+    await health.load()
+    await health.on_calls([_github_call(200, None, 0)])
+    h.clock.advance(after_seconds)
+    await h.service.on_auth_result("GITHUB_TOKEN", "auth_failed", ok=False)
+    row = await store.credential_get("GITHUB_TOKEN")
+    assert row is not None and row.last_used_at == NOW
+    [event] = [e for e in h.events if e.dedupe_key.startswith("credential_invalid:GITHUB_TOKEN:")]
+    return event
+
+
+async def test_invalid_after_recent_real_use_is_urgent(store: StateStore) -> None:
+    """@spec HLTH-33: a credential a real call used within the hour is urgent when it
+    turns invalid."""
+    event = await _invalid_after_real_use(store, 30 * 60)
+    assert event.urgent is True
+
+
+async def test_invalid_after_stale_real_use_is_not_urgent(store: StateStore) -> None:
+    """@spec HLTH-33: a credential last used by a real call more than an hour ago is not
+    urgent when a probe-path result turns it invalid."""
+    event = await _invalid_after_real_use(store, 2 * 3600)
+    assert event.urgent is False
+
+
+async def test_real_call_rejected_is_urgent(store: StateStore) -> None:
+    """@spec HLTH-33: a real call rejected for authentication marks the credential used
+    and invalid, and the notice is urgent."""
+    h = Harness(store)
+    await h.service.sync()
+    health = health_for(h)
+    await health.load()
+    await health.on_calls([_github_call(401, "auth_failed", 5)])
+    row = await store.credential_get("GITHUB_TOKEN")
+    assert row is not None and row.state == "invalid"
+    assert row.last_used_at == NOW + timedelta(seconds=5)
+    [event] = [e for e in h.events if e.dedupe_key.startswith("credential_invalid:GITHUB_TOKEN:")]
+    assert event.urgent is True
