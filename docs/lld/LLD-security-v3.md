@@ -2,7 +2,9 @@
 title: "Security low level design"
 type: lld
 version: 3
-status: draft
+status: approved
+approved_by: "Kenny Hill (Engineering)"
+approved: 2026-12-19
 owner: "Kenny Hill"
 prefix: SEC
 component: security
@@ -19,7 +21,7 @@ date: 2026-12-18
 
 This LLD is cross-cutting. The controls it lists are implemented in modules that other LLDs own, chiefly [LLD-platform-v2](LLD-platform-v2.md) (settings, secrets, redaction, logging, HTTP client, `platform/auth.py`, downloader, workers, stores, the MCP app and the daemon), [LLD-ui-v2](LLD-ui-v2.md) (UI routes, `ui/auth.py`, `ui/csrf.py`), [LLD-health-v2](LLD-health-v2.md) (notifications and the webhook) and [LLD-migration-v2](LLD-migration-v2.md) (secrets import, scrub, legacy import). Those LLDs own the names; this one owns the trust boundaries, the enforcement points, the checks and the security test plan. Names below are quoted unchanged from the owning LLDs, which took them from SPEC-v2. Product requirements are in [PRD-security-v3](../prd/components/PRD-security-v3.md); the system design is [SPEC-v5](../spec/SPEC-v5.md) (draft) section 9; the parent product document is PRD-v8 (draft).
 
-**Changes in v3** (draft, 2026-12-18). Follows the `mcp` SDK 2.x port in [LLD-platform v4](LLD-platform-v4.md) (draft; GitHub issue #74): the server class is `MCPServer`, and the loopback-only `TransportSecuritySettings` are applied by `mcp_http_app(mcp)`, because 2.x takes the transport settings when the ASGI app is built rather than in the server constructor. The settings, hosts and origins are unchanged. Changed: 2 (MCP endpoint) and E2 in 4.3. Nothing else changes.
+**Changes in v3** (approved 2026-12-19). Follows the `mcp` SDK 2.x port in [LLD-platform v4](LLD-platform-v4.md) (GitHub issue #74): the server class is `MCPServer`, and the loopback-only `TransportSecuritySettings` are applied by `mcp_http_app(mcp)`, because 2.x takes the transport settings when the ASGI app is built rather than in the server constructor. The settings, hosts and origins are unchanged. Changed: 2 (MCP endpoint) and E2 in 4.3. Nothing else changes.
 
 **Changes in v2** (Gate 3 draft, 2026-10-22). This version follows the approved PRD-security-v2, PRD-v7, SPEC-v4 and test plan v3 (history note: those were the versions current when this draft began; the citations in the body now point to PRD-security-v3, PRD-v8 and SPEC-v5, all draft). It adds the scrub backup row, the migration-reads exception, the shim sentence and the halt rule; gives SEC-24 to SEC-27 their control, enforcement point and planned test; fixes the cursor and token rotation design; and resolves the version 1 open questions from the approved documents (section 10 records each answer with its source). History note: the version 1 criteria table cited earlier requirement IDs; PLAT-FR-16 is now PLAT-FR-59 (the token rotates from the CLI only), `skipped_budget` is now `budget_exhausted`, and the removed IDs are not used. Authentication and authorization enforcement (section 4) is drafted for the control owner, Kenny Hill (PRD-security-v3 1.7); the control owner answered the five open questions of this draft on 2026-10-22 and each answer is recorded in the text as "owner decision, 2026-10-22" (section 11 holds no open question). SEC-28 is proposed in PRD-security v3, which is drafted separately; until that PRD is approved the ID is a proposal. **Review update (2026-10-23, still draft).** Adds SEC-29, SEC-30 and SEC-32 (PRD-security-v3) with enforcement points E44 (`safe_next`), E45 (token minting) and E46 (`/ui/static/*`), their planned tests and coverage rows; adds E47 (`retire-v1 --confirm`, MIG-35); records the owner decisions of 2026-10-23 (halt marker cleared by hand; client config symlinks refused). Section numbers of SPEC-v5, PRD-v8 and PRD-security-v3 are assumed equal to those of the versions cited before (assumption; checked for PRD-security-v3 and SPEC-v5 headings).
 
@@ -521,3 +523,4 @@ The control owner (Kenny Hill) answered the five open questions of this draft on
 | Reviewer | Date | Contracts | Schema | AuthZ | Notes |
 | --- | --- | --- | --- | --- | --- |
 | Kenny Hill (Engineering) | 2026-10-23 | approved (no contract) | approved: none (adds no table) | approved (security-reviewer persona drafted/reviewed; control owner Kenny Hill) | Approved in chat; recorded by Claude in the owner's name at his direction |
+| Kenny Hill (Engineering) | 2026-12-19 | approved (no contract) | approved: none (adds no table) | approved (the loopback-only `TransportSecuritySettings` move to `mcp_http_app(mcp)`, unchanged) | v3 approved (`mcp` SDK 2.x port, GitHub issue #74); recorded by openclaw-ops-assist at the owner's direction |
