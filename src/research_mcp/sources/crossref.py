@@ -1,7 +1,12 @@
 """The Crossref adapter: JSON over https, polite pool (LLD-sources-v2 5.1; PRD-sources-v5
 SRC-11). Sends the owner's contact address as ``mailto`` on every request, maps a work's
 ``DOI`` to a normalized ``Identifier`` and its ``issued`` date-parts to a calendar date, and
-declares the ``updates`` capability over Crossref's ``update-to`` field.
+declares the ``updates`` capability over Crossref's ``updated-by`` field.
+
+Crossref lists the notices that amend a work (corrections, retractions, new versions) in the
+work's ``updated-by``; ``update-to`` sits on the notice and points back at the work it amends,
+so reading it would report a notice as amended by itself (issue #99, as #75 for
+``crossref_updates``).
 """
 
 from __future__ import annotations
@@ -29,7 +34,7 @@ from research_mcp.core.models import (
 from research_mcp.core.specs import RateSpec
 from research_mcp.sources.base import Capability, SourceContext, SourceSpec, translate_errors
 
-ADAPTER_VERSION = "1"
+ADAPTER_VERSION = "2"
 
 _HOST = "api.crossref.org"
 _WORKS_URL = f"https://{_HOST}/works"
@@ -63,7 +68,7 @@ def __getattr__(name: str) -> SourceSpec:
 
 
 class CrossrefUpdate(BaseModel):
-    """One ``update-to`` entry: a correction, retraction or new version of a work.
+    """One ``updated-by`` entry: a correction, retraction or new version that amends a work.
 
     Not yet in ``core/models.py`` (LLD-sources-v2 2.1, 5.13); the fields are fixed here from
     the Crossref fixtures until a shared ``UpdateNotice`` model exists [assumption].
@@ -203,6 +208,7 @@ class CrossrefAdapter:
         if data is None:
             return []
         message = data["message"]
+        # Crossref sends "updated-by": null for a work with no notices.
         return [
             CrossrefUpdate(
                 kind=entry.get("type") or "update",
@@ -210,7 +216,7 @@ class CrossrefAdapter:
                 date=_issued_date(entry.get("updated")),
                 source=self.spec.id,
             )
-            for entry in message.get("update-to", [])
+            for entry in message.get("updated-by") or []
         ]
 
     async def probe(self) -> ProbeResult:
