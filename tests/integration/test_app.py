@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import secrets
 import sqlite3
+import threading
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -89,11 +90,13 @@ SLOW_SPEC_ARGS: dict[str, Any] = {
 class SlowAdapter:
     """A source that takes a second to answer, without blocking the loop."""
 
+    delay = 1.0
+
     def __init__(self, spec: SourceSpec, ctx: SourceContext) -> None:
         self.spec = spec
 
     async def search(self, req: SearchRequest) -> SearchPage:
-        await anyio.sleep(1.0)
+        await anyio.sleep(self.delay)
         record = WorkRecord(
             ids=[Identifier("doi", "10.5555/slow.1")],
             title="A slow work",
@@ -239,34 +242,125 @@ async def test_log_rotate_runs_at_every_start(tmp_path: Path) -> None:
         clock.advance(60)  # restart a minute later, well inside the 15 minutes
 
 
+# A control thread tick this late means the host was not running the process at all.
+HOST_STALL = 0.05
+
+
+def loop_blocking(
+    ticks: list[tuple[float, float, float]], control: list[tuple[float, float]]
+) -> float:
+    """The longest time the event loop itself was blocked, in seconds.
+
+    Each heartbeat tick is (start, end, CPU seconds the loop thread used). A tick's gap counts
+    as blocking when the loop thread spent it computing, or when a control thread kept ticking
+    through it. Time in which the control thread was stalled too is the host not scheduling the
+    process (a busy machine), not the loop blocking, so it is not counted (issue #122).
+    """
+    worst = 0.0
+    for start, end, cpu in ticks:
+        stalled = sum(
+            max(0.0, min(end, c_end) - max(start, c_start))
+            for c_start, c_end in control
+            if c_end - c_start > HOST_STALL
+        )
+        worst = max(worst, cpu, end - start - stalled)
+    return worst
+
+
+async def heartbeat_during_search(app: Starlette) -> tuple[float, float, httpx.Response]:
+    """Run one search with a 10 ms loop heartbeat: (loop blocking, seconds watched, response)."""
+    ticks: list[tuple[float, float, float]] = []
+    control: list[tuple[float, float]] = []
+    stop = threading.Event()
+
+    def control_ticks() -> None:
+        last = time.monotonic()
+        while not stop.wait(0.01):
+            now = time.monotonic()
+            control.append((last, now))
+            last = now
+
+    watcher = threading.Thread(target=control_ticks, daemon=True)
+    watcher.start()
+    try:
+        async with running(app) as client, anyio.create_task_group() as tasks:
+
+            async def heartbeat() -> None:
+                last, last_cpu = time.monotonic(), time.thread_time()
+                while True:
+                    await anyio.sleep(0.01)
+                    now, cpu = time.monotonic(), time.thread_time()
+                    ticks.append((last, now, cpu - last_cpu))
+                    last, last_cpu = now, cpu
+
+            tasks.start_soon(heartbeat)
+            call = {"name": "search", "arguments": {"query": "slow things"}}
+            response = await client.post(
+                "/mcp/",
+                headers=MCP_HEADERS,
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call},
+            )
+            tasks.cancel_scope.cancel()
+    finally:
+        stop.set()
+        watcher.join()
+    watched = ticks[-1][1] - ticks[0][0] if ticks else 0.0
+    return loop_blocking(ticks, control), watched, response
+
+
 async def test_event_loop_heartbeat_under_slow_source(tmp_path: Path) -> None:
     """@spec PLAT-75: while a slow source runs, the loop's heartbeat gap stays under 200 ms."""
     settings = offline_settings(tmp_path)
     spec = SourceSpec(id="slow", **SLOW_SPEC_ARGS)
     app, _ = make_app(settings, adapters=[(spec, SlowAdapter)])
-    gaps: list[float] = []
-    async with running(app) as client, anyio.create_task_group() as tasks:
-
-        async def heartbeat() -> None:
-            last = time.monotonic()
-            while True:
-                await anyio.sleep(0.01)
-                now = time.monotonic()
-                gaps.append(now - last)
-                last = now
-
-        tasks.start_soon(heartbeat)
-        call = {"name": "search", "arguments": {"query": "slow things"}}
-        response = await client.post(
-            "/mcp/",
-            headers=MCP_HEADERS,
-            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call},
-        )
-        tasks.cancel_scope.cancel()
+    blocked, watched, response = await heartbeat_during_search(app)
 
     body = json.loads(response.json()["result"]["content"][0]["text"])
     assert [work["title"]["content"] for work in body["data"]] == ["A slow work"]
-    assert len(gaps) > 50 and max(gaps) < 0.2
+    # The heartbeat watched the slow call (its last tick can land up to one 10 ms tick before
+    # the response), and the loop never blocked for 200 ms.
+    assert watched >= SlowAdapter.delay - 0.05 and blocked < 0.2, (watched, blocked)
+
+
+class BlockingAdapter(SlowAdapter):
+    """A source that wrongly blocks the loop for 600 ms, by sleeping or by computing."""
+
+    delay = 0.0
+    how = "sleep"
+
+    async def search(self, req: SearchRequest) -> SearchPage:
+        if self.how == "sleep":
+            time.sleep(0.6)  # noqa: ASYNC251
+        else:
+            end = time.monotonic() + 0.6
+            while time.monotonic() < end:
+                pass
+        return await super().search(req)
+
+
+@pytest.mark.parametrize("how", ["sleep", "compute"])
+async def test_event_loop_heartbeat_catches_a_blocking_source(tmp_path: Path, how: str) -> None:
+    """@spec PLAT-75: the heartbeat check fails a source that blocks the loop for 600 ms."""
+    settings = offline_settings(tmp_path)
+    spec = SourceSpec(id="slow", **SLOW_SPEC_ARGS)
+    adapter = type("Blocking", (BlockingAdapter,), {"how": how})
+    app, _ = make_app(settings, adapters=[(spec, adapter)])
+    blocked, _, _ = await heartbeat_during_search(app)
+    assert blocked >= 0.2
+
+
+def test_loop_blocking_ignores_a_host_stall() -> None:
+    """@spec PLAT-75: time the host did not run the process is not loop blocking (issue #122)."""
+    # The loop's second tick arrives 500 ms late.
+    ticks = [(0.0, 0.01, 0.001), (0.01, 0.51, 0.002), (0.51, 0.52, 0.001)]
+    # The control thread was stalled over the same stretch: the host was busy.
+    host_busy = [(0.0, 0.01), (0.01, 0.50), (0.50, 0.51), (0.51, 0.52)]
+    assert loop_blocking(ticks, host_busy) < 0.2
+    # The control thread kept ticking: the loop itself was blocked.
+    host_free = [(i / 100, (i + 1) / 100) for i in range(52)]
+    assert loop_blocking(ticks, host_free) == pytest.approx(0.5)
+    # The loop thread computed through the stall: blocking, whatever the host did.
+    assert loop_blocking([(0.01, 0.51, 0.45)], host_busy) == pytest.approx(0.45)
 
 
 async def test_daemon_refuses_non_loopback_bind(
