@@ -89,6 +89,7 @@ def test_defaults(tmp_path: Path) -> None:
             "record_searches": True,
         },
         "cite": {"doi_negotiation": True},
+        "integrity": {"recheck_before_review": True},
         "logging": {"debug": False},
         "cache": {
             "retention_days": 120,
@@ -190,6 +191,20 @@ def test_cite_doi_negotiation_from_toml_and_environment(
         Settings()
 
 
+def test_integrity_recheck_before_review_from_toml_and_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """@spec PLAT-8: integrity.recheck_before_review is a key that TOML and env override."""
+    assert Settings().integrity.recheck_before_review is True
+    write_config(tmp_path, "[integrity]\nrecheck_before_review = false\n")
+    assert Settings().integrity.recheck_before_review is False
+    monkeypatch.setenv("RESEARCH_MCP_INTEGRITY__RECHECK_BEFORE_REVIEW", "true")
+    assert Settings().integrity.recheck_before_review is True
+    write_config(tmp_path, "[integrity]\nunknown = 1\n")
+    with pytest.raises(ValidationError, match="integrity.unknown"):
+        Settings()
+
+
 def test_typed_web_source_defaults() -> None:
     """@spec PLAT-8: Typed SourceSettings input gets the same web defaults as a table."""
     typed = Settings(
@@ -217,6 +232,7 @@ def test_typed_web_source_defaults() -> None:
         ("LIMITS__RESPONSE_BYTES", "0", "limits.response_bytes"),
         ("WEB__STRATEGY", "random", "web.strategy"),
         ("CITE__DOI_NEGOTIATION", "maybe", "cite.doi_negotiation"),
+        ("INTEGRITY__RECHECK_BEFORE_REVIEW", "maybe", "integrity.recheck_before_review"),
         ("ARCHIVE__TARGET", "relative/path", "archive.target"),
         ("SITE_SETS", '{"Bad-Name": []}', "site_sets"),
     ],

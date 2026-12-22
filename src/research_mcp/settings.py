@@ -157,6 +157,12 @@ class CiteSettings(_Config):
     doi_negotiation: bool = True
 
 
+class IntegritySettings(_Config):
+    # LLD-platform-v4 7.1; for the cache review builder (M2, not built yet), which calls
+    # IntegrityService.recheck_cache() before each batch when this is on (LLD-search-v5 5.10).
+    recheck_before_review: bool = True
+
+
 class LoggingSettings(_Config):
     debug: bool = False
 
@@ -309,6 +315,7 @@ class Settings(BaseSettings):
     limits: LimitSettings = Field(default_factory=LimitSettings)
     federation: FederationSettings = Field(default_factory=FederationSettings)
     cite: CiteSettings = Field(default_factory=CiteSettings)
+    integrity: IntegritySettings = Field(default_factory=IntegritySettings)
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
     cache: CacheSettings = Field(default_factory=CacheSettings)
     archive: ArchiveSettings = Field(default_factory=ArchiveSettings)
