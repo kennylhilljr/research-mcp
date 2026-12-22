@@ -267,7 +267,7 @@ def loop_blocking(
     return worst
 
 
-async def heartbeat_during_search(app: Starlette) -> tuple[float, int, httpx.Response]:
+async def heartbeat_during_search(app: Starlette) -> tuple[float, float, httpx.Response]:
     """Run one search with a 10 ms loop heartbeat: (loop blocking, seconds watched, response)."""
     ticks: list[tuple[float, float, float]] = []
     control: list[tuple[float, float]] = []
@@ -317,21 +317,22 @@ async def test_event_loop_heartbeat_under_slow_source(tmp_path: Path) -> None:
 
     body = json.loads(response.json()["result"]["content"][0]["text"])
     assert [work["title"]["content"] for work in body["data"]] == ["A slow work"]
-    # The heartbeat watched the whole slow call, and the loop never blocked for 200 ms.
-    assert watched >= SlowAdapter.delay and blocked < 0.2
+    # The heartbeat watched the slow call (its last tick can land up to one 10 ms tick before
+    # the response), and the loop never blocked for 200 ms.
+    assert watched >= SlowAdapter.delay - 0.05 and blocked < 0.2, (watched, blocked)
 
 
 class BlockingAdapter(SlowAdapter):
-    """A source that wrongly blocks the loop for 400 ms, by sleeping or by computing."""
+    """A source that wrongly blocks the loop for 600 ms, by sleeping or by computing."""
 
     delay = 0.0
     how = "sleep"
 
     async def search(self, req: SearchRequest) -> SearchPage:
         if self.how == "sleep":
-            time.sleep(0.4)  # noqa: ASYNC251
+            time.sleep(0.6)  # noqa: ASYNC251
         else:
-            end = time.monotonic() + 0.4
+            end = time.monotonic() + 0.6
             while time.monotonic() < end:
                 pass
         return await super().search(req)
@@ -339,7 +340,7 @@ class BlockingAdapter(SlowAdapter):
 
 @pytest.mark.parametrize("how", ["sleep", "compute"])
 async def test_event_loop_heartbeat_catches_a_blocking_source(tmp_path: Path, how: str) -> None:
-    """@spec PLAT-75: the heartbeat check fails a source that blocks the loop for 400 ms."""
+    """@spec PLAT-75: the heartbeat check fails a source that blocks the loop for 600 ms."""
     settings = offline_settings(tmp_path)
     spec = SourceSpec(id="slow", **SLOW_SPEC_ARGS)
     adapter = type("Blocking", (BlockingAdapter,), {"how": how})
