@@ -108,10 +108,10 @@
     <text x="165" y="312" fill="#38bdf8" text-anchor="middle">cross-source search</text>
 
     <rect x="244" y="295" width="120" height="26" rx="13" fill="#1c2d3e" stroke="#2dd4bf" stroke-width="1" opacity="0.8"/>
-    <text x="304" y="312" fill="#2dd4bf" text-anchor="middle">document cache</text>
+    <text x="304" y="312" fill="#2dd4bf" text-anchor="middle">source health</text>
 
     <rect x="376" y="295" width="100" height="26" rx="13" fill="#1c2d3e" stroke="#7dd3fc" stroke-width="1" opacity="0.8"/>
-    <text x="426" y="312" fill="#7dd3fc" text-anchor="middle">localhost UI</text>
+    <text x="426" y="312" fill="#7dd3fc" text-anchor="middle">citations</text>
   </g>
 
   <!-- Version badge -->
