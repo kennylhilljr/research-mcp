@@ -8,7 +8,10 @@ from urllib.parse import urlsplit
 import pytest
 from pydantic import ValidationError
 
+from research_mcp.platform.jobs import JobContext, JobKind, JobService
+from research_mcp.platform.stores import STATE_MIGRATIONS, Database, Migrator, StateStore
 from research_mcp.settings import NotifySettings, Settings, SourceSettings
+from research_mcp.testing.clock import FakeClock
 
 
 @pytest.fixture(autouse=True)
@@ -221,6 +224,31 @@ def test_feature_flags_from_toml_and_environment(
     assert getattr(getattr(Settings(), section), key) is False
     monkeypatch.setenv(f"RESEARCH_MCP_{section.upper()}__{key.upper()}", "true")
     assert getattr(getattr(Settings(), section), key) is True
+
+
+async def test_fetch_many_and_crawl_site_kinds_persist(tmp_path: Path) -> None:
+    """@spec PLAT-74: the fetch_many and crawl_site kinds are stored under their LLD names."""
+    db = Database(tmp_path / "state.db")
+    await db.open(Migrator(STATE_MIGRATIONS))
+    try:
+        store = StateStore(db)
+
+        async def done(job: JobContext) -> None:
+            return None
+
+        handlers = {JobKind.FETCH_MANY: done, JobKind.CRAWL_SITE: done}
+        clock = FakeClock(datetime(2026, 10, 24, 12, tzinfo=UTC))
+        async with JobService(store, clock, handlers) as jobs:
+            for kind, name in [
+                (JobKind.FETCH_MANY, "fetch_many"),
+                (JobKind.CRAWL_SITE, "crawl_site"),
+            ]:
+                job_id = await jobs.submit(kind, {})
+                await jobs.wait(job_id)
+                row = await store.job_get(job_id)
+                assert row is not None and row.kind == name
+    finally:
+        await db.close()
 
 
 def test_typed_web_source_defaults() -> None:

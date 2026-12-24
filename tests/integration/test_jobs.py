@@ -11,7 +11,7 @@ import anyio
 import pytest
 
 from research_mcp.core.errors import ErrorCode, ToolError
-from research_mcp.platform.jobs import JobContext, JobKind, JobService
+from research_mcp.platform.jobs import JobContext, JobService
 from research_mcp.platform.stores import STATE_MIGRATIONS, Database, Migrator, StateStore
 from research_mcp.testing.clock import FakeClock
 
@@ -29,25 +29,6 @@ async def until(check: Callable[[], Awaitable[bool]], *, limit_s: float = 5.0) -
     with anyio.fail_after(limit_s):
         while not await check():  # noqa: ASYNC110 - polling persisted state
             await anyio.sleep(0.01)
-
-
-async def test_fetch_many_and_crawl_site_kinds_persist(tmp_path: Path) -> None:
-    """@spec PLAT-74: the fetch_many and crawl_site kinds are stored under their LLD names."""
-    store = await open_store(tmp_path / "state.db")
-
-    async def done(job: JobContext) -> None:
-        return None
-
-    handlers = {JobKind.FETCH_MANY: done, JobKind.CRAWL_SITE: done}
-    async with JobService(store, FakeClock(NOW), handlers) as jobs:
-        for kind, name in [
-            (JobKind.FETCH_MANY, "fetch_many"),
-            (JobKind.CRAWL_SITE, "crawl_site"),
-        ]:
-            job_id = await jobs.submit(kind, {})
-            await jobs.wait(job_id)
-            row = await store.job_get(job_id)
-            assert row is not None and row.kind == name
 
 
 async def test_submit_status_progress_cancel_persist(tmp_path: Path) -> None:
