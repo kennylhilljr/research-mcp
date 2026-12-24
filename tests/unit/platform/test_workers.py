@@ -25,7 +25,11 @@ from research_mcp.testing.workers import FakeWorkerRunner
 SECRET_TEXT = "private-document-text"
 
 CHILD = """
-import os, sys, time, types
+import dataclasses, os, sys, time, types
+
+@dataclasses.dataclass
+class Vector:
+    values: list
 
 def chunk(mode="echo", **kwargs):
     if mode == "echo":
@@ -43,6 +47,9 @@ def chunk(mode="echo", **kwargs):
             pass
     if mode == "big":
         return "x" * 100_000
+    if mode == "nonfinite":
+        value = float(kwargs["value"])
+        return Vector([value]) if kwargs["model"] else [value]
     if mode == "env":
         return sorted(os.environ)
     if mode == "gate":
@@ -167,6 +174,39 @@ async def test_invalid_output(output: str, caplog: pytest.LogCaptureFixture) -> 
     assert await _failure(runner, caplog, {}) == "invalid_output"
 
 
+@pytest.mark.parametrize(
+    "output",
+    ['{"result":[NaN]}', '{"result":Infinity}', '{"result":{"a":-Infinity}}', '{"result":1e999}'],
+    ids=["nan", "infinity", "negative-infinity", "overflow"],
+)
+async def test_non_finite_output_is_invalid(output: str, caplog: pytest.LogCaptureFixture) -> None:
+    """@spec CACHE-14: a number that strict JSON cannot hold is not a result."""
+    runner = WorkerRunner(command=(sys.executable, "-c", f"print({output!r}, end='')"))
+
+    assert await _failure(runner, caplog, {}) == "invalid_output"
+
+
+@pytest.mark.parametrize("model", [False, True], ids=["list", "dataclass"])
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+async def test_child_does_not_write_non_finite_numbers(
+    value: str, model: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """@spec CACHE-14: a task returning a non-finite number fails in the child."""
+    payload = {"mode": "nonfinite", "value": value, "model": model}
+
+    assert await _failure(_runner(), caplog, payload) == "crash"
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+async def test_fake_rejects_non_finite_results(value: float) -> None:
+    """@spec CACHE-14: the fake refuses the results a real child cannot send."""
+    fake = FakeWorkerRunner(tasks={"embed": lambda: [value]})
+
+    with pytest.raises(ToolError) as raised:
+        await fake.run("embed", {})
+    assert raised.value.code is ErrorCode.EXTRACT_FAILED
+
+
 async def test_child_that_cannot_start(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     """@spec CACHE-14: a failure to start the child is an extraction failure."""
     runner = WorkerRunner(command=(str(tmp_path / "missing"),))
@@ -213,6 +253,34 @@ async def test_at_most_two_run_at_once(tmp_path: Path) -> None:
 
     assert results == ["released"] * 3
     assert started() == 3
+
+
+async def test_a_queued_call_is_not_serialized(tmp_path: Path) -> None:
+    """@spec CACHE-14: a call waiting for a slot holds no encoded copy of its input."""
+    runner = _runner()
+    serialized: list[bool] = []
+    results: list[Any] = []
+
+    class Document(dict[str, str]):
+        def items(self) -> Any:  # the JSON encoder reads a dict subclass through this
+            serialized.append(True)
+            return super().items()
+
+    async def run(payload: dict[str, Any]) -> None:
+        results.append(await runner.run("chunk", payload))
+
+    gate = {"mode": "gate", "folder": str(tmp_path)}
+    async with anyio.create_task_group() as group:
+        group.start_soon(run, gate)
+        group.start_soon(run, gate)
+        await _until(lambda: len(list(tmp_path.glob("started-*"))) == 2)
+        group.start_soon(run, {"document": Document(text="queued")})
+        await anyio.sleep(0.5)
+        assert serialized == []
+        (tmp_path / "go").touch()
+
+    assert serialized
+    assert {"document": {"text": "queued"}} in results
 
 
 async def test_cancelling_the_caller_kills_and_reaps_the_child() -> None:

@@ -12,6 +12,7 @@ import contextlib
 import importlib
 import json
 import logging
+import math
 import os
 import resource
 import signal
@@ -174,9 +175,10 @@ class WorkerRunner:
         and ``ValueError`` for a task that is not listed.
         """
         check_task(task)
-        request = {"cpu_seconds": self.cpu_seconds, "input": dict(payload)}
-        data = await anyio.to_thread.run_sync(lambda: json.dumps(request).encode())
         async with self._slots:
+            # Encoded only once admitted, so queued calls hold no second copy of a document.
+            request = {"cpu_seconds": self.cpu_seconds, "input": dict(payload)}
+            data = await anyio.to_thread.run_sync(lambda: json.dumps(request).encode())
             try:
                 output = await self._run_child(task, data)
                 return await anyio.to_thread.run_sync(_parse_result, output)
@@ -229,9 +231,22 @@ class WorkerRunner:
         return run.output
 
 
+def encode_result(value: Any) -> str:
+    """Strict JSON: a non-finite number raises ``ValueError``."""
+    return json.dumps(value, default=to_jsonable_python, allow_nan=False)
+
+
+def _finite(text: str) -> float:
+    """Refuse ``NaN``, ``Infinity`` and numbers too large for a float."""
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite number")
+    return number
+
+
 def _parse_result(output: bytearray) -> Any:
     try:
-        reply = json.loads(output)
+        reply = json.loads(output, parse_float=_finite, parse_constant=_finite)
     except (ValueError, RecursionError):
         raise _Failed("invalid_output") from None
     if not isinstance(reply, dict) or set(reply) != {"result"}:
@@ -262,7 +277,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     request = json.loads(sys.stdin.buffer.read())
     _limit_cpu(request["cpu_seconds"])
     result = resolve_task(arguments[0])(**request["input"])
-    reply = json.dumps({"result": result}, default=to_jsonable_python)
+    reply = encode_result({"result": result})
     with os.fdopen(reply_fd, "wb") as out:
         out.write(reply.encode())
     return 0

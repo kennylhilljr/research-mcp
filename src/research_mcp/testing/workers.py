@@ -4,9 +4,13 @@ import json
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from pydantic_core import to_jsonable_python
-
-from research_mcp.platform.workers import WorkerRunner, check_task, extract_failed, resolve_task
+from research_mcp.platform.workers import (
+    WorkerRunner,
+    check_task,
+    encode_result,
+    extract_failed,
+    resolve_task,
+)
 
 
 class FakeWorkerRunner(WorkerRunner):
@@ -35,6 +39,6 @@ class FakeWorkerRunner(WorkerRunner):
             raise extract_failed()
         try:
             function = self.tasks.get(task) or resolve_task(task)
-            return json.loads(json.dumps(function(**request), default=to_jsonable_python))
+            return json.loads(encode_result(function(**request)))
         except Exception:  # noqa: BLE001 (a child turns any task error into this)
             raise extract_failed() from None
