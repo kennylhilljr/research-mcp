@@ -191,13 +191,11 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
     async def run() -> doctor_service.DoctorReport:
         runner = doctor_service.DoctorRunner(settings)
-        return await runner.run(liveness=args.liveness, quick=args.quick)
+        report = await runner.run(liveness=args.liveness, quick=args.quick)
+        return await runner.notify(report) if args.notify else report
 
     report = anyio.run(run)
     _print_doctor_report(report, as_json=args.json)
-    if args.notify:
-        # HLTH-41 (the notification side of --notify) ships with the health component in M2.
-        print("research-mcp doctor --notify: not yet available in M0", file=sys.stderr)
     return report.exit_code
 
 

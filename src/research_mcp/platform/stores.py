@@ -431,6 +431,15 @@ class NotificationRow(_Row):
     dedupe_key: str
 
 
+class MaintenanceRunRow(_Row):
+    """A row of ``state.db.maintenance_runs``."""
+
+    ts: datetime
+    check_name: str
+    ok: bool
+    detail: str | None = None
+
+
 class WorkCiteRow(_Row):
     """The ``cache.db.works`` columns that cite and integrity read (LLD-search-v3 3, 5.9, 5.10)."""
 
@@ -554,6 +563,22 @@ class StateStore:
             await _run(
                 conn, _insert(SourceHealthRow, "source_health", "INSERT OR REPLACE"), row.to_db()
             )
+
+    # Maintenance runs: the memory of ``doctor --notify`` (LLD-health-v3 5.9)
+
+    async def maintenance_run_put(self, row: MaintenanceRunRow) -> None:
+        async with self.db.write() as conn:
+            await _run(conn, _insert(MaintenanceRunRow, "maintenance_runs"), row.to_db())
+
+    async def maintenance_run_latest(self, check_name: str) -> MaintenanceRunRow | None:
+        """The row of ``check_name`` inserted last, whatever its ``ts`` says."""
+        rows = await self._fetch(
+            MaintenanceRunRow,
+            "maintenance_runs",
+            " WHERE check_name = ? ORDER BY rowid DESC LIMIT 1",
+            (check_name,),
+        )
+        return rows[0] if rows else None
 
     # Searches (LLD-search-v3 5.11; SRCH-FR-9)
 
