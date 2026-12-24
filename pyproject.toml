@@ -50,6 +50,9 @@ dev = [
     "google-auth",
     # The cite extra's CSL processor, so the text citation tests run in CI.
     "citeproc-py",
+    # The pdf and embeddings extras' libraries, so the extraction and vector tests run in CI.
+    "pymupdf",
+    "numpy",
 ]
 
 [build-system]
@@ -91,5 +94,16 @@ python_version = "3.12"
 files = ["src"]
 
 [[tool.mypy.overrides]]
-module = ["fitz.*", "fastembed.*", "objc.*", "Foundation.*", "selectolax.*", "google.*"]
+module = [
+    "fitz.*",
+    "fastembed.*",
+    "objc.*",
+    "Foundation.*",
+    "AppKit.*",
+    "Cocoa.*",
+    "CoreFoundation.*",
+    "PyObjCTools.*",
+    "selectolax.*",
+    "google.*",
+]
 ignore_missing_imports = true

@@ -8,7 +8,10 @@ from urllib.parse import urlsplit
 import pytest
 from pydantic import ValidationError
 
+from research_mcp.platform.jobs import JobContext, JobKind, JobService
+from research_mcp.platform.stores import STATE_MIGRATIONS, Database, Migrator, StateStore
 from research_mcp.settings import NotifySettings, Settings, SourceSettings
+from research_mcp.testing.clock import FakeClock
 
 
 @pytest.fixture(autouse=True)
@@ -98,12 +101,15 @@ def test_defaults(tmp_path: Path) -> None:
             "batch_open_hours": 24,
             "reask_days": 7,
             "trash_days": 7,
+            "crawl_enabled": True,
+            "collections_enabled": True,
         },
         "archive": {
             "target": "auto",
             "confirmed_path": None,
             "subfolder": "Research Archive/{year}",
             "fallback": "~/Research Archive/{year}",
+            "reindex_enabled": True,
         },
         "notify": {"macos": True, "webhook_url": None, "quiet_hours": "21:00-08:00"},
         "disk": {
@@ -203,6 +209,46 @@ def test_integrity_recheck_before_review_from_toml_and_environment(
     write_config(tmp_path, "[integrity]\nunknown = 1\n")
     with pytest.raises(ValidationError, match="integrity.unknown"):
         Settings()
+
+
+@pytest.mark.parametrize(
+    ("section", "key"),
+    [("cache", "crawl_enabled"), ("cache", "collections_enabled"), ("archive", "reindex_enabled")],
+)
+def test_feature_flags_from_toml_and_environment(
+    section: str, key: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """@spec PLAT-8: The M2 feature flags default on; TOML and env override them."""
+    assert getattr(getattr(Settings(), section), key) is True
+    write_config(tmp_path, f"[{section}]\n{key} = false\n")
+    assert getattr(getattr(Settings(), section), key) is False
+    monkeypatch.setenv(f"RESEARCH_MCP_{section.upper()}__{key.upper()}", "true")
+    assert getattr(getattr(Settings(), section), key) is True
+
+
+async def test_fetch_many_and_crawl_site_kinds_persist(tmp_path: Path) -> None:
+    """@spec PLAT-74: the fetch_many and crawl_site kinds are stored under their LLD names."""
+    db = Database(tmp_path / "state.db")
+    await db.open(Migrator(STATE_MIGRATIONS))
+    try:
+        store = StateStore(db)
+
+        async def done(job: JobContext) -> None:
+            return None
+
+        handlers = {JobKind.FETCH_MANY: done, JobKind.CRAWL_SITE: done}
+        clock = FakeClock(datetime(2026, 10, 24, 12, tzinfo=UTC))
+        async with JobService(store, clock, handlers) as jobs:
+            for kind, name in [
+                (JobKind.FETCH_MANY, "fetch_many"),
+                (JobKind.CRAWL_SITE, "crawl_site"),
+            ]:
+                job_id = await jobs.submit(kind, {})
+                await jobs.wait(job_id)
+                row = await store.job_get(job_id)
+                assert row is not None and row.kind == name
+    finally:
+        await db.close()
 
 
 def test_typed_web_source_defaults() -> None:
