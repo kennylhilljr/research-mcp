@@ -174,6 +174,9 @@ class CacheSettings(_Config):
     batch_open_hours: int = Field(default=24, gt=0)
     reask_days: int = Field(default=7, gt=0)
     trash_days: int = Field(default=7, gt=0)
+    # LLD-cache-v2 section 7; off makes crawl_site and collections answer `disabled` (M2).
+    crawl_enabled: bool = True
+    collections_enabled: bool = True
 
 
 class ArchiveSettings(_Config):
@@ -181,6 +184,8 @@ class ArchiveSettings(_Config):
     confirmed_path: Path | None = None
     subfolder: str = "Research Archive/{year}"
     fallback: str = "~/Research Archive/{year}"
+    # LLD-cache-v2 section 7; off refuses the archive rebuild job with `disabled` (M2).
+    reindex_enabled: bool = True
 
     @field_validator("target")
     @classmethod

@@ -46,6 +46,8 @@ class JobKind(StrEnum):
     REEMBED_MISSING = "reembed_missing"
     CLEAN_ORPHANS = "clean_orphans"
     BACKUP_STATE = "backup_state"
+    FETCH_MANY = "fetch_many"
+    CRAWL_SITE = "crawl_site"
 
 
 class Job(BaseModel):
