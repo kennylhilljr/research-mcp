@@ -1,0 +1,434 @@
+"""The document lifecycle of LLD-cache-v2 5.5 (CACHE-30).
+
+``LifecycleService.transition`` is the only code that changes the state of a document; every
+caller goes through it. It changes database rows only: moving and deleting files belongs to
+the trash and archive services. Whether a review batch is open lives in ``state.db`` (3.3),
+so the caller checks that before it sends a review event.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable, Sequence
+from contextlib import nullcontext
+from datetime import datetime, timedelta
+from enum import StrEnum
+from typing import Any, NamedTuple, cast
+
+import aiosqlite
+from pydantic import BaseModel, ConfigDict
+
+from research_mcp.core.errors import ErrorCode
+from research_mcp.core.models import Clock
+from research_mcp.platform.stores import Database
+from research_mcp.services.cache import (
+    NO_STATE,
+    DocumentRow,
+    DocumentsRepo,
+    DocumentState,
+    FileRow,
+    OutboxRepo,
+)
+from research_mcp.settings import CacheSettings
+
+# Whether a pinning collection holds the work, read on the open transaction.
+PinnedByCollection = Callable[[aiosqlite.Connection, str], Awaitable[bool]]
+
+
+class Event(StrEnum):
+    """What happens to a document. The numbers are the rows of LLD-cache-v2 5.5."""
+
+    FETCH = "fetch"  # 1
+    REVIEW_DUE = "review_due"  # 2, 3
+    ARCHIVE = "archive"  # 4, 10: the request
+    ARCHIVE_VERIFIED = "archive_verified"  # 4, 10: the archive job verified the copy
+    DISCARD = "discard"  # 5, 6
+    KEEP = "keep"  # 7
+    PIN = "pin"  # 8, 12
+    BATCH_CLOSE = "batch_close"  # 9
+    RESTORE = "restore"  # 11
+    UNPIN = "unpin"  # 13
+    COLLECTION_ADD = "collection_add"  # 8, 14
+    COLLECTION_REMOVE = "collection_remove"  # 15
+    PURGE = "purge"  # 16
+
+
+# Events with a fixed actor. ARCHIVE_VERIFIED keeps the actor recorded by the request.
+_SYSTEM_EVENTS = {
+    Event.REVIEW_DUE: ("system", "system"),
+    Event.BATCH_CLOSE: ("system", "system"),
+    Event.COLLECTION_ADD: ("system", "system"),
+    Event.COLLECTION_REMOVE: ("system", "system"),
+    Event.PURGE: ("system", "purge"),
+}
+_PEOPLE = {("owner", "ui"), ("agent", "mcp")}
+_ACTIVE = ("cached", "pinned", "expiring", "kept")
+
+
+class TransitionResult(NamedTuple):
+    """``state`` is the state now, also when nothing was done; ``None`` for no document."""
+
+    ok: bool
+    from_state: str | None
+    state: DocumentState | None
+    code: ErrorCode | None = None
+
+
+class ActionResult(BaseModel):
+    """One item of ``LibraryActionResult``; ``kept_by_collection`` marks an unpin that a
+    pinning collection overrides."""
+
+    model_config = ConfigDict(frozen=True, defer_build=True)
+
+    id: str
+    ok: bool
+    state: DocumentState | None = None
+    job_id: str | None = None
+    code: ErrorCode | None = None
+    kept_by_collection: bool = False
+
+
+class DocSummary(BaseModel):
+    model_config = ConfigDict(frozen=True, defer_build=True)
+
+    doc_id: str
+    state: DocumentState
+    cached_at: datetime
+    expires_at: datetime | None
+    next_ask_at: datetime | None
+    pinned_at: datetime | None
+    archived_at: datetime | None
+    discarded_at: datetime | None
+    trash_until: datetime | None
+    purged_at: datetime | None
+    archive_path: str | None
+
+
+class LifecycleService:
+    def __init__(
+        self,
+        db: Database,
+        *,
+        clock: Clock,
+        settings: CacheSettings,
+        pinned_by: PinnedByCollection,
+    ) -> None:
+        self.db = db
+        self.clock = clock
+        self.settings = settings
+        self.pinned_by = pinned_by
+        self.documents = DocumentsRepo(db)
+        self.outbox = OutboxRepo()
+
+    # @spec CACHE-30
+    async def transition(
+        self,
+        doc_id: str,
+        event: Event,
+        *,
+        decided_by: str | None = None,
+        channel: str | None = None,
+        batch_id: str | None = None,
+        archive_path: str | None = None,
+        archive_fallback: bool = False,
+        new: tuple[DocumentRow, FileRow] | None = None,
+        conn: aiosqlite.Connection | None = None,
+    ) -> TransitionResult:
+        """Apply ``event`` to one document in one ``cache.db`` transaction.
+
+        A transition that the table does not allow from the stored state changes nothing and
+        returns ``ok=False`` with that state. A successful one writes an outbox row, except
+        where the table leaves the document as it is (rows 13 and 15, a repeated pin).
+
+        ``decided_by`` and ``channel`` are required for what a person or agent asks for and
+        ignored for system events. ``batch_id`` is required for ``REVIEW_DUE`` and
+        ``BATCH_CLOSE``; on a review decision it must match the document's batch if given.
+        ``new`` is required for ``FETCH`` and ``archive_path`` for ``ARCHIVE_VERIFIED``.
+        Pass ``conn`` to join a transaction of ``Database.write()``.
+        """
+        decided_by, channel = _actor(event, decided_by, channel)
+        _require(doc_id, event, batch_id, archive_path, new)
+
+        async with nullcontext(conn) if conn else self.db.write() as writer:
+            document = await self.documents.get(doc_id, conn=writer)
+            if event is Event.FETCH:
+                if document is not None:
+                    return _refused(document.state)
+                # ``_require`` and ``_actor`` checked ``new`` and the actor.
+                row, file = cast("tuple[DocumentRow, FileRow]", new)
+                return await self._create(writer, row, file, str(decided_by), str(channel))
+            if document is None:
+                return TransitionResult(False, None, None, ErrorCode.NOT_FOUND)
+
+            now = self.clock.now()
+            changes = await self._changes(writer, document, event, now, decided_by, batch_id)
+            if changes is None:
+                return _refused(document.state)
+            if event is Event.ARCHIVE_VERIFIED:
+                changes |= {"archive_path": archive_path, "archive_fallback": archive_fallback}
+                decided_by = document.decided_by or "system"
+                channel = document.decided_channel or "system"
+            state: DocumentState = changes.get("state", document.state)
+            if not changes and event is not Event.ARCHIVE:
+                return TransitionResult(True, document.state, state)
+            decided_by, channel = str(decided_by), str(channel)  # set for every event above
+            changes |= {"decided_by": decided_by, "decided_channel": channel}
+            await self._update(writer, document.model_copy(update=changes), list(changes))
+
+            in_review = "expiring" in (document.state, state)
+            record = (
+                self.outbox.add_decision if event is Event.ARCHIVE else self.outbox.add_transition
+            )
+            await record(
+                writer,
+                doc_id=doc_id,
+                batch_id=(batch_id or document.review_batch_id) if in_review else None,
+                from_state=document.state,
+                to_state="archived" if event is Event.ARCHIVE else state,
+                decided_by=decided_by,
+                channel=channel,
+                ts=now,
+            )
+            return TransitionResult(True, document.state, state)
+
+    async def _changes(
+        self,
+        conn: aiosqlite.Connection,
+        document: DocumentRow,
+        event: Event,
+        now: datetime,
+        decided_by: str | None,
+        batch_id: str | None,
+    ) -> dict[str, Any] | None:
+        """The columns ``event`` sets besides ``decided_*``; ``None`` when it is not allowed."""
+        in_batch = document.state == "expiring" and document.review_batch_id == batch_id
+        if batch_id is not None and event is not Event.REVIEW_DUE and not in_batch:
+            return None
+        match event:
+            case Event.REVIEW_DUE:
+                return self._review_due(document, now, batch_id)
+            case Event.KEEP | Event.BATCH_CLOSE:
+                return self._unanswered_or_kept(document, event, now)
+            case Event.ARCHIVE | Event.ARCHIVE_VERIFIED:
+                return _archive(document, event, now)
+            case Event.DISCARD | Event.RESTORE | Event.PURGE:
+                return self._trash(document, event, now, decided_by)
+            case Event.PIN | Event.COLLECTION_ADD:
+                return _pinned(document, event, now)
+            case Event.UNPIN | Event.COLLECTION_REMOVE:
+                return await self._unpinned(conn, document, event, now)
+        return None
+
+    def _fresh(self, now: datetime) -> datetime:
+        return now + timedelta(days=self.settings.retention_days)
+
+    def _review_due(
+        self, document: DocumentRow, now: datetime, batch_id: str | None
+    ) -> dict[str, Any] | None:
+        """Rows 2 and 3."""
+        lead = timedelta(days=self.settings.review_lead_days)
+        expires, ask = document.expires_at, document.next_ask_at
+        changes = {"state": "expiring", "review_batch_id": batch_id, "next_ask_at": None}
+        if document.state == "cached" and expires is not None and expires - now <= lead:
+            return changes
+        if document.state == "kept" and ask is not None and ask <= now:
+            return changes | {"reask_count": document.reask_count + 1}
+        return None
+
+    def _unanswered_or_kept(
+        self, document: DocumentRow, event: Event, now: datetime
+    ) -> dict[str, Any] | None:
+        """Rows 7 and 9."""
+        if document.state != "expiring" or _requested(document):
+            return None
+        if event is Event.KEEP:
+            return {"state": "cached", "expires_at": self._fresh(now)}
+        reask = timedelta(days=self.settings.reask_days)
+        return {"state": "kept", "next_ask_at": now + reask}
+
+    def _trash(
+        self, document: DocumentRow, event: Event, now: datetime, decided_by: str | None
+    ) -> dict[str, Any] | None:
+        """Rows 5, 6, 11 and 16."""
+        state, until = document.state, document.trash_until
+        if event is Event.DISCARD:
+            # Outside a review only the owner discards, on the UI Cache page.
+            owner = decided_by == "owner" and state in ("cached", "pinned", "kept")
+            if owner or (state == "expiring" and not _requested(document)):
+                return {
+                    "state": "discarded",
+                    "discarded_at": now,
+                    "trash_until": now + timedelta(days=self.settings.trash_days),
+                    "expires_at": None,
+                    "next_ask_at": None,
+                    "pinned_at": None,
+                    "pin_direct": False,
+                }
+        elif state == "discarded" and document.purged_at is None and until is not None:
+            if event is Event.PURGE and until <= now:
+                return {"purged_at": now}
+            if event is Event.RESTORE and now < until:
+                return {
+                    "state": "cached",
+                    "expires_at": self._fresh(now),
+                    "discarded_at": None,
+                    "trash_until": None,
+                }
+        return None
+
+    async def _unpinned(
+        self, conn: aiosqlite.Connection, document: DocumentRow, event: Event, now: datetime
+    ) -> dict[str, Any] | None:
+        """Rows 13 and 15."""
+        if document.state != "pinned":
+            return None
+        held = await self._held(conn, document.work_id)
+        unpin = event is Event.UNPIN
+        if held or (document.pin_direct and not unpin):
+            return {"pin_direct": False} if unpin and document.pin_direct else {}
+        return {
+            "state": "cached",
+            "expires_at": self._fresh(now),
+            "pinned_at": None,
+            "pin_direct": False,
+        }
+
+    async def _create(
+        self,
+        conn: aiosqlite.Connection,
+        document: DocumentRow,
+        file: FileRow,
+        decided_by: str,
+        channel: str,
+    ) -> TransitionResult:
+        """Row 1: insert the document as ``cached``, or ``pinned`` for a pinning collection."""
+        now = self.clock.now()
+        if await self._held(conn, document.work_id):
+            changes = _pin(now)
+            decided_by = channel = "system"
+        else:
+            changes = {"state": "cached", "expires_at": self._fresh(document.cached_at)}
+        changes |= {"decided_by": decided_by, "decided_channel": channel}
+        document = document.model_copy(update=changes)
+        await self.documents.insert(conn, document, file)
+        await self.outbox.add_transition(
+            conn,
+            doc_id=document.doc_id,
+            batch_id=None,
+            from_state=NO_STATE,
+            to_state=document.state,
+            decided_by=decided_by,
+            channel=channel,
+            ts=now,
+        )
+        return TransitionResult(True, NO_STATE, document.state)
+
+    async def _held(self, conn: aiosqlite.Connection, work_id: str | None) -> bool:
+        return work_id is not None and await self.pinned_by(conn, work_id)
+
+    async def _update(
+        self, conn: aiosqlite.Connection, document: DocumentRow, columns: Sequence[str]
+    ) -> None:
+        values = dict(zip(DocumentRow.columns(), document.to_db(), strict=True))
+        assignments = ", ".join(f"{name} = ?" for name in columns)
+        cursor = await conn.execute(
+            f"UPDATE documents SET {assignments} WHERE doc_id = ?",  # noqa: S608 (model fields)
+            (*(values[name] for name in columns), document.doc_id),
+        )
+        await cursor.close()
+
+    # @spec CACHE-30
+    async def set_pin(
+        self, doc_ids: list[str], pinned: bool, *, decided_by: str, channel: str
+    ) -> list[ActionResult]:
+        """Pin or unpin each document in its own transaction. An unpin of a document that a
+        pinning collection holds leaves it pinned and sets ``kept_by_collection``."""
+        event = Event.PIN if pinned else Event.UNPIN
+        results = []
+        for doc_id in doc_ids:
+            done = await self.transition(doc_id, event, decided_by=decided_by, channel=channel)
+            results.append(
+                ActionResult(
+                    id=doc_id,
+                    ok=done.ok,
+                    state=done.state,
+                    code=done.code,
+                    kept_by_collection=done.ok and not pinned and done.state == "pinned",
+                )
+            )
+        return results
+
+    async def summaries(self, work_ids: list[str]) -> dict[str, list[DocSummary]]:
+        """The documents of each work; a work with none has an empty list."""
+        found: dict[str, list[DocSummary]] = {}
+        for work_id in work_ids:
+            found[work_id] = [
+                DocSummary.model_validate(row.model_dump(include=set(DocSummary.model_fields)))
+                for row in await self.documents.list_by_work(work_id)
+            ]
+        return found
+
+
+def _actor(event: Event, decided_by: str | None, channel: str | None) -> tuple[str | None, ...]:
+    """Who acts; ``ARCHIVE_VERIFIED`` takes it from the document later."""
+    if event in _SYSTEM_EVENTS:
+        return _SYSTEM_EVENTS[event]
+    allowed = (decided_by, channel) in _PEOPLE
+    if event is Event.FETCH:
+        allowed = allowed or (decided_by, channel) == ("system", "system")
+    if event is not Event.ARCHIVE_VERIFIED and not allowed:
+        raise ValueError(f"{event}: not an actor: {decided_by!r} on {channel!r}")
+    return decided_by, channel
+
+
+def _require(
+    doc_id: str,
+    event: Event,
+    batch_id: str | None,
+    archive_path: str | None,
+    new: tuple[DocumentRow, FileRow] | None,
+) -> None:
+    """The arguments that only some events take."""
+    if event in (Event.REVIEW_DUE, Event.BATCH_CLOSE) and batch_id is None:
+        raise ValueError(f"{event} needs a batch_id")
+    if event is Event.ARCHIVE_VERIFIED and not archive_path:
+        raise ValueError(f"{event} needs an archive_path")
+    if event is Event.FETCH and (new is None or new[0].doc_id != doc_id):
+        raise ValueError(f"{event} needs the new document {doc_id}")
+
+
+def _requested(document: DocumentRow) -> bool:
+    """A review item whose decision is recorded (an archive request) takes no other one. An
+    item enters ``expiring`` as ``system``, so a person or agent there is that decision."""
+    return document.state == "expiring" and document.decided_by != "system"
+
+
+def _archive(document: DocumentRow, event: Event, now: datetime) -> dict[str, Any] | None:
+    """Rows 4 and 10: the request changes no column of its own."""
+    if document.state not in _ACTIVE:
+        return None
+    if event is Event.ARCHIVE:
+        return None if _requested(document) else {}
+    return {"state": "archived", "archived_at": now, "expires_at": None, "next_ask_at": None}
+
+
+def _pinned(document: DocumentRow, event: Event, now: datetime) -> dict[str, Any] | None:
+    """Rows 8, 12 and 14."""
+    state = document.state
+    if event is Event.COLLECTION_ADD:
+        if state == "pinned":
+            return {}
+        return _pin(now) if state in ("cached", "kept", "expiring") else None
+    # A direct pin of a collection's pin only records that it is direct.
+    if state == "pinned":
+        return {} if document.pin_direct else {"pin_direct": True}
+    if state in ("cached", "kept") or (state == "expiring" and not _requested(document)):
+        return _pin(now) | {"pin_direct": True}
+    return None
+
+
+def _pin(now: datetime) -> dict[str, Any]:
+    return {"state": "pinned", "pinned_at": now, "expires_at": None, "next_ask_at": None}
+
+
+def _refused(state: DocumentState) -> TransitionResult:
+    return TransitionResult(False, state, state, ErrorCode.INVALID_ARGUMENT)
