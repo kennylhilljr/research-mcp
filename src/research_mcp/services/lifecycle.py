@@ -5,9 +5,10 @@ caller goes through it. It changes database rows only: moving and deleting files
 the trash and archive services. Whether a review batch is open lives in ``state.db`` (3.3),
 so the caller checks that before it sends a review event.
 
-A pending archive request is ``archive_upload_state = 'pending'`` on a document that is not
-archived yet; the same value stays when the copy is verified and waits for its upload (5.7).
-So ``archive_upload_state`` tells about an upload only together with ``state = 'archived'``.
+A pending archive request is ``archive_upload_state = 'pending'`` with the id of the request in
+``archive_path``, on a document that is not archived yet. Once the copy is verified, the path of
+the copy replaces the id and ``pending`` means that it waits for its upload (5.7). So both
+columns describe an archived copy only together with ``state = 'archived'``.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from typing import Any, NamedTuple, cast
 
 import aiosqlite
 from pydantic import BaseModel, ConfigDict
+from ulid import ULID
 
 from research_mcp.core.errors import ErrorCode
 from research_mcp.core.models import Clock
@@ -66,6 +68,8 @@ _SYSTEM_EVENTS = {
 }
 _PEOPLE = {("owner", "ui"), ("agent", "mcp")}
 _ACTIVE = ("cached", "pinned", "expiring", "kept")
+# The columns of a document with neither an archived copy nor an archive request.
+_NO_ARCHIVE = {"archive_upload_state": None, "archive_path": None}
 
 
 class TransitionResult(NamedTuple):
@@ -75,6 +79,7 @@ class TransitionResult(NamedTuple):
     from_state: str | None
     state: DocumentState | None
     code: ErrorCode | None = None
+    request_id: str | None = None  # of an accepted ``ARCHIVE``
 
 
 class ActionResult(BaseModel):
@@ -134,6 +139,7 @@ class LifecycleService:
         batch_id: str | None = None,
         archive_path: str | None = None,
         archive_fallback: bool = False,
+        request_id: str | None = None,
         new: tuple[DocumentRow, FileRow] | None = None,
         conn: aiosqlite.Connection | None = None,
     ) -> TransitionResult:
@@ -153,12 +159,15 @@ class LifecycleService:
 
         While an archive request is pending, system events and review decisions are refused. A
         later action outside the review withdraws the request, so its verification is refused.
+        An accepted ``ARCHIVE`` returns a ``request_id``; the archive job hands it back with
+        ``ARCHIVE_VERIFIED``, which applies only while that same request is pending.
 
-        ``new`` is required for ``FETCH`` and ``archive_path`` for ``ARCHIVE_VERIFIED``.
+        ``new`` is required for ``FETCH``, and ``archive_path`` and ``request_id`` for
+        ``ARCHIVE_VERIFIED``.
         Pass ``conn`` to join a transaction of ``Database.write()``.
         """
         decided_by, channel = _actor(event, decided_by, channel)
-        _require(doc_id, event, batch_id, archive_path, new)
+        _require(doc_id, event, batch_id, archive_path, request_id, new)
 
         async with nullcontext(conn) if conn else self.db.write() as writer:
             document = await self.documents.get(doc_id, conn=writer)
@@ -172,7 +181,9 @@ class LifecycleService:
                 return TransitionResult(False, None, None, ErrorCode.NOT_FOUND)
 
             now = self.clock.now()
-            changes = await self._changes(writer, document, event, now, decided_by, batch_id)
+            changes = await self._changes(
+                writer, document, event, now, decided_by, batch_id, request_id
+            )
             if changes is None:
                 return _refused(document.state)
             if event is Event.ARCHIVE_VERIFIED:
@@ -200,7 +211,8 @@ class LifecycleService:
                 channel=channel,
                 ts=now,
             )
-            return TransitionResult(True, document.state, state)
+            requested = changes["archive_path"] if event is Event.ARCHIVE else None
+            return TransitionResult(True, document.state, state, request_id=requested)
 
     async def _changes(
         self,
@@ -210,6 +222,7 @@ class LifecycleService:
         now: datetime,
         decided_by: str | None,
         batch_id: str | None,
+        request_id: str | None,
     ) -> dict[str, Any] | None:
         """The columns ``event`` sets besides ``decided_*``; ``None`` when it is not allowed."""
         in_batch = document.state == "expiring" and document.review_batch_id == batch_id
@@ -217,14 +230,14 @@ class LifecycleService:
             return None
         pending = document.state in _ACTIVE and document.archive_upload_state == "pending"
         if event is Event.ARCHIVE_VERIFIED:
-            return _verified(now) if pending else None
+            return _verified(now) if pending and document.archive_path == request_id else None
         if pending and (
             document.state == "expiring" or event is Event.ARCHIVE or event in _SYSTEM_EVENTS
         ):
             return None
         changes = await self._row(conn, document, event, now, decided_by, batch_id)
         if pending and changes is not None:
-            changes["archive_upload_state"] = None
+            changes |= _NO_ARCHIVE
         return changes
 
     async def _row(
@@ -244,8 +257,9 @@ class LifecycleService:
                 return self._unanswered_or_kept(document, event, now)
             case Event.ARCHIVE:
                 # Rows 4 and 10: the state changes when the archive job verifies the copy.
-                allowed = _in_reach(document, batch_id)
-                return {"archive_upload_state": "pending"} if allowed else None
+                if not _in_reach(document, batch_id):
+                    return None
+                return {"archive_upload_state": "pending", "archive_path": f"request:{ULID()}"}
             case Event.DISCARD | Event.RESTORE | Event.PURGE:
                 return self._trash(document, event, now, decided_by, batch_id)
             case Event.PIN | Event.COLLECTION_ADD:
@@ -348,7 +362,8 @@ class LifecycleService:
             decided_by = channel = "system"
         else:
             changes = {"state": "cached", "expires_at": self._fresh(document.cached_at)}
-        changes |= {"decided_by": decided_by, "decided_channel": channel}
+        # Only an accepted ARCHIVE makes an archive request, never the row of the caller.
+        changes |= _NO_ARCHIVE | {"decided_by": decided_by, "decided_channel": channel}
         document = document.model_copy(update=changes)
         await self.documents.insert(conn, document, file)
         await self.outbox.add_transition(
@@ -402,11 +417,15 @@ class LifecycleService:
         """The documents of each work; a work with none has an empty list."""
         found: dict[str, list[DocSummary]] = {}
         for work_id in work_ids:
-            found[work_id] = [
-                DocSummary.model_validate(row.model_dump(include=set(DocSummary.model_fields)))
-                for row in await self.documents.list_by_work(work_id)
-            ]
+            found[work_id] = [_summary(row) for row in await self.documents.list_by_work(work_id)]
         return found
+
+
+def _summary(document: DocumentRow) -> DocSummary:
+    summary = DocSummary.model_validate(document.model_dump(include=set(DocSummary.model_fields)))
+    if document.state == "archived":
+        return summary
+    return summary.model_copy(update={"archive_path": None})  # it may hold a request id
 
 
 def _actor(event: Event, decided_by: str | None, channel: str | None) -> tuple[str | None, ...]:
@@ -426,13 +445,14 @@ def _require(
     event: Event,
     batch_id: str | None,
     archive_path: str | None,
+    request_id: str | None,
     new: tuple[DocumentRow, FileRow] | None,
 ) -> None:
     """The arguments that only some events take."""
     if event in (Event.REVIEW_DUE, Event.BATCH_CLOSE, Event.KEEP) and batch_id is None:
         raise ValueError(f"{event} needs a batch_id")
-    if event is Event.ARCHIVE_VERIFIED and not archive_path:
-        raise ValueError(f"{event} needs an archive_path")
+    if event is Event.ARCHIVE_VERIFIED and not (archive_path and request_id):
+        raise ValueError(f"{event} needs an archive_path and a request_id")
     if event is Event.FETCH and (new is None or new[0].doc_id != doc_id):
         raise ValueError(f"{event} needs the new document {doc_id}")
 

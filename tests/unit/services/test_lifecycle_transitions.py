@@ -147,6 +147,7 @@ def _requested(actor: tuple[str, str] = OWNER, **fields: Any) -> dict[str, Any]:
     decided_by, channel = actor
     return {
         "archive_upload_state": "pending",
+        "archive_path": REQUEST,
         "decided_by": decided_by,
         "decided_channel": channel,
         **fields,
@@ -154,6 +155,7 @@ def _requested(actor: tuple[str, str] = OWNER, **fields: Any) -> dict[str, Any]:
 
 
 REVIEWED = {"batch_id": "b1"}
+REQUEST = "request:1"
 PINNED = {"state": "pinned", "expires_at": None, "pinned_at": NOW - DAY}
 TRASHED = {"expires_at": None, "discarded_at": NOW, "trash_until": NOW + TRASH}
 PINNED_NOW = {"expires_at": None, "pinned_at": NOW}
@@ -181,7 +183,7 @@ ROWS = [
         "archived",
         {"archived_at": NOW, "archive_path": "/drive/a.pdf", "expires_at": None},
         decided=AGENT,
-        args={"archive_path": "/drive/a.pdf"},
+        args={"archive_path": "/drive/a.pdf", "request_id": REQUEST},
     ),
     Row(Event.DISCARD, _expiring(), "discarded", TRASHED, AGENT, AGENT, REVIEWED),
     Row(Event.DISCARD, PINNED | {"pin_direct": True}, "discarded", TRASHED, OWNER, OWNER),
@@ -202,7 +204,7 @@ ROWS = [
         "archived",
         {"archived_at": NOW, "archive_path": "/drive/a.pdf", "expires_at": None},
         decided=OWNER,
-        args={"archive_path": "/drive/a.pdf"},
+        args={"archive_path": "/drive/a.pdf", "request_id": REQUEST},
     ),
     Row(
         Event.RESTORE,
@@ -304,17 +306,22 @@ ILLEGAL: dict[str, tuple[dict[str, Any], Event, dict[str, Any]]] = {
     "verify-cached-unrequested": (
         {"decided_by": "owner", "decided_channel": "ui"},
         Event.ARCHIVE_VERIFIED,
-        {"archive_path": "/a"},
+        {"archive_path": "/a", "request_id": REQUEST},
+    ),
+    "verify-other-request": (
+        _requested(),
+        Event.ARCHIVE_VERIFIED,
+        {"archive_path": "/a", "request_id": "request:0"},
     ),
     "verify-expiring-unrequested": (
         _expiring(),
         Event.ARCHIVE_VERIFIED,
-        {"archive_path": "/a"},
+        {"archive_path": "/a", "request_id": REQUEST},
     ),
     "verify-archived-twice": (
         _requested(state="archived", archive_path="/a"),
         Event.ARCHIVE_VERIFIED,
-        {"archive_path": "/b"},
+        {"archive_path": "/b", "request_id": REQUEST},
     ),
     "discard-archived": ({"state": "archived", "archive_path": "/a"}, Event.DISCARD, {}),
     "restore-too-late": (_discarded(trash_until=NOW), Event.RESTORE, {}),
@@ -414,13 +421,17 @@ async def test_archive_request_survives_a_collection_pin(
 ) -> None:
     """@spec CACHE-30: a pinning collection does not replace a pending archive decision."""
     await _store(db, **_expiring())
-    await service.transition(
+    asked = await service.transition(
         "doc-1", Event.ARCHIVE, decided_by="agent", channel="mcp", batch_id="b1"
     )
 
     added = await service.transition("doc-1", Event.COLLECTION_ADD)
     done = await service.transition(
-        "doc-1", Event.ARCHIVE_VERIFIED, archive_path="/drive/a.pdf", batch_id="b1"
+        "doc-1",
+        Event.ARCHIVE_VERIFIED,
+        archive_path="/drive/a.pdf",
+        batch_id="b1",
+        request_id=asked.request_id,
     )
 
     assert (added.ok, added.state) == (False, "expiring")
@@ -448,13 +459,76 @@ async def test_later_decision_withdraws_a_library_archive_request(
     later = await service.transition("doc-1", event, decided_by="owner", channel="ui")
     before = await _get(db)
 
-    stale = await service.transition("doc-1", Event.ARCHIVE_VERIFIED, archive_path="/a")
+    stale = await service.transition(
+        "doc-1", Event.ARCHIVE_VERIFIED, archive_path="/a", request_id=asked.request_id
+    )
 
     assert (asked.ok, later.ok, later.state) == (True, True, state)
     assert (stale.ok, stale.state) == (False, state)
     assert await _get(db) == before
-    assert (before.decided_by, before.archive_upload_state) == ("owner", None)
+    assert (before.decided_by, before.archive_upload_state, before.archive_path) == (
+        "owner",
+        None,
+        None,
+    )
     assert len(await _outbox(db)) == 2
+
+
+async def test_verification_belongs_to_one_archive_request(
+    db: Database, service: LifecycleService
+) -> None:
+    """@spec CACHE-30: a late verification of a withdrawn request does not meet a newer one."""
+    await _store(db)
+    first = await service.transition("doc-1", Event.ARCHIVE, decided_by="agent", channel="mcp")
+    await service.transition("doc-1", Event.PIN, decided_by="owner", channel="ui")
+    second = await service.transition("doc-1", Event.ARCHIVE, decided_by="owner", channel="ui")
+    before, events = await _get(db), await _outbox(db)
+
+    late = await service.transition(
+        "doc-1", Event.ARCHIVE_VERIFIED, archive_path="/drive/a.pdf", request_id=first.request_id
+    )
+    assert (late.ok, late.state) == (False, "pinned")
+    assert (await _get(db), await _outbox(db)) == (before, events)
+
+    done = await service.transition(
+        "doc-1", Event.ARCHIVE_VERIFIED, archive_path="/drive/b.pdf", request_id=second.request_id
+    )
+    document = await _get(db)
+    assert (done.ok, document.state, document.archive_path) == (True, "archived", "/drive/b.pdf")
+    assert (document.decided_by, document.decided_channel) == OWNER
+
+
+async def test_fetch_cannot_bring_an_archive_request(
+    db: Database, service: LifecycleService
+) -> None:
+    """@spec CACHE-30: only an accepted archive request allows a verification."""
+    new = (_document(archive_upload_state="pending", archive_path=REQUEST), _file())
+    await service.transition("doc-1", Event.FETCH, decided_by="system", channel="system", new=new)
+    before = await _get(db)
+
+    result = await service.transition(
+        "doc-1", Event.ARCHIVE_VERIFIED, archive_path="/drive/a.pdf", request_id=REQUEST
+    )
+
+    assert (before.archive_upload_state, before.archive_path) == (None, None)
+    assert (result.ok, result.state) == (False, "cached")
+    assert await _get(db) == before
+    assert len(await _outbox(db)) == 1
+
+
+async def test_verification_names_its_request(service: LifecycleService) -> None:
+    """@spec CACHE-30: a verification without a request id is a programming error."""
+    with pytest.raises(ValueError, match="request_id"):
+        await service.transition("doc-1", Event.ARCHIVE_VERIFIED, archive_path="/a")
+
+
+async def test_summaries_hide_a_pending_archive_request(
+    db: Database, service: LifecycleService
+) -> None:
+    """@spec CACHE-30: only an archived document has an archive path."""
+    await _store(db, **_requested())
+    ((summary,),) = (await service.summaries([WORK])).values()
+    assert (summary.state, summary.archive_path) == ("cached", None)
 
 
 async def test_archive_request_then_verification(db: Database, service: LifecycleService) -> None:
@@ -466,7 +540,9 @@ async def test_archive_request_then_verification(db: Database, service: Lifecycl
     )
     assert (asked.ok, asked.state) == (True, "expiring")
     assert (await _get(db)).decided_by == "agent"
-    done = await service.transition("doc-1", Event.ARCHIVE_VERIFIED, archive_path="/drive/a.pdf")
+    done = await service.transition(
+        "doc-1", Event.ARCHIVE_VERIFIED, archive_path="/drive/a.pdf", request_id=asked.request_id
+    )
 
     assert (done.ok, done.state) == (True, "archived")
     decision, change = await _outbox(db)
