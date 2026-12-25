@@ -175,7 +175,7 @@ class IntegrityService:
         self._works = works
         self._jobs = jobs
         if jobs is not None:
-            jobs.register(JobKind.INTEGRITY_RECHECK, self._recheck_job)
+            jobs.register(JobKind.INTEGRITY_RECHECK, self._recheck_job, resumable=True)
 
     # @spec SRCH-33
     async def check_integrity(

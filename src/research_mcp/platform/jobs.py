@@ -1,10 +1,10 @@
 """The job service: background work whose state lives in ``state.db.jobs`` (LLD-platform-v2 5.5).
 
-``JobService.submit(kind, params)`` is the only way a job starts, including a retry from the
-UI. Each kind has a handler registered by the component that owns it; the handler gets a
-``JobContext`` to report progress and store a resume cursor. Progress is written to the row
-and pushed to every caller waiting in ``wait``, which a tool connects to MCP
-``Context.report_progress``.
+``JobService.submit(kind, params)`` is the only way a new job starts, including a retry from
+the UI; ``resume_interrupted`` restarts the jobs a daemon restart cut off. Each kind has a
+handler registered by the component that owns it; the handler gets a ``JobContext`` to report
+progress and store a resume cursor. Progress is written to the row and pushed to every caller
+waiting in ``wait``, which a tool connects to MCP ``Context.report_progress``.
 """
 
 from __future__ import annotations
@@ -135,14 +135,25 @@ class JobService:
         self._state = state
         self._clock = clock
         self._handlers: dict[str, JobHandler] = dict(handlers or {})
+        self._resumable: set[str] = set()
+        # Every job id this service has taken on, finished ones too: resume never starts one.
+        self._owned: set[str] = set()
+        # Keeps a cancel from landing between resume reading a row and starting it.
+        self._lock = anyio.Lock()
         self._scopes: dict[str, anyio.CancelScope] = {}
         self._waiters: dict[str, list[ProgressSink]] = {}
         self._done: dict[str, anyio.Event] = {}
         self._stack: AsyncExitStack | None = None
         self._tasks: TaskGroup | None = None
 
-    def register(self, kind: str, handler: JobHandler) -> None:
+    def register(self, kind: str, handler: JobHandler, *, resumable: bool = False) -> None:
+        """Set the handler of ``kind``. ``resumable`` says the handler continues from
+        ``JobContext.cursor``, so a restart may run it again."""
         self._handlers[kind] = handler
+        if resumable:
+            self._resumable.add(kind)
+        else:
+            self._resumable.discard(kind)
 
     async def __aenter__(self) -> Self:
         stack = AsyncExitStack()
@@ -160,6 +171,7 @@ class JobService:
         stack, self._stack, self._tasks = self._stack, None, None
         if stack is not None:
             await stack.aclose()
+        self._owned.clear()
 
     # @spec PLAT-74, CACHE-47
     async def submit(self, kind: str, params: Mapping[str, JsonValue]) -> str:
@@ -176,6 +188,7 @@ class JobService:
             raise RuntimeError("the job service is not running")
         now = self._clock.now()
         job_id = str(ULID())
+        self._owned.add(job_id)  # before the row exists, so resume cannot start it as well
         await self._state.job_insert(
             JobRow(
                 job_id=job_id,
@@ -186,11 +199,35 @@ class JobService:
                 updated_at=now,
             )
         )
+        self._start(job_id, handler)
+        return job_id
+
+    # @spec CACHE-13
+    async def resume_interrupted(self) -> None:
+        """Settle the unfinished jobs an earlier process left: restart each resumable one under
+        the same id, with its stored params and cursor, and fail the others with ``internal``.
+        Call it once every handler is registered; calling it again starts nothing twice."""
+        if self._tasks is None:
+            raise RuntimeError("the job service is not running")
+        async with self._lock:
+            for row in await self._state.job_list():
+                if row.state in FINAL or row.job_id in self._owned:
+                    continue
+                handler = self._handlers.get(row.kind)
+                if handler is not None and row.kind in self._resumable:
+                    self._owned.add(row.job_id)
+                    self._start(row.job_id, handler)
+                else:
+                    await self._finish(row.job_id, "failed", error_code=ErrorCode.INTERNAL.value)
+
+    def _start(self, job_id: str, handler: JobHandler) -> None:
+        """Run the handler of a stored job in the task group."""
+        if self._tasks is None:
+            raise RuntimeError("the job service is not running")
         scope = anyio.CancelScope()
         self._scopes[job_id] = scope
         self._done[job_id] = anyio.Event()
         self._tasks.start_soon(self._run, job_id, handler, scope)
-        return job_id
 
     async def status(self, job_id: str) -> Job:
         row = await self._state.job_get(job_id)
@@ -203,14 +240,14 @@ class JobService:
 
     async def cancel(self, job_id: str) -> Job:
         """Cancel a pending or running job; a finished job is returned unchanged."""
-        job = await self.status(job_id)
-        if job.state in FINAL:
-            return job
-        scope = self._scopes.get(job_id)
-        if scope is not None:
-            scope.cancel()
-        job = await self._finish(job_id, "cancelled")
-        return job
+        async with self._lock:
+            job = await self.status(job_id)
+            if job.state in FINAL:
+                return job
+            scope = self._scopes.get(job_id)
+            if scope is not None:
+                scope.cancel()
+            return await self._finish(job_id, "cancelled")
 
     async def wait(self, job_id: str, on_progress: ProgressSink | None = None) -> Job:
         """Wait until the job ends, pushing its progress to ``on_progress`` meanwhile."""
