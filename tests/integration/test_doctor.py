@@ -123,6 +123,8 @@ async def test_notify_only_when_result_changes(tmp_path: Path) -> None:
     assert len(detail) == 12
     assert int(detail, 16) >= 0
     assert [r[1] for r in rows(state_db, MEMORY)] == [1, 0]
+    [(body,)] = rows(state_db, "SELECT body FROM notifications")
+    assert body == "credential:X (missing)"  # the name and the code, nothing else
     argv = " ".join(notifier.runs[0])
     assert "credential:X" in argv
     assert "missing" in argv

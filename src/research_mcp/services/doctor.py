@@ -363,7 +363,7 @@ def _result_hash(failing: list[CheckResult]) -> str:
 
 
 def _notice(failing: list[CheckResult], dedupe_key: str) -> HealthEvent:
-    """One notice for the failing checks. It carries names, statuses and codes only, never a
+    """One notice for the failing checks. Its body carries names and codes only, never a
     check's ``detail`` or ``fix``, which can hold a path."""
     daemon_down = any(c.name == "daemon_alive" for c in failing)
     critical = daemon_down or any(c.status == "install_critical" for c in failing)
@@ -374,7 +374,7 @@ def _notice(failing: list[CheckResult], dedupe_key: str) -> HealthEvent:
         "critical" if critical else "warning",
         _NOTICE_UI_PATH,
         dedupe_key,
-        body="\n".join(f"{c.name}: {c.status} ({c.code})" for c in failing),
+        body="\n".join(f"{c.name} ({c.code})" for c in failing),
         install_critical=critical,
     )
 
