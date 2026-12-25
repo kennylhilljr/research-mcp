@@ -6,13 +6,22 @@ import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, cast
 
 import anyio
 import pytest
 
 from research_mcp.core.errors import ErrorCode, ToolError
 from research_mcp.platform.jobs import JobContext, JobKind, JobService
-from research_mcp.platform.stores import STATE_MIGRATIONS, Database, Migrator, StateStore
+from research_mcp.platform.stores import (
+    STATE_MIGRATIONS,
+    Database,
+    JobRow,
+    JobState,
+    Migrator,
+    StateStore,
+)
+from research_mcp.services.integrity import IntegrityService
 from research_mcp.testing.clock import FakeClock
 
 NOW = datetime(2026, 10, 24, 12, tzinfo=UTC)
@@ -159,4 +168,149 @@ async def test_maintenance_kinds_need_confirmation(tmp_path: Path, kind: JobKind
             job = await jobs.wait(await jobs.submit(kind, {"confirmed_by": who}))
             assert job.state == "succeeded"
     assert ran == ["ui", "cli"]
+    await store.db.close()
+
+
+def job_row(job_id: str, kind: str, state: JobState, cursor: str | None = None) -> JobRow:
+    """A row as an earlier daemon process left it."""
+    return JobRow(
+        job_id=job_id,
+        kind=kind,
+        state=state,
+        params_json='{"n": 3}',
+        cursor=cursor,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+
+
+async def test_interrupted_job_resumes_from_its_cursor(tmp_path: Path) -> None:
+    """@spec CACHE-13: a job cut off by a restart runs again under the same id with its stored
+    params and cursor, and a second resume call does not start it twice."""
+    store = await open_store(tmp_path / "state.db")
+    started: list[tuple[str, object, str | None]] = []
+    release = anyio.Event()
+
+    async def crawl(job: JobContext) -> str:
+        started.append((job.job_id, job.params["n"], job.cursor))
+        if job.cursor is None:
+            await job.checkpoint("page-2")
+            await anyio.sleep_forever()
+        await release.wait()
+        return "done"
+
+    async with JobService(store, FakeClock(NOW)) as jobs:
+        jobs.register("crawl", crawl, resumable=True)
+        job_id = await jobs.submit("crawl", {"n": 3})
+
+        async def checkpointed() -> bool:
+            return (await jobs.status(job_id)).cursor == "page-2"
+
+        await until(checkpointed)
+        await jobs.resume_interrupted()  # this service already runs it
+    assert (await store.job_get(job_id)).state == "running"  # type: ignore[union-attr]
+    await store.db.close()
+
+    reopened = await open_store(tmp_path / "state.db")
+    await reopened.job_insert(job_row("queued", "crawl", "pending", "page-7"))
+    async with JobService(reopened, FakeClock(NOW)) as again:
+        again.register("crawl", crawl, resumable=True)
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(again.resume_interrupted)
+            tasks.start_soon(again.resume_interrupted)
+        await again.resume_interrupted()
+        release.set()
+        resumed = await again.wait(job_id)
+        queued = await again.wait("queued")
+        await again.resume_interrupted()
+    assert (resumed.state, resumed.result) == ("succeeded", "done")
+    assert queued.state == "succeeded"
+    assert sorted(started[1:]) == sorted([(job_id, 3, "page-2"), ("queued", 3, "page-7")])
+    await reopened.db.close()
+
+
+async def test_resume_does_not_start_a_job_being_submitted(tmp_path: Path) -> None:
+    """@spec CACHE-13: a resume that runs while jobs are submitted starts none of them twice."""
+    store = await open_store(tmp_path / "state.db")
+    ran: list[str] = []
+
+    async def crawl(job: JobContext) -> None:
+        ran.append(job.job_id)
+
+    async with JobService(store, FakeClock(NOW)) as jobs:
+        jobs.register("crawl", crawl, resumable=True)
+        ids: list[str] = []
+
+        async def submit() -> None:
+            ids.append(await jobs.submit("crawl", {}))
+
+        async with anyio.create_task_group() as tasks:
+            for _ in range(10):
+                tasks.start_soon(submit)
+                tasks.start_soon(jobs.resume_interrupted)
+        for job_id in ids:
+            await jobs.wait(job_id)
+    assert sorted(ran) == sorted(ids)
+    await store.db.close()
+
+
+@pytest.mark.parametrize("state", ["pending", "running"])
+async def test_resume_fails_a_job_that_cannot_resume(tmp_path: Path, state: JobState) -> None:
+    """@spec CACHE-13: an unfinished job whose kind is not resumable, or has no handler, ends
+    failed with code internal instead of staying unfinished."""
+    store = await open_store(tmp_path / "state.db")
+    ran: list[str] = []
+
+    async def once(job: JobContext) -> None:
+        ran.append(job.job_id)
+
+    await store.job_insert(job_row("plain", "once", state))
+    await store.job_insert(job_row("unknown", "gone", state))
+    async with JobService(store, FakeClock(NOW), {"once": once}) as jobs:
+        await jobs.resume_interrupted()
+        for job_id in ("plain", "unknown"):
+            job = await jobs.status(job_id)
+            assert (job.state, job.error_code) == ("failed", "internal")
+    assert ran == []
+    await store.db.close()
+
+
+async def test_resume_leaves_finished_jobs_alone(tmp_path: Path) -> None:
+    """@spec CACHE-13: succeeded, failed and cancelled jobs are neither restarted nor changed."""
+    store = await open_store(tmp_path / "state.db")
+    ran: list[str] = []
+
+    async def crawl(job: JobContext) -> None:
+        ran.append(job.job_id)
+
+    states: tuple[JobState, ...] = ("succeeded", "failed", "cancelled")
+    for state in states:
+        await store.job_insert(job_row(state, "crawl", state))
+    await store.job_insert(job_row("cancelled-now", "crawl", "running"))
+    before = [row for row in await store.job_list() if row.state in states]
+    async with JobService(store, FakeClock(NOW)) as jobs:
+        jobs.register("crawl", crawl, resumable=True)
+        await jobs.cancel("cancelled-now")
+        await jobs.resume_interrupted()
+    assert ran == []
+    assert [row for row in await store.job_list() if row.job_id in states] == before
+    cancelled = await store.job_get("cancelled-now")
+    assert cancelled is not None and cancelled.state == "cancelled"
+    await store.db.close()
+
+
+async def test_integrity_recheck_resumes_after_a_restart(tmp_path: Path) -> None:
+    """@spec CACHE-13: the integrity service registers integrity_recheck as resumable, and the
+    restarted job keeps the summary its cursor holds."""
+    store = await open_store(tmp_path / "state.db")
+    summary = {"after": "w9", "pages": 2, "newly_retracted": ["w1"]}
+    await store.job_insert(
+        job_row("recheck", JobKind.INTEGRITY_RECHECK, "running", json.dumps(summary))
+    )
+    async with JobService(store, FakeClock(NOW)) as jobs:
+        # With no cache store no page is left, so the registry and settings are never read.
+        IntegrityService(cast(Any, None), cast(Any, None), FakeClock(NOW), jobs=jobs)
+        await jobs.resume_interrupted()
+        job = await jobs.wait("recheck")
+    assert (job.state, job.result) == ("succeeded", {"pages": 2, "newly_retracted": ["w1"]})
     await store.db.close()
