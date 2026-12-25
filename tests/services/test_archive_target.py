@@ -1,8 +1,11 @@
 """Archive target detection and health, on a temporary folder shaped like CloudStorage."""
 
 import asyncio
+import os
+import shutil
 import subprocess
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -232,3 +235,64 @@ def test_fake_file_provider(tmp_path: Path) -> None:
 
     assert [files.is_uploaded(tmp_path / name) for name in "abc"] == [True, False, None]
     assert files.calls == [tmp_path / name for name in "abc"]
+
+
+@pytest.mark.parametrize("hard_link", [False, True])
+async def test_probe_leaves_an_existing_file_alone(
+    tmp_path: Path, cloud: Path, drive: Path, hard_link: bool
+) -> None:
+    """@spec CACHE-44: a file already at the probe name is not truncated or removed."""
+    existing = tmp_path / "valuable" if hard_link else drive / PROBE_NAME
+    existing.write_text("keep")
+    if hard_link:
+        (drive / PROBE_NAME).hardlink_to(existing)
+
+    health = await service(cloud, confirmed_path=drive).check_target()
+
+    assert (health.writable, health.access) == (False, "unknown")
+    assert (drive / PROBE_NAME).read_text() == "keep"
+    assert existing.read_text() == "keep"
+
+
+async def test_checks_at_the_same_time_do_not_collide(
+    cloud: Path, drive: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """@spec CACHE-44: one check's probe does not make another report an unwritable folder."""
+    real_write = os.write
+
+    def slow_write(descriptor: int, data: bytes) -> int:
+        time.sleep(0.05)
+        return real_write(descriptor, data)
+
+    monkeypatch.setattr(os, "write", slow_write)
+    archive = service(cloud, confirmed_path=drive)
+
+    results = await asyncio.gather(*(archive.check_target() for _ in range(3)))
+
+    assert [health.writable for health in results] == [True, True, True]
+    assert entries(drive) == []
+
+
+@pytest.mark.parametrize(
+    ("error", "writable", "access"),
+    [(OSError, True, "granted"), (PermissionError, False, "tcc_denied")],
+)
+async def test_free_space_failure(
+    cloud: Path,
+    drive: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: type[OSError],
+    writable: bool,
+    access: str,
+) -> None:
+    """@spec CACHE-44: unmeasured free space does not decide whether the folder is writable."""
+
+    def fail(path: Path) -> None:
+        raise error("no statistics")
+
+    monkeypatch.setattr(shutil, "disk_usage", fail)
+
+    health = await service(cloud, confirmed_path=drive).check_target()
+
+    assert (health.writable, health.access) == (writable, access)
+    assert health.free_bytes is None

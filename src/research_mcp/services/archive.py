@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -23,6 +24,8 @@ PROBE_NAME = ".research-mcp-probe"
 DRIVE_PROCESS = "Google Drive"
 _PGREP = "/usr/bin/pgrep"
 _PGREP_TIMEOUT_SECONDS = 5
+# Checks run in threads; without this, one would find the probe another is still using.
+_PROBE_LOCK = threading.Lock()
 
 
 class TargetHealth(BaseModel):
@@ -138,7 +141,7 @@ def _inspect(folder: Path, drive_app_running: bool) -> TargetHealth:
     try:
         health.exists = folder.is_dir()
         if health.exists:
-            health.free_bytes = shutil.disk_usage(folder).free
+            health.free_bytes = _free_bytes(folder)
             _write_probe(folder / PROBE_NAME)
             health.writable = True
             health.access = "granted"
@@ -149,11 +152,22 @@ def _inspect(folder: Path, drive_app_running: bool) -> TargetHealth:
     return health
 
 
-def _write_probe(probe: Path) -> None:
-    # O_NOFOLLOW: a link at this name must not let the check overwrite another file.
-    descriptor = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+def _free_bytes(folder: Path) -> int | None:
     try:
-        os.write(descriptor, b"probe\n")
-    finally:
-        os.close(descriptor)
-        probe.unlink(missing_ok=True)
+        return shutil.disk_usage(folder).free
+    except PermissionError:
+        raise
+    except OSError:
+        return None  # the volume cannot say; the probe still tells whether it is writable
+
+
+def _write_probe(probe: Path) -> None:
+    with _PROBE_LOCK:
+        # O_EXCL fails on anything already at this name, links included, so the check
+        # never overwrites or removes a file that it did not create.
+        descriptor = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(descriptor, b"probe\n")
+        finally:
+            os.close(descriptor)
+            probe.unlink(missing_ok=True)
