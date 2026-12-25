@@ -353,6 +353,7 @@ def build_app(
     redactor: Redactor | None = None,
     google_adc: SecretProvider | None = None,
     notifier: NotifierPort | None = None,
+    drain_sleeper: Sleeper | None = None,
 ) -> Starlette:
     """The daemon's Starlette app. The keyword arguments are the test seams.
 
@@ -361,7 +362,9 @@ def build_app(
     ``launchctl`` is the ``LaunchctlPort`` seam (``FakeLaunchctl`` in tests). ``google_adc``
     serves ``gcloud_adc`` references; with a ``secrets`` seam and no ``google_adc`` the
     seam serves them too, so a test never reads the real sign-in. ``notifier`` is the macOS
-    channel (``FakeNotifier`` in tests). No signal handler is installed here.
+    channel (``FakeNotifier`` in tests). ``drain_sleeper`` paces the outbox loop; it is apart
+    from ``sleeper``, the HTTP client's, because a fake that returns at once suits a retry but
+    makes an endless loop spin. No signal handler is installed here.
     """
     runtime = Runtime(settings, redactor or Redactor(), clock or SystemClock())
     reload_lock = anyio.Lock()
@@ -394,6 +397,7 @@ def build_app(
                 adapters=adapters,
                 reload=reload_credentials,
                 notifier=notifier,
+                drain_sleeper=drain_sleeper or _AnyioSleeper(),
             )
             yield
 
@@ -430,6 +434,7 @@ async def _start(
     adapters: Iterable[tuple[SourceSpec, type[SourceAdapter]]] | None,
     reload: Callable[[], Awaitable[list[str]]],
     notifier: NotifierPort | None,
+    drain_sleeper: Sleeper,
 ) -> None:
     """Create every component in order; ``stack`` closes them in reverse."""
     settings, clock = runtime.settings, runtime.clock
@@ -591,7 +596,7 @@ async def _start(
     _add_probes(scheduler, registry, health)
     tasks.start_soon(_flush_every_second, state, health)
     tasks.start_soon(searches.run)
-    tasks.start_soon(_drain_outbox, OutboxDrain(store, state), sleeper)
+    tasks.start_soon(_drain_outbox, OutboxDrain(store, state), drain_sleeper)
 
 
 def _add_m1_jobs(

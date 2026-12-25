@@ -21,7 +21,7 @@ from research_mcp import daemon
 from research_mcp.app import build_app
 from research_mcp.platform.secrets import FakeProvider, SecretState
 from research_mcp.settings import Settings
-from research_mcp.testing.clock import FakeClock, IdleSleeper
+from research_mcp.testing.clock import FakeClock, FakeSleeper
 
 OLD = "old-daemon-token-0123456789abcdefghijklmnopq"
 NEW = "new-daemon-token-0123456789abcdefghijklmnopq"
@@ -47,7 +47,9 @@ def make_app(tmp_path: Path, provider: FakeProvider) -> Starlette:
     )
     settings.paths.create_directories()
     clock = FakeClock(datetime(2026, 10, 24, 12, tzinfo=UTC))
-    return build_app(settings, secrets=provider, adapters=[], clock=clock, sleeper=IdleSleeper())
+    return build_app(
+        settings, secrets=provider, adapters=[], clock=clock, sleeper=FakeSleeper(clock)
+    )
 
 
 @asynccontextmanager

@@ -28,7 +28,7 @@ from research_mcp.platform.stores import (
 )
 from research_mcp.services.cache import OutboxRepo
 from research_mcp.settings import Settings
-from research_mcp.testing.clock import FakeClock
+from research_mcp.testing.clock import FakeClock, FakeSleeper
 from research_mcp.testing.notifier import FakeNotifier
 
 T0 = datetime(2026, 10, 24, 12, tzinfo=UTC)
@@ -245,8 +245,9 @@ class StepSleeper:
 async def test_app_drains_every_five_seconds_and_survives_an_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """@spec CACHE-30: the daemon drains on the injected sleeper every 5 s, a failed drain is a
-    warning, the next one copies the rows, and a malformed row does not fail /readyz."""
+    """@spec CACHE-30: the daemon drains on its injected sleeper every 5 s, a failed drain is a
+    warning, the next one copies the rows, and a malformed row does not fail /readyz. The loop
+    leaves the HTTP client's sleeper alone, whose fake would race the shared clock forward."""
     settings = OfflineSettings(
         paths={
             "state_dir": tmp_path / "state",
@@ -256,13 +257,14 @@ async def test_app_drains_every_five_seconds_and_survives_an_error(
         }
     )
     settings.paths.create_directories()
-    sleeper = StepSleeper()
+    clock, sleeper = FakeClock(T0), StepSleeper()
     app = build_app(
         settings,
         secrets=FakeProvider({"DAEMON_TOKEN": "t" * 43}),
         adapters=[],
-        clock=FakeClock(T0),
-        sleeper=sleeper,
+        clock=clock,
+        sleeper=FakeSleeper(clock),
+        drain_sleeper=sleeper,
         notifier=FakeNotifier(),
     )
     async with app.router.lifespan_context(app):
@@ -287,6 +289,7 @@ async def test_app_drains_every_five_seconds_and_survives_an_error(
         assert await outbox_ids(runtime.cache) == [1]
         assert OUTBOX_DRAIN_S == 5
         assert set(sleeper.sleeps) == {5}
+        assert clock.now() == T0
 
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:7319"

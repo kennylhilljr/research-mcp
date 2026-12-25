@@ -37,7 +37,7 @@ from research_mcp.services.health_eval import HealthEvent
 from research_mcp.settings import ServerSettings, Settings
 from research_mcp.sources.base import Capability, SourceContext, SourceSpec
 from research_mcp.testing.adapters import wire_response
-from research_mcp.testing.clock import FakeClock, IdleSleeper
+from research_mcp.testing.clock import FakeClock, FakeSleeper
 from research_mcp.testing.launchctl import FakeLaunchctl
 from research_mcp.testing.notifier import FakeNotifier
 from research_mcp.version import __version__
@@ -116,7 +116,7 @@ def make_app(
     provider = provider or FakeProvider({"DAEMON_TOKEN": TOKEN})
     kwargs.setdefault("adapters", [])
     kwargs.setdefault("clock", FakeClock(NOW))
-    kwargs.setdefault("sleeper", IdleSleeper())
+    kwargs.setdefault("sleeper", FakeSleeper(kwargs["clock"]))
     kwargs.setdefault("notifier", FakeNotifier())
     return build_app(settings, secrets=provider, **kwargs), provider
 

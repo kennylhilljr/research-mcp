@@ -24,7 +24,7 @@ from research_mcp.platform.secrets import FakeProvider
 from research_mcp.settings import Settings
 from research_mcp.shim import DAEMON_LABEL, UNREACHABLE_MESSAGE, Shim, SystemLaunchctl
 from research_mcp.testing.adapters import FAKE_SPEC, FIXTURES, FakeAdapter
-from research_mcp.testing.clock import FakeClock, FakeSleeper, IdleSleeper
+from research_mcp.testing.clock import FakeClock, FakeSleeper
 from research_mcp.testing.launchctl import FakeLaunchctl
 
 NOW = datetime(2026, 10, 24, 12, tzinfo=UTC)
@@ -65,7 +65,7 @@ def make_app(settings: Settings) -> Starlette:
         secrets=FakeProvider({"DAEMON_TOKEN": TOKEN}),
         transport=httpx.MockTransport(fake_upstream),
         clock=clock,
-        sleeper=IdleSleeper(),
+        sleeper=FakeSleeper(clock),
         adapters=[(FAKE_SPEC, FakeAdapter)],
     )
 

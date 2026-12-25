@@ -25,7 +25,7 @@ from research_mcp.platform.secrets import FakeProvider
 from research_mcp.platform.stores import NotificationRow, SourceHealthRow
 from research_mcp.settings import Settings
 from research_mcp.sources.base import Capability, SourceContext, SourceSpec
-from research_mcp.testing.clock import FakeClock, IdleSleeper
+from research_mcp.testing.clock import FakeClock, FakeSleeper
 from research_mcp.testing.notifier import FakeNotifier
 
 NOW = datetime(2026, 10, 24, 12, tzinfo=UTC)
@@ -138,7 +138,7 @@ async def daemon(tmp_path: Path) -> AsyncIterator[tuple[Starlette, httpx.AsyncCl
         secrets=provider,
         adapters=[(KEYED, Keyed)],
         clock=clock,
-        sleeper=IdleSleeper(),
+        sleeper=FakeSleeper(clock),
         notifier=FakeNotifier(),
     )
     async with (

@@ -2,8 +2,6 @@
 
 from datetime import UTC, datetime, timedelta
 
-import anyio
-
 
 # @spec PLAT-6
 class FakeClock:
@@ -28,11 +26,3 @@ class FakeSleeper:
     async def sleep(self, seconds: float) -> None:
         self.sleeps.append(seconds)
         self.clock.advance(seconds)
-
-
-class IdleSleeper:
-    """Never wakes, so the background loops of a whole app stay parked. ``FakeSleeper`` returns
-    at once, which would make such a loop spin and race the shared clock forward."""
-
-    async def sleep(self, seconds: float) -> None:
-        await anyio.sleep_forever()
