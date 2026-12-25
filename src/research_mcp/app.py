@@ -64,6 +64,7 @@ from research_mcp.platform.stores import (
     CacheStore,
     Database,
     Migrator,
+    OutboxDrain,
     SearchRow,
     StateStore,
 )
@@ -94,6 +95,7 @@ if TYPE_CHECKING:
 _log = logging.getLogger(__name__)
 
 FLUSH_S = 1.0
+OUTBOX_DRAIN_S = 5  # LLD-cache-v2 3.5; the scheduler ticks only every 60 s
 LOG_ROTATE_S = 15 * 60
 READY_TICK_MAX = timedelta(minutes=3)
 STDERR_LOG = "daemon.err.log"
@@ -589,6 +591,7 @@ async def _start(
     _add_probes(scheduler, registry, health)
     tasks.start_soon(_flush_every_second, state, health)
     tasks.start_soon(searches.run)
+    tasks.start_soon(_drain_outbox, OutboxDrain(store, state), sleeper)
 
 
 def _add_m1_jobs(
@@ -679,6 +682,15 @@ async def _flush_every_second(state: StateStore, health: HealthService | None = 
         await _flush(state, health)
 
 
+async def _drain_outbox(drain: OutboxDrain, sleeper: Sleeper) -> None:
+    while True:
+        await sleeper.sleep(OUTBOX_DRAIN_S)
+        try:
+            await drain.drain()
+        except Exception:  # noqa: BLE001 - the rows stay in the outbox for the next drain
+            _log.warning("outbox.drain_failed", extra={"operation": "outbox_drain"})
+
+
 async def _healthz(request: Request) -> Response:
     return JSONResponse({"status": "ok", "version": __version__})
 
@@ -714,7 +726,7 @@ async def _stores_ok(runtime: Runtime) -> bool:
         return False
     try:
         await runtime.state.schedule_get("log_rotate")
-        await runtime.cache.outbox_drain(1)
+        await runtime.cache.outbox_page(0, 1)  # answers even if the row is malformed
     except Exception:  # noqa: BLE001 - any failure means not ready
         return False
     return True

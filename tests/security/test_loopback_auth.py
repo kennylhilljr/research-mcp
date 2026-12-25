@@ -17,7 +17,7 @@ from research_mcp.app import build_app
 from research_mcp.platform import auth
 from research_mcp.platform.secrets import FakeProvider
 from research_mcp.settings import Settings
-from research_mcp.testing.clock import FakeClock, FakeSleeper
+from research_mcp.testing.clock import FakeClock, IdleSleeper
 
 TOKEN = "daemon-token-0123456789abcdefghijklmnopqrstuv"
 BASE = "http://127.0.0.1:7319"
@@ -49,7 +49,7 @@ def make_app(tmp_path: Path) -> Starlette:
         secrets=FakeProvider({"DAEMON_TOKEN": TOKEN}),
         adapters=[],
         clock=clock,
-        sleeper=FakeSleeper(clock),
+        sleeper=IdleSleeper(),
     )
 
 

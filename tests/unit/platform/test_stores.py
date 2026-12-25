@@ -23,10 +23,13 @@ from research_mcp.platform.stores import (
     CallRollupRow,
     CredentialRow,
     Database,
+    DiskSampleRow,
     JobRow,
     MigrationError,
     Migrator,
     NotificationRow,
+    ReviewBatchRow,
+    ReviewEventRow,
     SearchRow,
     SourceHealthRow,
     StateStore,
@@ -56,12 +59,19 @@ def statements(script: str) -> list[str]:
     return out
 
 
+# The unique index LLD-cache-v2 3.5 asks for in prose; migration 0002 creates it.
+REVIEW_EVENTS_INDEX = (
+    "CREATE UNIQUE INDEX review_events_unique ON review_events(ts, doc_id, to_state);"
+)
+
+
 def expected_state_schema() -> str:
-    """LLD-health-v2 3 (owner of state.db) with `searches` as LLD-search-v2 3 extends it."""
+    """LLD-health-v2 3 (owner of state.db) with `searches` as LLD-search-v2 3 extends it and
+    the unique index of LLD-cache-v2 3.5."""
     health = statements(sql_block(DOCS / "lld/LLD-health-v2.md", "## 3. Data model"))
     searches = statements(sql_block(DOCS / "lld/LLD-search-v2.md", "## 3."))
     replaced = [searches[0] if s.startswith("CREATE TABLE searches") else s for s in health]
-    return "\n".join(replaced)
+    return "\n".join([*replaced, REVIEW_EVENTS_INDEX])
 
 
 def expected_cache_schema() -> str:
@@ -226,6 +236,43 @@ def test_migrator_rejects_gaps_in_numbering(tmp_path: Path) -> None:
     )
     with pytest.raises(MigrationError, match="0002"):
         Migrator(folder)
+
+
+async def test_state_upgrade_from_1_to_2_keeps_data(tmp_path: Path) -> None:
+    """@spec PLAT-50: migration 0002 upgrades a version 1 state.db that holds data: it removes
+    only rows that repeat (ts, doc_id, to_state), keeps the first, and makes the key unique."""
+    old = write_migrations(
+        tmp_path / "v1",
+        {"0001_init.sql": (STATE_MIGRATIONS / "0001_init.sql").read_text(encoding="utf-8")},
+    )
+    path = tmp_path / "state.db"
+    db = Database(path)
+    await db.open(Migrator(old))
+    insert = "INSERT INTO review_events VALUES (?, ?, ?, 'expiring', ?, 'owner', 'ui')"
+    first = ("t1", "d1", "b1", "kept")
+    others = [("t2", "d1", "b1", "kept"), ("t1", "d2", "b1", "kept"), ("t1", "d1", "b1", "cached")]
+    async with db.write() as conn:
+        await conn.executemany(insert, [first, ("t1", "d1", "b2", "kept"), first, *others])
+        await conn.execute("INSERT INTO schedule_runs VALUES ('review', NULL, 't')")
+    await db.close()
+    assert user_version(path) == 1
+
+    db = Database(path)
+    await db.open(Migrator(STATE_MIGRATIONS))
+    try:
+        assert user_version(path) == 2
+        async with db.read() as conn:
+            cur = await conn.execute(
+                "SELECT ts, doc_id, batch_id, to_state FROM review_events ORDER BY rowid"
+            )
+            assert await cur.fetchall() == [first, *others]
+            cur = await conn.execute("SELECT job FROM schedule_runs")
+            assert await cur.fetchall() == [("review",)]
+        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
+            async with db.write() as conn:
+                await conn.execute(insert, first)
+    finally:
+        await db.close()
 
 
 # PLAT-51
@@ -732,6 +779,82 @@ async def test_outbox_drain_reads_oldest_first_then_deletes(cache_db: Database) 
     await store.outbox_delete([r.outbox_id for r in rows])
     remaining = await store.outbox_drain(10)
     assert [r.payload_json for r in remaining] == ['{"i": 2}']
+
+
+# Review batches, review events and disk samples (LLD-cache-v2 3.3, 3.5)
+
+
+def review_batch(batch_id: str, created_at: datetime) -> ReviewBatchRow:
+    return ReviewBatchRow(
+        batch_id=batch_id,
+        created_at=created_at,
+        notified_at=created_at,
+        closes_at=created_at + timedelta(hours=24),
+        item_count=3,
+    )
+
+
+async def test_review_batches_open_due_and_closed(state_db: Database) -> None:
+    """A batch is open while closed_at is null and now < closes_at, then due until it is
+    closed; closing twice keeps the first time (LLD-cache-v2 3.3, 5.6)."""
+    store = StateStore(state_db)
+    older = review_batch("b1", T0)
+    newer = review_batch("b2", T0 + timedelta(hours=1))
+    await store.review_batch_insert(newer)
+    await store.review_batch_insert(older)
+    with pytest.raises(sqlite3.IntegrityError):
+        await store.review_batch_insert(older)
+    assert await store.review_batch_get("b1") == older
+    assert await store.review_batch_get("missing") is None
+
+    just_before = older.closes_at - timedelta(microseconds=1)
+    assert await store.review_batch_newest_open(just_before) == newer
+    assert await store.review_batches_due(just_before) == []
+    assert await store.review_batches_due(older.closes_at) == [older]
+    assert await store.review_batch_newest_open(newer.closes_at) is None
+    assert await store.review_batches_due(newer.closes_at) == [older, newer]
+
+    closed = await store.review_batch_set_closed("b2", T0 + timedelta(hours=2))
+    assert closed == newer.model_copy(update={"closed_at": T0 + timedelta(hours=2)})
+    assert await store.review_batch_set_closed("b2", T0 + timedelta(hours=3)) == closed
+    assert await store.review_batch_get("b2") == closed
+    assert await store.review_batch_newest_open(just_before) == older
+    assert await store.review_batches_due(newer.closes_at) == [older]
+    with pytest.raises(KeyError):
+        await store.review_batch_set_closed("missing", T0)
+
+
+async def test_review_events_ignore_a_repeated_key(state_db: Database) -> None:
+    """A repeated (ts, doc_id, to_state) is ignored; events list by document, oldest first."""
+    store = StateStore(state_db)
+    kept = ReviewEventRow(
+        ts=T0, doc_id="d1", from_state="expiring", to_state="kept", decided_by="system"
+    )
+    asked = kept.model_copy(update={"ts": T0 - timedelta(days=1), "to_state": "expiring"})
+    other = kept.model_copy(update={"doc_id": "d2"})
+    await store.review_events_add([kept, asked, other])
+    await store.review_events_add([kept.model_copy(update={"decided_by": "owner"})])
+    await store.review_events_add([])
+    assert await store.review_event_list("d1") == [asked, kept]
+    assert await store.review_event_list("d2") == [other]
+    assert await store.review_event_list("missing") == []
+
+
+async def test_disk_samples_latest_and_prune(state_db: Database) -> None:
+    """The latest sample is the newest by time; prune removes those older than 90 days."""
+    store = StateStore(state_db)
+    assert await store.disk_sample_latest() is None
+    newest = DiskSampleRow(ts=T0, cache_bytes=1, model_cache_bytes=2, free_archive_vol=3)
+    edge = DiskSampleRow(ts=T0 - timedelta(days=90))
+    old = DiskSampleRow(ts=edge.ts - timedelta(seconds=1))
+    for row in (newest, old, edge):
+        await store.disk_sample_insert(row)
+    assert await store.disk_sample_latest() == newest
+    assert await store.disk_samples_prune(T0) == 1
+    assert await store.disk_samples_prune(T0) == 0
+    async with state_db.read() as conn:
+        cur = await conn.execute("SELECT count(*) FROM disk_samples")
+        assert await cur.fetchone() == (2,)
 
 
 def test_naive_datetimes_are_rejected() -> None:

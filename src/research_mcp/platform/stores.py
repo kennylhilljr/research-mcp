@@ -1,4 +1,4 @@
-"""SQLite stores: Database (aiosqlite), Migrator, StateStore and CacheStore.
+"""SQLite stores: Database (aiosqlite), Migrator, StateStore, CacheStore and OutboxDrain.
 
 No SQL appears outside this module and the ``services/*`` repositories (SEC-INV-8). Every
 connection runs in autocommit mode, so each transaction is the explicit ``BEGIN IMMEDIATE``
@@ -8,11 +8,12 @@ and ``COMMIT`` issued here (LLD-platform-v2 3.1).
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import sqlite3
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, Self
 from urllib.parse import quote
@@ -24,6 +25,10 @@ from research_mcp.core.models import CallRecord
 
 MIN_SQLITE_VERSION = (3, 37, 0)
 BUSY_TIMEOUT_MS = 5000
+DISK_SAMPLE_RETENTION = timedelta(days=90)  # LLD-cache-v2 3.3
+OUTBOX_PAGE = 500
+
+_log = logging.getLogger(__name__)
 
 # @spec PLAT-53
 STATE_MIGRATIONS = Path(__file__).with_name("migrations") / "state"
@@ -440,6 +445,44 @@ class MaintenanceRunRow(_Row):
     detail: str | None = None
 
 
+class ReviewBatchRow(_Row):
+    """A row of ``state.db.review_batches``. The batch is open while ``closed_at`` is null and
+    ``now < closes_at`` (LLD-cache-v2 3.3)."""
+
+    batch_id: str
+    created_at: datetime
+    notified_at: datetime | None = None
+    closes_at: datetime
+    closed_at: datetime | None = None
+    item_count: int
+
+
+class ReviewEventRow(_Row):
+    """A row of ``state.db.review_events``, and the payload of an outbox row (LLD-cache-v2 3.5)."""
+
+    ts: datetime
+    doc_id: str
+    batch_id: str | None = None
+    from_state: str
+    to_state: str
+    decided_by: str | None = None
+    channel: str | None = None
+
+
+class DiskSampleRow(_Row):
+    """A row of ``state.db.disk_samples``; a size that could not be read is null."""
+
+    ts: datetime
+    cache_bytes: int | None = None
+    files_bytes: int | None = None
+    index_bytes: int | None = None
+    embeddings_bytes: int | None = None
+    trash_bytes: int | None = None
+    model_cache_bytes: int | None = None
+    free_cache_vol: int | None = None
+    free_archive_vol: int | None = None
+
+
 class WorkCiteRow(_Row):
     """The ``cache.db.works`` columns that cite and integrity read (LLD-search-v3 3, 5.9, 5.10)."""
 
@@ -787,6 +830,85 @@ class StateStore:
             NotificationRow, "notifications", "notification_id", notification_id, fields
         )
 
+    # Review batches, review events and disk samples (LLD-cache-v2 3.3, 3.5)
+
+    async def review_batch_insert(self, row: ReviewBatchRow) -> None:
+        """Store one batch. A repeated ``batch_id`` is refused."""
+        async with self.db.write() as conn:
+            await _run(conn, _insert(ReviewBatchRow, "review_batches"), row.to_db())
+
+    async def review_batch_get(self, batch_id: str) -> ReviewBatchRow | None:
+        rows = await self._fetch(
+            ReviewBatchRow, "review_batches", " WHERE batch_id = ?", (batch_id,)
+        )
+        return rows[0] if rows else None
+
+    async def review_batch_newest_open(self, now: datetime) -> ReviewBatchRow | None:
+        rows = await self._fetch(
+            ReviewBatchRow,
+            "review_batches",
+            " WHERE closed_at IS NULL AND closes_at > ?"
+            " ORDER BY created_at DESC, batch_id DESC LIMIT 1",
+            (_iso(now),),
+        )
+        return rows[0] if rows else None
+
+    async def review_batches_due(self, now: datetime) -> list[ReviewBatchRow]:
+        """Batches past ``closes_at`` that are not closed yet, the earliest due first."""
+        return await self._fetch(
+            ReviewBatchRow,
+            "review_batches",
+            " WHERE closed_at IS NULL AND closes_at <= ? ORDER BY closes_at, batch_id",
+            (_iso(now),),
+        )
+
+    async def review_batch_set_closed(self, batch_id: str, at: datetime) -> ReviewBatchRow:
+        """Set ``closed_at`` and return the row. A closed batch keeps its first time; a missing
+        id raises ``KeyError``."""
+        async with self.db.write() as conn:
+            await _run(
+                conn,
+                "UPDATE review_batches SET closed_at = ? WHERE batch_id = ? AND closed_at IS NULL",
+                (_iso(at), batch_id),
+            )
+        row = await self.review_batch_get(batch_id)
+        if row is None:
+            raise KeyError(batch_id)
+        return row
+
+    async def review_events_add(self, rows: Iterable[ReviewEventRow]) -> None:
+        """Insert events in one transaction; a repeated ``(ts, doc_id, to_state)`` is ignored."""
+        values = [row.to_db() for row in rows]
+        if values:
+            async with self.db.write() as conn:
+                await conn.executemany(
+                    _insert(ReviewEventRow, "review_events", "INSERT OR IGNORE"), values
+                )
+
+    async def review_event_list(self, doc_id: str) -> list[ReviewEventRow]:
+        """The events of one document, oldest first."""
+        return await self._fetch(
+            ReviewEventRow, "review_events", " WHERE doc_id = ? ORDER BY ts, rowid", (doc_id,)
+        )
+
+    async def disk_sample_insert(self, row: DiskSampleRow) -> None:
+        async with self.db.write() as conn:
+            await _run(conn, _insert(DiskSampleRow, "disk_samples"), row.to_db())
+
+    async def disk_sample_latest(self) -> DiskSampleRow | None:
+        rows = await self._fetch(DiskSampleRow, "disk_samples", " ORDER BY ts DESC LIMIT 1")
+        return rows[0] if rows else None
+
+    async def disk_samples_prune(self, now: datetime) -> int:
+        """Delete samples older than 90 days and return how many there were."""
+        async with self.db.write() as conn:
+            cursor = await conn.execute(
+                "DELETE FROM disk_samples WHERE ts < ?", (_iso(now - DISK_SAMPLE_RETENTION),)
+            )
+            pruned = cursor.rowcount
+            await cursor.close()
+        return pruned
+
     async def _update[R: _Row](
         self, row: type[R], table: str, key: str, value: str, fields: dict[str, Any]
     ) -> R:
@@ -832,6 +954,18 @@ class CacheStore:
         return await _fetch_rows(
             self.db, OutboxRow, "outbox", " ORDER BY outbox_id LIMIT ?", (limit,)
         )
+
+    async def outbox_page(self, after: int, limit: int) -> list[tuple[int, OutboxRow | None]]:
+        """Up to ``limit`` rows with an id above ``after``, in order; a row whose columns do not
+        parse comes as its id and ``None``, so it cannot hide the rows behind it."""
+        async with self.db.read() as conn:
+            cursor = await conn.execute(
+                _select(OutboxRow, "outbox") + " WHERE outbox_id > ? ORDER BY outbox_id LIMIT ?",
+                (after, limit),
+            )
+            found = await cursor.fetchall()
+            await cursor.close()
+        return [(int(r[0]), _parsed(OutboxRow.from_db, r)) for r in found]
 
     async def outbox_delete(self, outbox_ids: Iterable[int]) -> None:
         ids = [(int(i),) for i in outbox_ids]
@@ -894,6 +1028,55 @@ class CacheStore:
             found = await cursor.fetchall()
             await cursor.close()
         return [str(r[0]) for r in found]
+
+
+class OutboxDrain:
+    """Moves ``cache.db.outbox`` rows to ``state.db.review_events`` (LLD-cache-v2 3.5).
+
+    Each page is copied and committed before its rows are deleted, and the copy ignores events
+    that are already there, so a crash between the two is repaired by the next drain. A
+    malformed row stays in the outbox for a person to look at and is logged once by its id."""
+
+    def __init__(self, cache: CacheStore, state: StateStore) -> None:
+        self._cache, self._state = cache, state
+        self._reported: set[int] = set()
+
+    # @spec CACHE-30
+    async def drain(self) -> None:
+        after = 0
+        malformed: set[int] = set()
+        while page := await self._cache.outbox_page(after, OUTBOX_PAGE):
+            events: dict[int, ReviewEventRow] = {}
+            for outbox_id, row in page:
+                event = None if row is None else _parsed(_review_event, row)
+                if event is not None:
+                    events[outbox_id] = event
+                    continue
+                malformed.add(outbox_id)
+                if outbox_id not in self._reported:
+                    self._reported.add(outbox_id)
+                    _log.warning(
+                        "outbox.malformed_row: %d", outbox_id, extra={"operation": "outbox_drain"}
+                    )
+            await self._state.review_events_add(events.values())
+            await self._cache.outbox_delete(events)
+            after = page[-1][0]
+        # SQLite may give the id of a removed row to a new one, which must be reported again.
+        self._reported = malformed
+
+
+def _review_event(row: OutboxRow) -> ReviewEventRow:
+    """The event of a ``transition`` or ``decision`` row; both payloads have its columns."""
+    if row.kind not in ("transition", "decision"):
+        raise ValueError("unknown outbox kind")
+    return ReviewEventRow.model_validate_json(row.payload_json)
+
+
+def _parsed[T, R](parse: Callable[[T], R], value: T) -> R | None:
+    try:
+        return parse(value)
+    except (ValueError, OverflowError):  # a time at the edge of the calendar overflows in UTC
+        return None
 
 
 def _rollup_hour(row: CallRollupRow) -> CallRollupRow:
