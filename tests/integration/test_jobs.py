@@ -11,7 +11,7 @@ import anyio
 import pytest
 
 from research_mcp.core.errors import ErrorCode, ToolError
-from research_mcp.platform.jobs import JobContext, JobService
+from research_mcp.platform.jobs import JobContext, JobKind, JobService
 from research_mcp.platform.stores import STATE_MIGRATIONS, Database, Migrator, StateStore
 from research_mcp.testing.clock import FakeClock
 
@@ -128,4 +128,35 @@ async def test_failed_job_records_its_code(tmp_path: Path) -> None:
     assert (second.state, second.error_code) == ("failed", "upstream_error")
     row = await store.job_get(first.job_id)
     assert row is not None and "secret-looking" not in row.model_dump_json()
+    await store.db.close()
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        JobKind.REBUILD_FTS,
+        JobKind.REEMBED_MISSING,
+        JobKind.CLEAN_ORPHANS,
+        JobKind.BACKUP_STATE,
+    ],
+)
+async def test_maintenance_kinds_need_confirmation(tmp_path: Path, kind: JobKind) -> None:
+    """@spec CACHE-47: a maintenance fix job is refused, and leaves no row, unless
+    confirmed_by is ui or cli (LLD-cache-v2 4)."""
+    store = await open_store(tmp_path / "state.db")
+    ran: list[object] = []
+
+    async def fix(job: JobContext) -> None:
+        ran.append(job.params["confirmed_by"])
+
+    async with JobService(store, FakeClock(NOW), {kind: fix, "count": fix}) as jobs:
+        for params in ({}, {"confirmed_by": "mcp"}, {"confirmed_by": True}, {"confirmed_by": []}):
+            with pytest.raises(ToolError) as refused:
+                await jobs.submit(kind, params)
+            assert refused.value.code is ErrorCode.INVALID_ARGUMENT
+        assert await jobs.list() == []
+        for who in ("ui", "cli"):
+            job = await jobs.wait(await jobs.submit(kind, {"confirmed_by": who}))
+            assert job.state == "succeeded"
+    assert ran == ["ui", "cli"]
     await store.db.close()

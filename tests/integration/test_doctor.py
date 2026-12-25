@@ -4,6 +4,7 @@ temporary folders (LLD-health-v3 5.9)."""
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime
@@ -18,6 +19,7 @@ from research_mcp.platform.stores import STATE_MIGRATIONS, Database, Migrator
 from research_mcp.services import doctor
 from research_mcp.settings import Settings
 from research_mcp.testing.clock import FakeClock
+from research_mcp.testing.launchctl import FakeLaunchctl
 from research_mcp.testing.notifier import FakeNotifier
 
 NOON = datetime(2026, 12, 1, 12, tzinfo=UTC)
@@ -246,3 +248,37 @@ async def test_plain_run_writes_nothing(tmp_path: Path) -> None:
     assert notifier.runs == []
     assert rows(state_db, MEMORY) == []
     assert rows(state_db, NOTICES) == []
+
+
+async def test_backup_recent_warns_when_missing_or_older_than_48_hours(tmp_path: Path) -> None:
+    """@spec HLTH-41: backup_recent looks at the newest nightly folder only; none, or one
+    48 hours old, is a warning and never install_critical."""
+    settings = offline_settings(tmp_path)
+    root = Path(settings.paths.state_dir) / "backups"
+
+    async def check() -> tuple[str, str | None]:
+        doc = doctor.DoctorRunner(
+            settings,
+            provider=FakeProvider({}),
+            transport=httpx.MockTransport(Daemon().handle),
+            adapters=[],
+            launchctl=FakeLaunchctl(),
+            clock=FakeClock(NOON),
+        )
+        [found] = [c for c in (await doc.run()).checks if c.name == "backup_recent"]
+        return found.status, found.code
+
+    def folder(name: str, age_hours: float) -> None:
+        (root / name).mkdir(parents=True, exist_ok=True)
+        made = NOON.timestamp() - age_hours * 3600
+        os.utime(root / name, (made, made))
+
+    assert await check() == ("warning", "backup_missing")
+    for other in ("pre-upgrade-20261201T000000Z", ".failed-2026-12-01", ".tmp-2026-12-01"):
+        folder(other, 1)
+    assert await check() == ("warning", "backup_missing")
+    folder("2026-11-28", 80)
+    folder("2026-11-29", 48)
+    assert await check() == ("warning", "backup_old")
+    folder("2026-11-29", 47.9)
+    assert await check() == ("ok", None)

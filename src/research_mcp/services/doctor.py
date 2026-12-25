@@ -3,9 +3,9 @@
 LLD-health-v3 2.3 and 5.9. The M0 skeleton runs ``daemon_alive``, ``keychain_readable``,
 ``contact_email`` and ``schema_versions``; M1 adds one ``credential:<NAME>`` per
 credential, one ``probe:<source>`` per enabled source and local target,
-``terminal_notifier`` and ``launchd_jobs`` (HLTH-FR-40). Archive, disk, review and backup
-checks arrive with their components in M2. A settings validation error does not abort the
-run; it becomes the ``contact_email`` or ``settings`` check.
+``terminal_notifier`` and ``launchd_jobs`` (HLTH-FR-40); M2 adds ``backup_recent``. The
+archive, disk and review checks arrive with their components. A settings validation error
+does not abort the run; it becomes the ``contact_email`` or ``settings`` check.
 
 ``daemon_alive`` keeps its own ``httpx.AsyncClient`` for the loopback ``/healthz`` call;
 the ``HttpClient`` and the registry serve only the ``probe:<source>`` checks (owner
@@ -24,6 +24,7 @@ import shutil
 import sqlite3
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -51,6 +52,7 @@ from research_mcp.platform.stores import (
     StateStore,
     read_schema_version,
 )
+from research_mcp.services.backup import backups_dir, nightly_folders
 from research_mcp.services.credentials import (
     ADC_LOGIN,
     GOOGLE_SIGNIN,
@@ -74,6 +76,7 @@ Mode = Literal["full", "quick", "liveness"]
 HEALTHZ_TIMEOUT_S = 3.0
 PROBE_TIMEOUT_S = 15.0
 PROBE_CONCURRENCY = 8
+BACKUP_MAX_AGE_S = 48 * 60 * 60
 DAEMON_LABEL = "local.research-mcpd"
 LAUNCHD_LABELS = (DAEMON_LABEL, "local.research-mcp-doctor", "local.research-mcp-watchdog")
 _CREDENTIAL_FINE = frozenset({"ok", "unknown_expiry"})
@@ -490,6 +493,32 @@ def _embeddings(folder: Path) -> CheckResult:
     return CheckResult(name, "ok", None, "The embedding model is present.")
 
 
+# @spec HLTH-41
+def _backup_recent(root: Path, now: datetime) -> CheckResult:
+    """The newest nightly folder is less than 48 hours old; at most a ``warning``
+    (LLD-cache-v2 5.11). Its age is its modification time: the name holds only a date."""
+    name = "backup_recent"
+    fix = "Keep the daemon running; it backs up at 03:30. If it does, read its log."
+    try:
+        folders = nightly_folders(root)
+        made = folders[-1].stat().st_mtime if folders else None
+    except OSError:
+        return CheckResult(
+            name, "warning", "backup_unreadable", "The backups folder could not be read.", fix
+        )
+    if made is None:
+        return CheckResult(name, "warning", "backup_missing", "There is no nightly backup.", fix)
+    if now.timestamp() - made >= BACKUP_MAX_AGE_S:
+        return CheckResult(
+            name,
+            "warning",
+            "backup_old",
+            f"The newest nightly backup, {folders[-1].name}, is over 48 hours old.",
+            fix,
+        )
+    return CheckResult(name, "ok", None, f"The newest nightly backup is {folders[-1].name}.")
+
+
 def _terminal_notifier(settings: Settings, which: Callable[[str], str | None]) -> CheckResult:
     """terminal-notifier is installed; at most a ``warning`` (LLD-health-v3 5.8, 5.9)."""
     name = "terminal_notifier"
@@ -736,6 +765,9 @@ class DoctorRunner:
             holder["http"] = http
             checks.extend(await _source_probes(registry, quick=quick))
         checks.extend(await _local_probes(settings))
+        checks.append(
+            await anyio.to_thread.run_sync(_backup_recent, backups_dir(settings), clock.now())
+        )
         checks.append(_terminal_notifier(settings, self._which))
         launchctl = self._launchctl or SystemLaunchctl()
         checks.append(await _launchd_jobs(launchctl, LAUNCHD_LABELS))
