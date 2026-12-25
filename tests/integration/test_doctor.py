@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -88,7 +89,7 @@ def runner(
 
 
 def rows(path: Path, sql: str) -> list[tuple[Any, ...]]:
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn:
         return conn.execute(sql).fetchall()
 
 
@@ -179,11 +180,11 @@ async def test_notify_with_unusable_state_db_adds_a_warning(tmp_path: Path, dama
     if damage == "corrupt":
         path.write_bytes(b"not a database" * 100)
     elif damage == "old_schema":
-        with sqlite3.connect(path) as conn:
+        with closing(sqlite3.connect(path)) as conn:
             conn.execute("CREATE TABLE marker (x)")
     elif damage == "no_table":
         await create_state_db(settings)
-        with sqlite3.connect(path) as conn:
+        with closing(sqlite3.connect(path)) as conn:
             conn.execute("DROP TABLE maintenance_runs")
     before = path.read_bytes() if path.exists() else None
     notifier = FakeNotifier()
