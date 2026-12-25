@@ -530,6 +530,18 @@ _SELECT_CACHED_WORKS = (
 )
 
 
+# SQLite decodes TEXT while it fetches, so one row of invalid UTF-8 would fail the whole page.
+_SELECT_OUTBOX_BYTES = (
+    "SELECT outbox_id, CAST(ts AS BLOB), CAST(kind AS BLOB), CAST(payload_json AS BLOB) "
+    "FROM outbox WHERE outbox_id > ? ORDER BY outbox_id LIMIT ?"
+)
+
+
+def _outbox_row(row: Sequence[Any]) -> OutboxRow:
+    outbox_id, *texts = row
+    return OutboxRow.from_db([outbox_id, *(text.decode("utf-8") for text in texts)])
+
+
 def _call(row: Iterable[Any]) -> CallRecord:
     return CallRecord.model_validate(dict(zip(_CALL_COLUMNS, row, strict=True)))
 
@@ -960,12 +972,12 @@ class CacheStore:
         parse comes as its id and ``None``, so it cannot hide the rows behind it."""
         async with self.db.read() as conn:
             cursor = await conn.execute(
-                _select(OutboxRow, "outbox") + " WHERE outbox_id > ? ORDER BY outbox_id LIMIT ?",
+                _SELECT_OUTBOX_BYTES,
                 (after, limit),
             )
             found = await cursor.fetchall()
             await cursor.close()
-        return [(int(r[0]), _parsed(OutboxRow.from_db, r)) for r in found]
+        return [(int(r[0]), _parsed(_outbox_row, r)) for r in found]
 
     async def outbox_delete(self, outbox_ids: Iterable[int]) -> None:
         ids = [(int(i),) for i in outbox_ids]
@@ -1066,10 +1078,14 @@ class OutboxDrain:
 
 
 def _review_event(row: OutboxRow) -> ReviewEventRow:
-    """The event of a ``transition`` or ``decision`` row; both payloads have its columns."""
+    """The event of a ``transition`` or ``decision`` row; both payloads have its columns. A
+    decision must say who decided."""
     if row.kind not in ("transition", "decision"):
         raise ValueError("unknown outbox kind")
-    return ReviewEventRow.model_validate_json(row.payload_json)
+    event = ReviewEventRow.model_validate_json(row.payload_json)
+    if row.kind == "decision" and not (event.decided_by or "").strip():
+        raise ValueError("a decision without decided_by")
+    return event
 
 
 def _parsed[T, R](parse: Callable[[T], R], value: T) -> R | None:

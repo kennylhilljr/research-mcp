@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -168,6 +169,50 @@ async def test_malformed_rows_are_logged_by_id_and_do_not_block(
     ]
 
 
+@pytest.mark.parametrize("column", ["ts", "kind", "payload_json"])
+async def test_invalid_utf8_does_not_block_the_rows_behind_it(
+    state: StateStore, cache: CacheStore, caplog: pytest.LogCaptureFixture, column: str
+) -> None:
+    """@spec CACHE-30: text that SQLite cannot decode makes one malformed row, logged by id."""
+    await add_transition(cache, "bad")
+    async with cache.db.write() as conn:
+        await conn.execute(f"UPDATE outbox SET {column} = CAST(X'FF' AS TEXT)")  # noqa: S608
+    await add_transition(cache, "d1")
+
+    with caplog.at_level(logging.WARNING, logger="research_mcp"):
+        await OutboxDrain(cache, state).drain()
+    assert [r.getMessage() for r in caplog.records] == ["outbox.malformed_row: 1"]
+    assert await outbox_ids(cache) == [1]
+    assert await state.review_event_list("bad") == []
+    assert await state.review_event_list("d1") == [event("d1")]
+
+
+@pytest.mark.parametrize("actor", [{}, {"decided_by": None}, {"decided_by": " "}])
+async def test_decision_without_an_actor_is_malformed(
+    state: StateStore,
+    cache: CacheStore,
+    caplog: pytest.LogCaptureFixture,
+    actor: dict[str, str | None],
+) -> None:
+    """@spec CACHE-30: a decision that does not say who decided is kept and logged by id, so a
+    corrected decision with the same key can still be stored."""
+    decision = {
+        "ts": T0.isoformat(),
+        "doc_id": "d1",
+        "from_state": "expiring",
+        "to_state": "archived",
+    }
+    corrected = {**decision, "decided_by": "owner"}
+    await add_raw(cache, "decision", json.dumps({**decision, **actor}))
+    await add_raw(cache, "decision", json.dumps(corrected))
+
+    with caplog.at_level(logging.WARNING, logger="research_mcp"):
+        await OutboxDrain(cache, state).drain()
+    assert [r.getMessage() for r in caplog.records] == ["outbox.malformed_row: 1"]
+    assert await outbox_ids(cache) == [1]
+    assert await state.review_event_list("d1") == [ReviewEventRow.model_validate(corrected)]
+
+
 class OfflineSettings(Settings):
     @classmethod
     def settings_customise_sources(
@@ -223,6 +268,8 @@ async def test_app_drains_every_five_seconds_and_survives_an_error(
     async with app.router.lifespan_context(app):
         runtime = app.state.runtime
         await add_raw(runtime.cache, "transition", "{}", ts="yesterday")
+        async with runtime.cache.db.write() as conn:
+            await conn.execute("UPDATE outbox SET payload_json = CAST(X'FF' AS TEXT)")
         await add_transition(runtime.cache, "d1")
 
         async def broken(rows: Any) -> None:
