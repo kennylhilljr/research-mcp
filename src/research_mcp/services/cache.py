@@ -188,12 +188,14 @@ def _sha256(text: str) -> str:
 
 
 # A missing value never erases a stored one: a lookup that one source answered knows less.
+# ``title_key`` follows the title and ``first_author_family`` the authors, even when empty.
 _UPDATE_WORK = """
 UPDATE works SET work_type = :work_type,
   title = coalesce(nullif(:title, ''), title),
-  title_key = coalesce(nullif(:title_key, ''), title_key),
+  title_key = CASE WHEN :title = '' THEN title_key ELSE :title_key END,
   authors_json = coalesce(nullif(:authors_json, '[]'), authors_json),
-  first_author_family = coalesce(:first_author_family, first_author_family),
+  first_author_family = CASE WHEN :authors_json = '[]' THEN first_author_family
+    ELSE :first_author_family END,
   year = coalesce(:year, year),
   published_at = coalesce(:published_at, published_at),
   venue = coalesce(:venue, venue),
@@ -211,6 +213,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (source, upstream_id, payload_sha256) DO UPDATE SET
   retrieved_at = excluded.retrieved_at,
   adapter_version = excluded.adapter_version,
+  payload_json = excluded.payload_json,
   work_id = coalesce(source_records.work_id, excluded.work_id)
 """
 
@@ -385,6 +388,7 @@ class DocumentsRepo:
         *,
         cursor: str | None = None,
         limit: int = 50,
+        conn: aiosqlite.Connection | None = None,
     ) -> DocumentPage:
         """One page in ``doc_id`` order, of the given states (none given means all).
 
@@ -396,19 +400,21 @@ class DocumentsRepo:
         if states:
             where += f" AND state IN ({', '.join('?' for _ in states)})"
         found = await self._documents(
-            where + " ORDER BY doc_id LIMIT ?", (cursor or "", *states, limit + 1), None
+            where + " ORDER BY doc_id LIMIT ?", (cursor or "", *states, limit + 1), conn
         )
         page = found[:limit]
         return DocumentPage(page, page[-1].doc_id if len(found) > limit else None)
 
-    async def totals_by_state(self) -> dict[str, StateTotal]:
+    async def totals_by_state(
+        self, *, conn: aiosqlite.Connection | None = None
+    ) -> dict[str, StateTotal]:
         """Documents and recorded file bytes per state; a state with no document is left out.
 
         The bytes are ``files.size_bytes``, also of files that left the cache, and a file that
         two documents share counts for each. Disk use is measured by ``DiskService``."""
-        async with self.db.read() as conn:
+        async with _reading(self.db, conn) as reader:
             found = await _all(
-                conn,
+                reader,
                 "SELECT d.state, count(DISTINCT d.doc_id), coalesce(sum(f.size_bytes), 0) "
                 "FROM documents d LEFT JOIN files f ON f.doc_id = d.doc_id GROUP BY d.state",
             )
@@ -506,25 +512,31 @@ class ChunksRepo:
         """Every chunk of the document, in ``ord`` order."""
         return await self._chunks(doc_id, "", (), conn)
 
-    async def by_pages(self, doc_id: str, first: int, last: int) -> list[ChunkRow]:
+    async def by_pages(
+        self, doc_id: str, first: int, last: int, *, conn: aiosqlite.Connection | None = None
+    ) -> list[ChunkRow]:
         """The chunks that hold any text of pages ``first`` to ``last``, inclusive."""
         return await self._chunks(
-            doc_id, " AND page_end >= ? AND page_start <= ?", (first, last), None
+            doc_id, " AND page_end >= ? AND page_start <= ?", (first, last), conn
         )
 
-    async def by_section(self, doc_id: str, section: str) -> list[ChunkRow]:
+    async def by_section(
+        self, doc_id: str, section: str, *, conn: aiosqlite.Connection | None = None
+    ) -> list[ChunkRow]:
         """The chunks under a heading that equals ``section``, ignoring case."""
         # Matched here because SQLite folds the case of ASCII letters only.
         wanted = section.casefold()
         return [
             row
-            for row in await self.read(doc_id)
+            for row in await self.read(doc_id, conn=conn)
             if row.section is not None and row.section.casefold() == wanted
         ]
 
-    async def by_range(self, doc_id: str, first: int, last: int) -> list[ChunkRow]:
+    async def by_range(
+        self, doc_id: str, first: int, last: int, *, conn: aiosqlite.Connection | None = None
+    ) -> list[ChunkRow]:
         """The chunks with ``first <= ord <= last``."""
-        return await self._chunks(doc_id, " AND ord BETWEEN ? AND ?", (first, last), None)
+        return await self._chunks(doc_id, " AND ord BETWEEN ? AND ?", (first, last), conn)
 
     async def _chunks(
         self,

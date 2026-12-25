@@ -154,8 +154,32 @@ async def test_upsert_again_updates_without_erasing(db: Database) -> None:
     csl = json.loads(row.csl_json)
     assert csl["title"] == "New Title" and csl["container-title"] == "Journal"
     assert csl["author"] == [{"family": "Lovelace", "given": "Ada"}]
-    # The same record fetched later is one row with the newer time.
-    assert await _rows(db, "SELECT retrieved_at FROM source_records") == [(LATER.isoformat(),)]
+    # The same record fetched later is one row with the newer time, in the payload too.
+    ((retrieved_at, payload),) = await _rows(
+        db, "SELECT retrieved_at, payload_json FROM source_records"
+    )
+    assert retrieved_at == LATER.isoformat()
+    assert WorkRecord.model_validate_json(payload).provenance.retrieved_at == LATER
+
+
+@pytest.mark.anyio
+async def test_a_new_title_or_author_list_replaces_what_is_derived_from_it(db: Database) -> None:
+    work_id = await _upsert(db, _work(DOI))
+    group = [Author(name="The Example Consortium")]
+    await _upsert(db, _work(DOI, title="A", authors=group), at=LATER)
+
+    row = await WorksRepo(db).get(work_id)
+    assert row is not None
+    assert (row.title, row.title_key) == ("A", "")
+    assert [a["name"] for a in json.loads(row.authors_json)] == ["The Example Consortium"]
+    assert row.first_author_family is None
+
+    # A lookup with neither a title nor authors keeps each pair as it was.
+    await _upsert(db, _work(DOI, title="Study", authors=[Author(name="B Li", family="Li")]))
+    await _upsert(db, _work(DOI, title="", authors=[]))
+    row = await WorksRepo(db).get(work_id)
+    assert row is not None
+    assert (row.title, row.title_key, row.first_author_family) == ("Study", "study", "Li")
 
 
 @pytest.mark.anyio
@@ -271,6 +295,28 @@ async def test_replace_records_the_extraction_and_swaps_chunks(db: Database) -> 
     assert await repo.by_pages("d1", 2, 3) == stored[1:]
     assert await repo.by_section("d1", "MÉTHODES") == [stored[1]]
     assert await repo.by_range("d1", 0, 1) == stored[:2]
+
+
+@pytest.mark.anyio
+async def test_reads_on_the_callers_connection_see_uncommitted_writes(db: Database) -> None:
+    documents, chunks = DocumentsRepo(db), ChunksRepo(db)
+    text = chunk(["alpha page", "beta page"], [{"title": "Methods", "page": 2}])
+    async with db.write() as conn:
+        await documents.insert(conn, _document("d1"), _file("d1"))
+        await chunks.replace(conn, "d1", _extraction("e1"), text)
+
+        page = await documents.list_page(["cached"], conn=conn)
+        assert [d.doc_id for d in page.documents] == ["d1"]
+        assert await documents.totals_by_state(conn=conn) == {"cached": StateTotal(1, 10)}
+        stored = await chunks.read("d1", conn=conn)
+        assert len(stored) == 2
+        assert await chunks.by_pages("d1", 2, 2, conn=conn) == [stored[1]]
+        assert await chunks.by_section("d1", "methods", conn=conn) == [stored[1]]
+        assert await chunks.by_range("d1", 0, 0, conn=conn) == [stored[0]]
+
+        # Without the connection a read sees only what is committed.
+        assert await documents.totals_by_state() == {}
+        assert await chunks.by_range("d1", 0, 1) == []
 
 
 @pytest.mark.anyio
