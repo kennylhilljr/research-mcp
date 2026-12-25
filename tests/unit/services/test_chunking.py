@@ -95,6 +95,16 @@ def test_a_section_starts_inside_a_page() -> None:
     ]
 
 
+def test_a_section_on_an_empty_page_starts_with_the_next_text() -> None:
+    """@spec CACHE-15: offset 0 is valid on a page without text."""
+    chunks = chunk(["First", "", "Third"], [{"title": "Results", "page": 2}])
+
+    assert [(item["section"], item["content"]) for item in chunks] == [
+        (None, "First"),
+        ("Results", "Third"),
+    ]
+
+
 @pytest.mark.parametrize(
     "abbreviation", ["e.g.", "i.e.", "et al.", "Fig.", "Dr.", "J.", "(cf.", "U.S."]
 )
@@ -149,10 +159,13 @@ def test_no_text_gives_no_chunks(pages: list[str]) -> None:
         {"hard_cap_chars": 0},
         {"sections": [{"title": "Lost", "page": 2}]},
         {"sections": [{"title": "Lost", "page": 0}]},
+        {"sections": [{"title": "Lost", "page": 1, "char_start": -1}]},
+        {"sections": [{"title": "Lost", "page": 1, "char_start": 4}]},
+        {"sections": [{"title": "Lost", "page": 1, "char_start": 99}]},
     ],
 )
 def test_invalid_arguments_are_refused(arguments: dict) -> None:
-    """@spec CACHE-15: limits and section pages are checked."""
+    """@spec CACHE-15: limits, section pages and section offsets are checked."""
     with pytest.raises(ValueError):
         chunk(["text"], **arguments)
 

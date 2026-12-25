@@ -148,7 +148,11 @@ def chunk(
         page = section["page"]
         if not 1 <= page <= len(text_by_page):
             raise ValueError("Section page out of range")
-        headings.append((page_starts[page - 1] + section.get("char_start", 0), section["title"]))
+        offset = section.get("char_start", 0)
+        # 0 is valid on an empty page; any other offset must point at text of the page.
+        if offset != 0 and not 0 < offset < len(text_by_page[page - 1]):
+            raise ValueError("Section offset out of range")
+        headings.append((page_starts[page - 1] + offset, section["title"]))
     headings.sort(key=lambda heading: heading[0])
 
     atoms = _atoms(source, hard_cap_chars)
