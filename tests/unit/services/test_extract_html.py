@@ -129,6 +129,56 @@ def test_malformed_or_empty_html_gives_a_clean_result(
     assert bool(chunk(result["text_by_page"], result["sections"])) is bool(expected)
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_preformatted_text_keeps_indentation_and_blank_lines(tmp_path: Path, newline: str) -> None:
+    html = (
+        "<p>Before\nit</p><pre>\n    if ready:\n\trun(a,  b)\n\n<b>finish</b>()\n</pre><p>After</p>"
+    )
+
+    text = _text(tmp_path, html.replace("\n", newline))
+
+    assert text == "Before it\n\n    if ready:\n\trun(a,  b)\n\nfinish()\n\nAfter"
+
+
+@pytest.mark.parametrize(
+    "inner",
+    ["a<br>  b", "<div>a</div><div>  b</div>", "<div>a</div>\n<div>  b</div>"],
+    ids=["br", "adjacent-blocks", "blocks-on-lines"],
+)
+def test_markup_inside_preformatted_text_keeps_its_lines(tmp_path: Path, inner: str) -> None:
+    assert _text(tmp_path, f"<pre>{inner}</pre>") == "a\n  b"
+
+
+def test_headings_stay_sections_after_an_unclosed_pre(tmp_path: Path) -> None:
+    result = _extract(tmp_path, "<pre>  code<h2>Next</h2>  more")
+
+    assert result["text_by_page"] == ["  code\n\nNext\n\n  more"]
+    assert result["sections"] == [{"title": "Next", "page": 1, "char_start": 8}]
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        "<!-- <meta charset='windows-1252'> --><meta charset='utf-8'>",
+        "<!-- <meta charset='windows-1252'> -->",
+        "<script>var m = \"<meta charset='windows-1252'>\";</script>",
+        "<meta name='description' content='about charset=windows-1252'>",
+    ],
+    ids=["comment-then-real", "comment-only", "script", "other-meta"],
+)
+def test_only_a_real_charset_declaration_is_used(tmp_path: Path, head: str) -> None:
+    result = _extract(tmp_path, f"{head}<h1>café</h1>".encode())
+
+    assert result["text_by_page"] == ["café"]
+    assert result["sections"][0]["title"] == "café"
+
+
+def test_http_equiv_charset_declaration_is_used(tmp_path: Path) -> None:
+    html = "<meta http-equiv='Content-Type' content='text/html; charset=\"cp1252\"'><p>café</p>"
+
+    assert _text(tmp_path, html.encode("cp1252")) == "café"
+
+
 def test_unreadable_file_is_extract_failed(tmp_path: Path) -> None:
     with pytest.raises(ToolError) as raised:
         extract_html(str(tmp_path / "missing.html"))

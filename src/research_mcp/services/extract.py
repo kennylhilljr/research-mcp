@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import codecs
 import re
+from collections.abc import Iterator
 from importlib.metadata import version
 from pathlib import Path
 from typing import TypedDict
@@ -24,7 +25,7 @@ _BLOCKS = _HEADINGS | frozenset(
     "figcaption figure form h4 h5 h6 hr li main menu nav header footer ol p pre section "
     "summary table tbody tfoot thead tr ul".split()
 )
-_META_CHARSET = re.compile(rb"<meta[^>]+charset\s*=\s*[\"']?\s*([A-Za-z0-9._:-]+)", re.IGNORECASE)
+_CONTENT_CHARSET = re.compile(r"charset\s*=\s*[\"']?\s*([^\s\"';]+)", re.IGNORECASE)
 _CHARSET_SCAN_BYTES = 4096
 _BREAK = "\n\n"
 
@@ -58,24 +59,41 @@ class _Page:
         self.length = 0
         # Set inside a heading until its first paragraph, which is the section title.
         self.heading = False
+        # How many ``pre`` elements are open; their white space is kept as written.
+        self.pre = 0
 
     def end_paragraph(self) -> None:
-        lines = (" ".join(line.split()) for line in "".join(self.pieces).split("\n"))
-        paragraph = "\n".join(line for line in lines if line)
+        text = "".join(self.pieces)
         self.pieces.clear()
+        if self.pre:
+            paragraph = _trim_blank_lines(text)
+        else:
+            lines = (" ".join(line.split()) for line in text.split("\n"))
+            paragraph = "\n".join(line for line in lines if line)
         if not paragraph:
             return
         start = self.length + len(_BREAK) if self.paragraphs else 0
         if self.heading:
-            title = paragraph.replace("\n", " ")
+            title = " ".join(paragraph.split())
             self.sections.append({"title": title, "page": 1, "char_start": start})
             self.heading = False
         self.paragraphs.append(paragraph)
         self.length = start + len(paragraph)
 
+    def add_text(self, text: str) -> None:
+        # Outside ``pre``, line breaks in the source are only white space.
+        self.pieces.append(text if self.pre else text.replace("\n", " "))
+
     def open(self, tag: str) -> None:
-        if tag in _BLOCKS:
+        # Inside ``pre`` a block only starts a new line. Headings still end the paragraph,
+        # so that an unclosed ``pre`` does not hide the sections after it.
+        if self.pre and tag in _BLOCKS - _HEADINGS - {"pre"}:
+            if self.pieces and not self.pieces[-1].endswith("\n"):
+                self.pieces.append("\n")
+        elif tag in _BLOCKS:
             self.end_paragraph()
+        if tag == "pre":
+            self.pre += 1
         if tag in _HEADINGS:
             self.heading = True
         elif tag == "br":
@@ -84,10 +102,19 @@ class _Page:
             self.pieces.append(" ")
 
     def close(self, tag: str) -> None:
-        if tag in _BLOCKS:
+        if tag in _BLOCKS and (not self.pre or tag in _HEADINGS or tag == "pre"):
             self.end_paragraph()
+        if tag == "pre":
+            self.pre -= 1
         if tag in _HEADINGS:
             self.heading = False
+
+
+def _trim_blank_lines(text: str) -> str:
+    """Drop blank lines at both ends, keeping the indentation of the first line."""
+    lines = text.split("\n")
+    filled = [index for index, line in enumerate(lines) if line.strip()]
+    return "\n".join(lines[filled[0] : filled[-1] + 1]).rstrip() if filled else ""
 
 
 def _walk(root: LexborNode, page: _Page) -> None:
@@ -100,14 +127,13 @@ def _walk(root: LexborNode, page: _Page) -> None:
             page.close(node)
             continue
         if node.is_text_node:
-            # Line breaks in the source are only white space; ``br`` makes the real ones.
-            page.pieces.append((node.text_content or "").replace("\n", " "))
+            page.add_text(node.text_content or "")
             continue
         if node.is_comment_node:
             continue
         tag = node.tag or ""
         if tag in _DROPPED:
-            if tag in _BLOCKS:
+            if tag in _BLOCKS and not page.pre:
                 page.end_paragraph()
             continue
         page.open(tag)
@@ -120,22 +146,39 @@ def _walk(root: LexborNode, page: _Page) -> None:
         stack.extend(reversed(children))
 
 
+def _declared_charsets(data: bytes) -> Iterator[str]:
+    """The charsets that ``meta`` elements near the start of the file declare.
+
+    The HTML parser reads them, so one in a comment or a script does not count. Latin-1
+    maps every byte to a character, and the tags themselves are ASCII.
+    """
+    head = data[:_CHARSET_SCAN_BYTES].decode("latin-1")
+    for meta in LexborHTMLParser(head).css("meta"):
+        attributes = meta.attributes
+        content_type = (attributes.get("http-equiv") or "").lower() == "content-type"
+        if charset := attributes.get("charset"):
+            yield charset.strip()
+        elif content_type and (found := _CONTENT_CHARSET.search(attributes.get("content") or "")):
+            yield found[1]
+
+
 def _decode(data: bytes) -> str:
     """Decode by the byte order mark, else the declared charset, else UTF-8."""
     if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
         return data.decode("utf-16", errors="replace")
-    declared = _META_CHARSET.search(data, 0, _CHARSET_SCAN_BYTES)
-    if declared and not data.startswith(codecs.BOM_UTF8):
-        try:
-            name = codecs.lookup(declared[1].decode("ascii")).name
-            # As browsers do: Latin-1 means Windows-1252, and a page whose meta tag can be
-            # read as ASCII is not UTF-16 or UTF-32.
-            if name in ("iso8859-1", "ascii"):
-                name = "cp1252"
-            if not name.startswith(("utf-16", "utf-32")):
+    if not data.startswith(codecs.BOM_UTF8):
+        for charset in _declared_charsets(data):
+            try:
+                name = codecs.lookup(charset).name
+                # As browsers do: Latin-1 means Windows-1252, and a page whose meta tag
+                # can be read as ASCII is not UTF-16 or UTF-32.
+                if name in ("iso8859-1", "ascii"):
+                    name = "cp1252"
+                if name.startswith(("utf-16", "utf-32")):
+                    break
                 return data.decode(name, errors="replace")
-        except (LookupError, ValueError):
-            pass  # an unknown or non-text codec
+            except (LookupError, ValueError):
+                continue  # an unknown or non-text codec
     return data.decode("utf-8-sig", errors="replace")
 
 
