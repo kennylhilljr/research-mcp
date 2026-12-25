@@ -9,18 +9,21 @@ run; it becomes the ``contact_email`` or ``settings`` check.
 
 ``daemon_alive`` keeps its own ``httpx.AsyncClient`` for the loopback ``/healthz`` call;
 the ``HttpClient`` and the registry serve only the ``probe:<source>`` checks (owner
-decision, 2026-10-25). Doctor writes nothing: it reads ``state.db`` and ``cache.db`` only
-through ``read_schema_version`` and records no call telemetry.
+decision, 2026-10-25). The checks write nothing: they read ``state.db`` and ``cache.db`` only
+through ``read_schema_version`` and record no call telemetry. Only ``DoctorRunner.notify``
+(``--notify``) writes, to ``state.db``: its memory row and the notice it sends.
 """
 
 from __future__ import annotations
 
 import getpass
+import hashlib
 import importlib.util
+import logging
 import shutil
 import sqlite3
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -29,7 +32,9 @@ import httpx
 from pydantic import ValidationError
 
 from research_mcp.core.models import CallRecord, Clock, ProbeResult
+from research_mcp.core.specs import SourcePolicy
 from research_mcp.core.timeutil import SystemClock
+from research_mcp.platform.redact import Redactor
 from research_mcp.platform.secrets import (
     KeychainProvider,
     SecretCache,
@@ -40,7 +45,10 @@ from research_mcp.platform.secrets import (
 from research_mcp.platform.stores import (
     CACHE_MIGRATIONS,
     STATE_MIGRATIONS,
+    Database,
+    MaintenanceRunRow,
     Migrator,
+    StateStore,
     read_schema_version,
 )
 from research_mcp.services.credentials import (
@@ -51,9 +59,11 @@ from research_mcp.services.credentials import (
     default_rotate_by,
     derive_state,
 )
+from research_mcp.services.health_eval import HealthEvent
 from research_mcp.settings import Settings, SourceSettings
 
 if TYPE_CHECKING:
+    from research_mcp.services.notify import NotifierPort
     from research_mcp.shim import LaunchctlPort
     from research_mcp.sources.base import SourceAdapter, SourceSpec
     from research_mcp.sources.registry import RegisteredSource, SourceRegistry
@@ -68,6 +78,9 @@ DAEMON_LABEL = "local.research-mcpd"
 LAUNCHD_LABELS = (DAEMON_LABEL, "local.research-mcp-doctor", "local.research-mcp-watchdog")
 _CREDENTIAL_FINE = frozenset({"ok", "unknown_expiry"})
 _NOT_PROBED = frozenset({"disabled", "unconfigured"})
+_NOTICE_UI_PATH = "/ui/status"
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -257,7 +270,7 @@ async def _schema_versions(settings: Settings) -> CheckResult:
 
 
 class _NoTelemetry:
-    """Doctor's ``CallSink``: probe calls are not recorded, so doctor writes nothing."""
+    """Doctor's ``CallSink``: probe and webhook calls are not recorded."""
 
     def record(self, call: CallRecord) -> None:
         return None
@@ -341,6 +354,39 @@ async def _credential_checks(
                 )
             )
     return checks
+
+
+def _result_hash(failing: list[CheckResult]) -> str:
+    """``h`` of LLD-health-v3 5.9: it changes when a name, status or code does."""
+    text = "\n".join(sorted(f"{c.name}:{c.status}:{c.code or ''}" for c in failing))
+    return hashlib.sha256(text.encode()).hexdigest()[:12]
+
+
+def _notice(failing: list[CheckResult], dedupe_key: str) -> HealthEvent:
+    """One notice for the failing checks. Its body carries names and codes only, never a
+    check's ``detail`` or ``fix``, which can hold a path."""
+    daemon_down = any(c.name == "daemon_alive" for c in failing)
+    critical = daemon_down or any(c.status == "install_critical" for c in failing)
+    count = f"{len(failing)} {'check needs' if len(failing) == 1 else 'checks need'} attention"
+    return HealthEvent(
+        "daemon_down" if daemon_down else "doctor_summary",
+        "The research-mcp daemon is down" if daemon_down else f"Doctor: {count}",
+        "critical" if critical else "warning",
+        _NOTICE_UI_PATH,
+        dedupe_key,
+        body="\n".join(f"{c.name} ({c.code})" for c in failing),
+        install_critical=critical,
+    )
+
+
+class _WebhookPolicy:
+    """The ``PolicyResolver`` of the notice's ``HttpClient``: the webhook is its only source."""
+
+    def __init__(self, policy: SourcePolicy) -> None:
+        self._policy = policy
+
+    def policy(self, source: str) -> SourcePolicy:
+        return self._policy
 
 
 def _probe_result(source: RegisteredSource, result: ProbeResult) -> CheckResult:
@@ -487,8 +533,10 @@ class DoctorRunner:
     ``Settings``, a real ``KeychainProvider`` (with the Google sign-in provider for
     ``gcloud_adc``), the discovered adapters over the real network, ``shutil.which`` and
     ``SystemLaunchctl``. ``transport`` serves ``daemon_alive``; ``probe_transport`` serves
-    the ``HttpClient`` of the source probes. With a ``provider`` seam it also serves the
-    Google sign-in, so a test never reads the real one.
+    the ``HttpClient`` of the source probes and of the webhook. With a ``provider`` seam it
+    also serves the Google sign-in, so a test never reads the real one. ``notifier`` runs
+    the macOS notification of ``notify``. ``run`` writes nothing; ``notify`` writes to
+    ``state.db``.
     """
 
     def __init__(
@@ -502,6 +550,7 @@ class DoctorRunner:
         launchctl: LaunchctlPort | None = None,
         which: Callable[[str], str | None] | None = None,
         clock: Clock | None = None,
+        notifier: NotifierPort | None = None,
     ) -> None:
         self._settings = settings
         self._provider = provider
@@ -511,6 +560,7 @@ class DoctorRunner:
         self._launchctl = launchctl
         self._which = which or shutil.which
         self._clock = clock or SystemClock()
+        self._notifier = notifier
 
     # @spec HLTH-40
     async def run(self, *, liveness: bool = False, quick: bool = False) -> DoctorReport:
@@ -533,6 +583,103 @@ class DoctorRunner:
         checks.append(await _schema_versions(settings))
         checks.extend(await self._m1_checks(settings, provider, quick=quick))
         return DoctorReport(checks, mode)
+
+    # @spec HLTH-41
+    async def notify(self, report: DoctorReport) -> DoctorReport:
+        """Send one notice when the failing result differs from the last one of this mode
+        (LLD-health-v3 5.9; ``quick`` shares the memory of ``full``). Returns ``report``, with
+        a ``doctor_notify`` warning added when the notice or the memory row cannot be written.
+        """
+        try:
+            await self._notify(report)
+        except Exception as exc:  # noqa: BLE001 - doctor reports the failure, it never crashes
+            _log.warning("doctor.notify_failed", extra={"error": type(exc).__name__})
+            warning = CheckResult(
+                "doctor_notify",
+                "warning",
+                "notify_failed",
+                "The doctor notification could not be recorded.",
+                "Check state.db, or run `research-mcp upgrade`.",
+            )
+            return replace(report, checks=[*report.checks, warning])
+        return report
+
+    async def _notify(self, report: DoctorReport) -> None:
+        settings = self._settings or Settings()
+        path = Path(settings.paths.state_dir) / "state.db"
+        migrator = Migrator(STATE_MIGRATIONS)
+        # Never create or migrate state.db here: that is the daemon's and upgrade's work.
+        if not await anyio.Path(path).is_file() or await read_schema_version(path) != (
+            migrator.latest
+        ):
+            raise RuntimeError("state.db is missing or not at the current schema")
+        database = Database(path, readers=1)
+        await database.open(migrator)
+        try:
+            await self._notify_change(settings, StateStore(database), report)
+        finally:
+            await database.close()
+
+    async def _notify_change(
+        self, settings: Settings, store: StateStore, report: DoctorReport
+    ) -> None:
+        mode = "liveness" if report.mode == "liveness" else "full"
+        check_name = f"doctor_notify:{mode}"
+        failing = [c for c in report.checks if c.status != "ok"]
+        digest = _result_hash(failing)
+        if failing:
+            last = await store.maintenance_run_latest(check_name)
+            if last is not None and last.detail == digest:
+                return
+            await self._send(settings, store, _notice(failing, f"doctor:{mode}:{digest}"))
+        row = MaintenanceRunRow(
+            ts=self._clock.now(), check_name=check_name, ok=not failing, detail=digest
+        )
+        await store.maintenance_run_put(row)
+
+    async def _send(self, settings: Settings, store: StateStore, event: HealthEvent) -> None:
+        """``NotifyService.emit`` over ``state.db`` directly: the daemon may be dead."""
+        from research_mcp.platform.http import HttpClient
+        from research_mcp.services.notify import (
+            WEBHOOK_SOURCE,
+            WEBHOOK_TOKEN,
+            NotifyService,
+            webhook_policy,
+        )
+
+        redactor = Redactor()
+
+        async def emit(http: HttpClient | None) -> None:
+            await NotifyService(
+                store,
+                self._clock,
+                redactor,
+                http=http,
+                notifier=self._notifier,
+                macos=settings.notify.macos,
+                webhook_url=settings.notify.webhook_url,
+                quiet_hours=settings.notify.quiet_hours,
+            ).emit(event)
+
+        url = settings.notify.webhook_url
+        if url is None:
+            await emit(None)
+            return
+        provider = self._provider or KeychainProvider(getpass.getuser())
+        ref = SecretRef("keychain", WEBHOOK_TOKEN, f"research-mcp/{WEBHOOK_TOKEN}")
+        cache = SecretCache(provider, {WEBHOOK_TOKEN: ref}, {WEBHOOK_SOURCE: WEBHOOK_TOKEN})
+        await anyio.to_thread.run_sync(cache.load)
+        redactor.register(cache.get(WEBHOOK_TOKEN))
+        async with HttpClient(
+            _WebhookPolicy(webhook_policy(url)),
+            cache,
+            _NoTelemetry(),
+            self._clock,
+            _Sleeper(),
+            settings.contact.email,
+            self._probe_transport,
+        ) as http:
+            await emit(http)
 
     async def _m1_checks(
         self, settings: Settings, keychain: SecretProvider, *, quick: bool
