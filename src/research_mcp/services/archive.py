@@ -24,8 +24,9 @@ PROBE_NAME = ".research-mcp-probe"
 DRIVE_PROCESS = "Google Drive"
 _PGREP = "/usr/bin/pgrep"
 _PGREP_TIMEOUT_SECONDS = 5
-# Checks run in threads; without this, one would find the probe another is still using.
-_PROBE_LOCK = threading.Lock()
+# Checks run in threads; without a lock, one would find the probe another is still using.
+# One lock for each folder, so a folder that blocks does not hold up the others.
+_PROBE_LOCKS: dict[str, threading.Lock] = {}
 
 
 class TargetHealth(BaseModel):
@@ -162,7 +163,7 @@ def _free_bytes(folder: Path) -> int | None:
 
 
 def _write_probe(probe: Path) -> None:
-    with _PROBE_LOCK:
+    with _PROBE_LOCKS.setdefault(os.path.realpath(probe.parent), threading.Lock()):
         # O_EXCL fails on anything already at this name, links included, so the check
         # never overwrites or removes a file that it did not create.
         descriptor = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

@@ -296,3 +296,35 @@ async def test_free_space_failure(
 
     assert (health.writable, health.access) == (writable, access)
     assert health.free_bytes is None
+
+
+async def test_a_blocked_folder_does_not_hold_up_another(
+    tmp_path: Path, cloud: Path, drive: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """@spec CACHE-44: a probe stuck in one folder does not delay the check of another."""
+    other = tmp_path / "other"
+    other.mkdir()
+    blocked, release = threading.Event(), threading.Event()
+    real_write = os.write
+
+    def first_write_blocks(descriptor: int, data: bytes) -> int:
+        if not blocked.is_set():
+            blocked.set()
+            release.wait(5)
+        return real_write(descriptor, data)
+
+    monkeypatch.setattr(os, "write", first_write_blocks)
+    stuck = asyncio.create_task(service(cloud, confirmed_path=drive).check_target())
+    try:
+        assert await asyncio.to_thread(blocked.wait, 5)
+        stuck.cancel()  # the caller gives up; its thread is still inside the probe
+
+        health = await asyncio.wait_for(
+            service(cloud, confirmed_path=other).check_target(), timeout=2
+        )
+
+        assert health.writable
+        assert not release.is_set()
+        assert entries(drive) == [drive / PROBE_NAME]
+    finally:
+        release.set()
