@@ -142,6 +142,18 @@ def _discarded(**fields: Any) -> dict[str, Any]:
     }
 
 
+def _requested(actor: tuple[str, str] = OWNER, **fields: Any) -> dict[str, Any]:
+    """The columns of a document with a pending archive request by ``actor``."""
+    decided_by, channel = actor
+    return {
+        "archive_upload_state": "pending",
+        "decided_by": decided_by,
+        "decided_channel": channel,
+        **fields,
+    }
+
+
+REVIEWED = {"batch_id": "b1"}
 PINNED = {"state": "pinned", "expires_at": None, "pinned_at": NOW - DAY}
 TRASHED = {"expires_at": None, "discarded_at": NOW, "trash_until": NOW + TRASH}
 PINNED_NOW = {"expires_at": None, "pinned_at": NOW}
@@ -165,16 +177,18 @@ ROWS = [
     ),
     Row(
         Event.ARCHIVE_VERIFIED,
-        _expiring(decided_by="agent", decided_channel="mcp"),
+        _expiring(**_requested(AGENT)),
         "archived",
         {"archived_at": NOW, "archive_path": "/drive/a.pdf", "expires_at": None},
         decided=AGENT,
         args={"archive_path": "/drive/a.pdf"},
     ),
-    Row(Event.DISCARD, _expiring(), "discarded", TRASHED, AGENT, AGENT),
+    Row(Event.DISCARD, _expiring(), "discarded", TRASHED, AGENT, AGENT, REVIEWED),
     Row(Event.DISCARD, PINNED | {"pin_direct": True}, "discarded", TRASHED, OWNER, OWNER),
-    Row(Event.KEEP, _expiring(), "cached", {"expires_at": NOW + RETENTION}, OWNER, OWNER),
-    Row(Event.PIN, _expiring(), "pinned", PINNED_NOW | {"pin_direct": True}, AGENT, AGENT),
+    Row(Event.KEEP, _expiring(), "cached", {"expires_at": NOW + RETENTION}, OWNER, OWNER, REVIEWED),
+    Row(
+        Event.PIN, _expiring(), "pinned", PINNED_NOW | {"pin_direct": True}, AGENT, AGENT, REVIEWED
+    ),
     Row(
         Event.BATCH_CLOSE,
         _expiring(),
@@ -184,7 +198,7 @@ ROWS = [
     ),
     Row(
         Event.ARCHIVE_VERIFIED,
-        {"state": "kept", "decided_by": "owner", "decided_channel": "ui"},
+        _requested(OWNER, state="kept"),
         "archived",
         {"archived_at": NOW, "archive_path": "/drive/a.pdf", "expires_at": None},
         decided=OWNER,
@@ -253,18 +267,54 @@ ILLEGAL: dict[str, tuple[dict[str, Any], Event, dict[str, Any]]] = {
         {"batch_id": "b"},
     ),
     "review-pinned": (PINNED, Event.REVIEW_DUE, {"batch_id": "b"}),
-    "keep-cached": ({}, Event.KEEP, {}),
+    "keep-cached": ({}, Event.KEEP, REVIEWED),
     "keep-other-batch": (_expiring(), Event.KEEP, {"batch_id": "b0"}),
     "close-other-batch": (_expiring(), Event.BATCH_CLOSE, {"batch_id": "b0"}),
     "close-after-archive-request": (
-        _expiring(decided_by="owner", decided_channel="ui"),
+        _expiring(**_requested()),
         Event.BATCH_CLOSE,
-        {"batch_id": "b1"},
+        REVIEWED,
     ),
     "discard-after-archive-request": (
-        _expiring(decided_by="owner", decided_channel="ui"),
+        _expiring(**_requested()),
         Event.DISCARD,
+        REVIEWED,
+    ),
+    "pin-after-archive-request": (_expiring(**_requested()), Event.PIN, {}),
+    "archive-requested-twice": (_requested(), Event.ARCHIVE, {}),
+    "review-after-archive-request": (
+        _requested(expires_at=NOW),
+        Event.REVIEW_DUE,
+        {"batch_id": "b"},
+    ),
+    "collection-add-after-review-archive": (
+        _expiring(**_requested()),
+        Event.COLLECTION_ADD,
         {},
+    ),
+    "collection-add-after-library-archive": (_requested(), Event.COLLECTION_ADD, {}),
+    "collection-remove-after-archive-request": (
+        PINNED | _requested(),
+        Event.COLLECTION_REMOVE,
+        {},
+    ),
+    "discard-expiring-outside-review": (_expiring(), Event.DISCARD, {}),
+    "archive-expiring-outside-review": (_expiring(), Event.ARCHIVE, {}),
+    "review-discard-of-cached": ({}, Event.DISCARD, REVIEWED),
+    "verify-cached-unrequested": (
+        {"decided_by": "owner", "decided_channel": "ui"},
+        Event.ARCHIVE_VERIFIED,
+        {"archive_path": "/a"},
+    ),
+    "verify-expiring-unrequested": (
+        _expiring(),
+        Event.ARCHIVE_VERIFIED,
+        {"archive_path": "/a"},
+    ),
+    "verify-archived-twice": (
+        _requested(state="archived", archive_path="/a"),
+        Event.ARCHIVE_VERIFIED,
+        {"archive_path": "/b"},
     ),
     "discard-archived": ({"state": "archived", "archive_path": "/a"}, Event.DISCARD, {}),
     "restore-too-late": (_discarded(trash_until=NOW), Event.RESTORE, {}),
@@ -322,36 +372,98 @@ async def test_missing_document_and_wrong_actor(service: LifecycleService) -> No
             await service.transition("nope", Event.PIN, decided_by=decided_by, channel=channel)
 
 
-@pytest.mark.parametrize(
-    ("first", "second"),
-    [
-        (Event.KEEP, Event.DISCARD),
-        (Event.DISCARD, Event.ARCHIVE),
-        (Event.ARCHIVE, Event.DISCARD),
-        (Event.PIN, Event.KEEP),
-    ],
-)
-async def test_racing_decisions_apply_once(
-    db: Database, service: LifecycleService, first: Event, second: Event
+CHOICES = (Event.ARCHIVE, Event.DISCARD, Event.KEEP, Event.PIN)
+
+
+@pytest.mark.parametrize("actors", [(OWNER, AGENT), (AGENT, OWNER)], ids=["owner", "agent"])
+@pytest.mark.parametrize("second", CHOICES)
+@pytest.mark.parametrize("first", CHOICES)
+async def test_racing_review_decisions_apply_once(
+    db: Database,
+    service: LifecycleService,
+    first: Event,
+    second: Event,
+    actors: tuple[tuple[str, str], tuple[str, str]],
 ) -> None:
-    """@spec CACHE-30: of two racing decisions, the loser reports the current state."""
+    """@spec CACHE-30: of two racing review decisions, the loser reports the current state."""
     await _store(db, **_expiring())
 
     results = await asyncio.gather(
-        service.transition("doc-1", first, decided_by="owner", channel="ui"),
-        service.transition("doc-1", second, decided_by="agent", channel="mcp"),
+        *(
+            service.transition("doc-1", event, decided_by=who, channel=channel, batch_id="b1")
+            for event, (who, channel) in zip((first, second), actors, strict=True)
+        )
     )
 
-    assert [r.ok for r in results] == [True, False]
-    assert results[1].state == results[0].state == (await _get(db)).state
+    assert sorted(r.ok for r in results) == [False, True]
+    winner = 0 if results[0].ok else 1
+    document = await _get(db)
+    assert results[0].state == results[1].state == document.state
+    assert (document.decided_by, document.decided_channel) == actors[winner]
     assert len(await _outbox(db)) == 1
+
+
+async def test_review_decision_names_its_batch(service: LifecycleService) -> None:
+    """@spec CACHE-30: keep exists only in a review, so it always names the batch."""
+    with pytest.raises(ValueError, match="batch_id"):
+        await service.transition("doc-1", Event.KEEP, decided_by="owner", channel="ui")
+
+
+async def test_archive_request_survives_a_collection_pin(
+    db: Database, service: LifecycleService
+) -> None:
+    """@spec CACHE-30: a pinning collection does not replace a pending archive decision."""
+    await _store(db, **_expiring())
+    await service.transition(
+        "doc-1", Event.ARCHIVE, decided_by="agent", channel="mcp", batch_id="b1"
+    )
+
+    added = await service.transition("doc-1", Event.COLLECTION_ADD)
+    done = await service.transition(
+        "doc-1", Event.ARCHIVE_VERIFIED, archive_path="/drive/a.pdf", batch_id="b1"
+    )
+
+    assert (added.ok, added.state) == (False, "expiring")
+    assert (done.ok, done.state) == (True, "archived")
+    document = await _get(db)
+    assert (document.decided_by, document.decided_channel) == AGENT
+    assert [payload["decided_by"] for _, payload in await _outbox(db)] == ["agent", "agent"]
+
+
+@pytest.mark.parametrize(
+    ("start", "event", "state"),
+    [
+        ({}, Event.DISCARD, "discarded"),
+        ({}, Event.PIN, "pinned"),
+        (PINNED | {"pin_direct": True}, Event.PIN, "pinned"),
+        (PINNED | {"pin_direct": True}, Event.UNPIN, "cached"),
+    ],
+)
+async def test_later_decision_withdraws_a_library_archive_request(
+    db: Database, service: LifecycleService, start: dict[str, Any], event: Event, state: str
+) -> None:
+    """@spec CACHE-30: a verification that comes after another decision is refused."""
+    await _store(db, **start)
+    asked = await service.transition("doc-1", Event.ARCHIVE, decided_by="agent", channel="mcp")
+    later = await service.transition("doc-1", event, decided_by="owner", channel="ui")
+    before = await _get(db)
+
+    stale = await service.transition("doc-1", Event.ARCHIVE_VERIFIED, archive_path="/a")
+
+    assert (asked.ok, later.ok, later.state) == (True, True, state)
+    assert (stale.ok, stale.state) == (False, state)
+    assert await _get(db) == before
+    assert (before.decided_by, before.archive_upload_state) == ("owner", None)
+    assert len(await _outbox(db)) == 2
 
 
 async def test_archive_request_then_verification(db: Database, service: LifecycleService) -> None:
     """@spec CACHE-30: the decision is recorded at request time, the state at verification."""
     await _store(db, **_expiring())
 
-    asked = await service.transition("doc-1", Event.ARCHIVE, decided_by="agent", channel="mcp")
+    asked = await service.transition(
+        "doc-1", Event.ARCHIVE, decided_by="agent", channel="mcp", batch_id="b1"
+    )
     assert (asked.ok, asked.state) == (True, "expiring")
     assert (await _get(db)).decided_by == "agent"
     done = await service.transition("doc-1", Event.ARCHIVE_VERIFIED, archive_path="/drive/a.pdf")

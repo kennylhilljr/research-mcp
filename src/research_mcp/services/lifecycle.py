@@ -4,6 +4,10 @@
 caller goes through it. It changes database rows only: moving and deleting files belongs to
 the trash and archive services. Whether a review batch is open lives in ``state.db`` (3.3),
 so the caller checks that before it sends a review event.
+
+A pending archive request is ``archive_upload_state = 'pending'`` on a document that is not
+archived yet; the same value stays when the copy is verified and waits for its upload (5.7).
+So ``archive_upload_state`` tells about an upload only together with ``state = 'archived'``.
 """
 
 from __future__ import annotations
@@ -140,8 +144,16 @@ class LifecycleService:
         where the table leaves the document as it is (rows 13 and 15, a repeated pin).
 
         ``decided_by`` and ``channel`` are required for what a person or agent asks for and
-        ignored for system events. ``batch_id`` is required for ``REVIEW_DUE`` and
-        ``BATCH_CLOSE``; on a review decision it must match the document's batch if given.
+        ignored for system events.
+
+        ``batch_id`` makes ``ARCHIVE``, ``DISCARD``, ``KEEP`` or ``PIN`` a review decision: it
+        applies only while the document is ``expiring`` in that batch. Without it they are
+        actions outside a review, which cannot archive or discard an ``expiring`` document.
+        ``KEEP``, ``REVIEW_DUE`` and ``BATCH_CLOSE`` always need it.
+
+        While an archive request is pending, system events and review decisions are refused. A
+        later action outside the review withdraws the request, so its verification is refused.
+
         ``new`` is required for ``FETCH`` and ``archive_path`` for ``ARCHIVE_VERIFIED``.
         Pass ``conn`` to join a transaction of ``Database.write()``.
         """
@@ -165,10 +177,10 @@ class LifecycleService:
                 return _refused(document.state)
             if event is Event.ARCHIVE_VERIFIED:
                 changes |= {"archive_path": archive_path, "archive_fallback": archive_fallback}
-                decided_by = document.decided_by or "system"
-                channel = document.decided_channel or "system"
+                # Nothing else writes these while the request is pending.
+                decided_by, channel = document.decided_by, document.decided_channel
             state: DocumentState = changes.get("state", document.state)
-            if not changes and event is not Event.ARCHIVE:
+            if not changes:
                 return TransitionResult(True, document.state, state)
             decided_by, channel = str(decided_by), str(channel)  # set for every event above
             changes |= {"decided_by": decided_by, "decided_channel": channel}
@@ -203,15 +215,39 @@ class LifecycleService:
         in_batch = document.state == "expiring" and document.review_batch_id == batch_id
         if batch_id is not None and event is not Event.REVIEW_DUE and not in_batch:
             return None
+        pending = document.state in _ACTIVE and document.archive_upload_state == "pending"
+        if event is Event.ARCHIVE_VERIFIED:
+            return _verified(now) if pending else None
+        if pending and (
+            document.state == "expiring" or event is Event.ARCHIVE or event in _SYSTEM_EVENTS
+        ):
+            return None
+        changes = await self._row(conn, document, event, now, decided_by, batch_id)
+        if pending and changes is not None:
+            changes["archive_upload_state"] = None
+        return changes
+
+    async def _row(
+        self,
+        conn: aiosqlite.Connection,
+        document: DocumentRow,
+        event: Event,
+        now: datetime,
+        decided_by: str | None,
+        batch_id: str | None,
+    ) -> dict[str, Any] | None:
+        """The columns of the event's table row, for a document with no archive request."""
         match event:
             case Event.REVIEW_DUE:
                 return self._review_due(document, now, batch_id)
             case Event.KEEP | Event.BATCH_CLOSE:
                 return self._unanswered_or_kept(document, event, now)
-            case Event.ARCHIVE | Event.ARCHIVE_VERIFIED:
-                return _archive(document, event, now)
+            case Event.ARCHIVE:
+                # Rows 4 and 10: the state changes when the archive job verifies the copy.
+                allowed = _in_reach(document, batch_id)
+                return {"archive_upload_state": "pending"} if allowed else None
             case Event.DISCARD | Event.RESTORE | Event.PURGE:
-                return self._trash(document, event, now, decided_by)
+                return self._trash(document, event, now, decided_by, batch_id)
             case Event.PIN | Event.COLLECTION_ADD:
                 return _pinned(document, event, now)
             case Event.UNPIN | Event.COLLECTION_REMOVE:
@@ -238,7 +274,7 @@ class LifecycleService:
         self, document: DocumentRow, event: Event, now: datetime
     ) -> dict[str, Any] | None:
         """Rows 7 and 9."""
-        if document.state != "expiring" or _requested(document):
+        if document.state != "expiring":
             return None
         if event is Event.KEEP:
             return {"state": "cached", "expires_at": self._fresh(now)}
@@ -246,14 +282,19 @@ class LifecycleService:
         return {"state": "kept", "next_ask_at": now + reask}
 
     def _trash(
-        self, document: DocumentRow, event: Event, now: datetime, decided_by: str | None
+        self,
+        document: DocumentRow,
+        event: Event,
+        now: datetime,
+        decided_by: str | None,
+        batch_id: str | None,
     ) -> dict[str, Any] | None:
         """Rows 5, 6, 11 and 16."""
         state, until = document.state, document.trash_until
         if event is Event.DISCARD:
             # Outside a review only the owner discards, on the UI Cache page.
-            owner = decided_by == "owner" and state in ("cached", "pinned", "kept")
-            if owner or (state == "expiring" and not _requested(document)):
+            allowed = batch_id is not None or decided_by == "owner"
+            if allowed and _in_reach(document, batch_id):
                 return {
                     "state": "discarded",
                     "discarded_at": now,
@@ -388,7 +429,7 @@ def _require(
     new: tuple[DocumentRow, FileRow] | None,
 ) -> None:
     """The arguments that only some events take."""
-    if event in (Event.REVIEW_DUE, Event.BATCH_CLOSE) and batch_id is None:
+    if event in (Event.REVIEW_DUE, Event.BATCH_CLOSE, Event.KEEP) and batch_id is None:
         raise ValueError(f"{event} needs a batch_id")
     if event is Event.ARCHIVE_VERIFIED and not archive_path:
         raise ValueError(f"{event} needs an archive_path")
@@ -396,18 +437,16 @@ def _require(
         raise ValueError(f"{event} needs the new document {doc_id}")
 
 
-def _requested(document: DocumentRow) -> bool:
-    """A review item whose decision is recorded (an archive request) takes no other one. An
-    item enters ``expiring`` as ``system``, so a person or agent there is that decision."""
-    return document.state == "expiring" and document.decided_by != "system"
+def _in_reach(document: DocumentRow, batch_id: str | None) -> bool:
+    """Whether an archive or discard may apply: a review decision to an ``expiring`` document
+    (``_changes`` matched the batch), an action outside a review to the other active ones."""
+    if batch_id is not None:
+        return document.state == "expiring"
+    return document.state in ("cached", "pinned", "kept")
 
 
-def _archive(document: DocumentRow, event: Event, now: datetime) -> dict[str, Any] | None:
-    """Rows 4 and 10: the request changes no column of its own."""
-    if document.state not in _ACTIVE:
-        return None
-    if event is Event.ARCHIVE:
-        return None if _requested(document) else {}
+def _verified(now: datetime) -> dict[str, Any]:
+    """Rows 4 and 10, once the copy is verified."""
     return {"state": "archived", "archived_at": now, "expires_at": None, "next_ask_at": None}
 
 
@@ -421,7 +460,7 @@ def _pinned(document: DocumentRow, event: Event, now: datetime) -> dict[str, Any
     # A direct pin of a collection's pin only records that it is direct.
     if state == "pinned":
         return {} if document.pin_direct else {"pin_direct": True}
-    if state in ("cached", "kept") or (state == "expiring" and not _requested(document)):
+    if state in ("cached", "kept", "expiring"):
         return _pin(now) | {"pin_direct": True}
     return None
 
