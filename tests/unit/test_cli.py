@@ -287,6 +287,36 @@ def test_main_doctor_wires_json_and_liveness_flags(
     ]
 
 
+@pytest.mark.parametrize("notify", [True, False])
+def test_main_doctor_notify_flag_runs_the_notification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    notify: bool,
+) -> None:
+    """@spec HLTH-41: `doctor --notify` runs the notification and prints its warning when
+    there is no state.db; plain `doctor` does not, and neither creates the database."""
+    settings = offline_settings(tmp_path)
+    real_runner = doctor.DoctorRunner
+    monkeypatch.setattr(cli, "Settings", lambda: settings)
+    monkeypatch.setattr(
+        doctor,
+        "DoctorRunner",
+        lambda _settings: real_runner(
+            settings, provider=FakeProvider({}), transport=httpx.MockTransport(_healthy)
+        ),
+    )
+
+    flags = ["--notify"] if notify else []
+    assert cli.main(["doctor", "--json", "--liveness", *flags]) == 0
+
+    captured = capsys.readouterr()
+    names = [check["name"] for check in json.loads(captured.out)["checks"]]
+    assert ("doctor_notify" in names) is notify
+    assert "not yet available" not in captured.err
+    assert not (Path(settings.paths.state_dir) / "state.db").exists()
+
+
 def test_gen_inventory_check_fails_on_stale_inventory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -367,8 +397,8 @@ def test_cli_commands_install_the_redacting_log_handlers_first(
 
 async def test_doctor_m1_checks_follow_the_skeleton(tmp_path: Path) -> None:
     """@spec HLTH-40: a full run adds one credential:<NAME> per credential, one
-    probe:<source> per enabled source and local target, terminal_notifier and launchd_jobs
-    after the four skeleton checks; --liveness still runs only the first two."""
+    probe:<source> per enabled source and local target, backup_recent, terminal_notifier
+    and launchd_jobs after the four skeleton checks; --liveness still runs only the first two."""
     settings = offline_settings(tmp_path, contact={"email": "owner@example.net"})
     adapters = [
         (keyed_spec("alpha"), probing_adapter(ProbeResult(ok=True, latency_ms=3, shape_ok=True)))
@@ -384,6 +414,7 @@ async def test_doctor_m1_checks_follow_the_skeleton(tmp_path: Path) -> None:
         "probe:alpha",
         "probe:local_cache_db",
         "probe:local_embeddings",
+        "backup_recent",
         "terminal_notifier",
         "launchd_jobs",
     ]

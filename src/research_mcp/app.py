@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 
 import anyio
 import httpx
+from pydantic import JsonValue
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
 from starlette.middleware import Middleware
@@ -43,7 +44,7 @@ from research_mcp.mcp_app.tools_ops import ReadyChecks, StatusService, redacted_
 from research_mcp.platform import auth
 from research_mcp.platform.google_adc import GoogleAdcProvider
 from research_mcp.platform.http import HttpClient
-from research_mcp.platform.jobs import JobService
+from research_mcp.platform.jobs import JobContext, JobKind, JobService
 from research_mcp.platform.logging import rotate_stderr_log
 from research_mcp.platform.mcp_client import McpClient
 from research_mcp.platform.redact import Redactor
@@ -66,6 +67,7 @@ from research_mcp.platform.stores import (
     SearchRow,
     StateStore,
 )
+from research_mcp.services.backup import BackupService
 from research_mcp.services.citations import CitationsService
 from research_mcp.services.cite import CiteService
 from research_mcp.services.credentials import GOOGLE_SIGNIN, CredentialService
@@ -99,6 +101,7 @@ HEALTH_EVALUATE_S = 60  # LLD-health-v3 7
 LOCAL_TARGETS_S = 15 * 60  # LLD-health-v3 7
 CREDENTIAL_SYNC_S = 60 * 60  # hourly and at start (LLD-health-v3 7)
 DIGEST_AT = time(8, 0)  # local time (LLD-platform-v3 5.5)
+BACKUP_AT = time(3, 30)  # local time (LLD-cache-v2 5.11)
 _UNREADABLE = (SecretState.LOCKED, SecretState.ERROR)
 _NOT_PROBED = frozenset({"disabled", "unconfigured"})
 
@@ -522,6 +525,7 @@ async def _start(
     # so the job service exists before the services; it starts after the MCP session
     # manager, as before, and so stops before it.
     jobs = JobService(state, clock)
+    backup = BackupService(state, settings, clock)
     services = Services(
         settings=settings,
         registry=registry,
@@ -571,6 +575,7 @@ async def _start(
     # which ``tasks.start`` awaits below, runs it whatever its stored due time.
     scheduler.add("log_rotate", Every(LOG_ROTATE_S, at_start=True), log_rotate)
     _add_m1_jobs(scheduler, health, credentials, notify)
+    _add_backup(scheduler, jobs, backup)
     runtime.scheduler = scheduler
 
     # After the loops stop, before the stores close.
@@ -608,6 +613,20 @@ def _add_m1_jobs(
     scheduler.add_rollup(rollup)
     scheduler.add("local_targets", Every(LOCAL_TARGETS_S), local_targets)
     scheduler.add("digest", Daily(DIGEST_AT), digest)
+
+
+def _add_backup(scheduler: Scheduler, jobs: JobService, backup: BackupService) -> None:
+    """The nightly backup (LLD-cache-v2 5.11). The scheduler calls the service directly;
+    the job kind is the confirmed "back up now" of the UI and the CLI."""
+
+    async def nightly() -> None:
+        await backup.backup_state()
+
+    async def confirmed(job: JobContext) -> JsonValue:
+        return {"date": (await backup.backup_state()).name}
+
+    scheduler.add("backup_state", Daily(BACKUP_AT), nightly)
+    jobs.register(JobKind.BACKUP_STATE, confirmed)
 
 
 def _add_probes(scheduler: Scheduler, registry: SourceRegistry, health: HealthService) -> None:

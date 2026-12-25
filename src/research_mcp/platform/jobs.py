@@ -50,6 +50,18 @@ class JobKind(StrEnum):
     CRAWL_SITE = "crawl_site"
 
 
+# Maintenance fix jobs: only the UI action and the CLI set ``confirmed_by`` (LLD-cache-v2 4).
+NEEDS_CONFIRMATION: frozenset[str] = frozenset(
+    {
+        JobKind.REBUILD_FTS,
+        JobKind.REEMBED_MISSING,
+        JobKind.CLEAN_ORPHANS,
+        JobKind.BACKUP_STATE,
+    }
+)
+CONFIRMERS = ("ui", "cli")
+
+
 class Job(BaseModel):
     """What ``status`` and ``list`` return: one ``jobs`` row with its JSON decoded."""
 
@@ -149,9 +161,14 @@ class JobService:
         if stack is not None:
             await stack.aclose()
 
-    # @spec PLAT-74
+    # @spec PLAT-74, CACHE-47
     async def submit(self, kind: str, params: Mapping[str, JsonValue]) -> str:
-        """Store a pending job and start it; return its id."""
+        """Store a pending job and start it; return its id. A maintenance fix job is refused
+        unless ``params.confirmed_by`` is ``ui`` or ``cli``."""
+        if kind in NEEDS_CONFIRMATION and params.get("confirmed_by") not in CONFIRMERS:
+            raise ToolError(
+                ErrorCode.INVALID_ARGUMENT, "This job must be confirmed in the UI or the CLI."
+            )
         handler = self._handlers.get(kind)
         if handler is None:
             raise ToolError(ErrorCode.INVALID_ARGUMENT, "Unknown job kind.")
