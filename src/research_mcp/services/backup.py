@@ -15,7 +15,7 @@ import shutil
 import sqlite3
 from collections.abc import Callable
 from contextlib import closing
-from datetime import tzinfo
+from datetime import date, tzinfo
 from pathlib import Path
 from urllib.parse import quote
 
@@ -31,6 +31,7 @@ _log = logging.getLogger(__name__)
 
 BACKUP_CHECK = "backup_state"  # maintenance_runs.check_name
 STEP_PAGES = 1024  # pages copied per step of the online backup
+VERIFY_OPS = 100_000  # SQLite operations between two cancel checks of an integrity check
 _NIGHTLY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
@@ -42,16 +43,22 @@ def backups_dir(settings: Settings) -> Path:
     return Path(settings.paths.state_dir) / "backups"
 
 
+def _is_nightly(name: str) -> bool:
+    if _NIGHTLY.fullmatch(name) is None:  # fromisoformat also takes other ISO forms
+        return False
+    try:
+        date.fromisoformat(name)
+    except ValueError:
+        return False
+    return True
+
+
 def nightly_folders(root: Path) -> list[Path]:
-    """The folders named ``YYYY-MM-DD``, oldest first; everything else is not a nightly
-    backup (``pre-upgrade-*`` belongs to ``research-mcp upgrade``)."""
+    """The folders named with a real ``YYYY-MM-DD`` date, oldest first; everything else is
+    not a nightly backup (``pre-upgrade-*`` belongs to ``research-mcp upgrade``)."""
     if not root.is_dir():
         return []
-    found = (
-        p
-        for p in root.iterdir()
-        if _NIGHTLY.fullmatch(p.name) and p.is_dir() and not p.is_symlink()
-    )
+    found = (p for p in root.iterdir() if _is_nightly(p.name) and p.is_dir() and not p.is_symlink())
     return sorted(found, key=lambda p: p.name)
 
 
@@ -85,7 +92,10 @@ class BackupService:
 
     # @spec CACHE-49
     async def backup_state(self) -> Path:
-        """Back up now and return the day's folder; raise ``BackupError`` when it fails."""
+        """Back up now and return the day's folder; raise ``BackupError`` when it fails.
+
+        A cancel before the new folder is renamed into place leaves everything as it was;
+        after that the row is still written, so a published folder always has one."""
         async with self._lock:
             day = self._clock.now().astimezone(self._tz).date().isoformat()
             try:
@@ -100,23 +110,28 @@ class BackupService:
 
     async def _record(self, *, ok: bool, detail: str) -> None:
         row = MaintenanceRunRow(ts=self._clock.now(), check_name=BACKUP_CHECK, ok=ok, detail=detail)
-        await self._state.maintenance_run_put(row)
+        with anyio.CancelScope(shield=True):
+            await self._state.maintenance_run_put(row)
 
     # The methods and functions below run in a worker thread.
 
     def _build(self, day: str) -> Path:
         """Copy, verify and rename into place."""
+        check_cancelled = anyio.from_thread.check_cancelled
         tmp, final = self._root / f".tmp-{day}", self._root / day
         try:
             _private_dir(self._root)
             _remove(tmp)  # left by a run that was killed
             _private_dir(tmp)
-            for source in self._databases:
-                _copy_database(source, tmp / source.name, anyio.from_thread.check_cancelled)
+            versions = {
+                source.name: _copy_database(source, tmp / source.name, check_cancelled)
+                for source in self._databases
+            }
             if self._config.exists():
                 _create_private(tmp / "config.toml", self._config.read_bytes())
-            for source in self._databases:
-                _verify(tmp / source.name)
+            for name, version in versions.items():
+                _verify(tmp / name, version, check_cancelled)
+            check_cancelled()  # the last chance: from here the publication completes
             _publish(tmp, final, self._root / f".old-{day}")
         except (BackupError, sqlite3.Error, OSError) as exc:
             self._keep_failed(tmp, self._root / f".failed-{day}")
@@ -166,8 +181,9 @@ def _remove(folder: Path) -> None:
         shutil.rmtree(folder)
 
 
-def _copy_database(source: Path, target: Path, on_step: Callable[[], None]) -> None:
-    """Copy with the online backup API; ``on_step`` runs between steps and may raise.
+def _copy_database(source: Path, target: Path, on_step: Callable[[], None]) -> int:
+    """Copy with the online backup API and return the schema version of the source;
+    ``on_step`` runs between steps and may raise.
 
     The open read transaction pins one WAL snapshot. Without it every commit of the daemon
     would restart the copy, and a large ``cache.db`` might never finish.
@@ -180,19 +196,41 @@ def _copy_database(source: Path, target: Path, on_step: Callable[[], None]) -> N
         closing(sqlite3.connect(target)) as dst,
     ):
         src.execute("BEGIN")
-        src.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        version = int(src.execute("PRAGMA user_version").fetchone()[0])  # starts the snapshot
         src.backup(dst, pages=STEP_PAGES, progress=lambda *_: on_step())
+    return version
 
 
-def _verify(path: Path) -> None:
-    """Open the copy and run ``PRAGMA integrity_check``."""
+def _verify(path: Path, version: int, on_progress: Callable[[], None]) -> None:
+    """Run ``PRAGMA integrity_check`` on the copy and compare its schema version with the
+    source's. SQLite calls an empty file sound, and version 0 has no schema, so both fail.
+
+    The copy is opened read-only, so a missing file is an error and is not recreated;
+    ``immutable`` also keeps SQLite from adding ``-wal`` and ``-shm`` files beside it.
+    ``on_progress`` runs during the check and may raise to stop it.
+    """
+
+    def interrupt() -> int:
+        try:
+            on_progress()
+        except BaseException:  # noqa: BLE001 - SQLite drops it; raised again below
+            return 1
+        return 0
+
+    uri = f"file:{quote(str(path))}?mode=ro&immutable=1"
     try:
-        with closing(sqlite3.connect(path)) as conn:
+        with closing(sqlite3.connect(uri, uri=True)) as conn:
+            conn.set_progress_handler(interrupt, VERIFY_OPS)
             rows = conn.execute("PRAGMA integrity_check").fetchall()
+            conn.set_progress_handler(None, 0)
+            found = int(conn.execute("PRAGMA user_version").fetchone()[0])
     except sqlite3.Error as exc:
+        on_progress()  # an interrupted check is a cancel, not a failed copy
         raise BackupError(f"integrity_check_failed:{path.name}") from exc
     if rows != [("ok",)]:
         raise BackupError(f"integrity_check_failed:{path.name}")
+    if version < 1 or found != version:
+        raise BackupError(f"schema_mismatch:{path.name}")
 
 
 def _publish(tmp: Path, final: Path, old: Path) -> None:

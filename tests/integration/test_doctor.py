@@ -274,7 +274,8 @@ async def test_backup_recent_warns_when_missing_or_older_than_48_hours(tmp_path:
         os.utime(root / name, (made, made))
 
     assert await check() == ("warning", "backup_missing")
-    for other in ("pre-upgrade-20261201T000000Z", ".failed-2026-12-01", ".tmp-2026-12-01"):
+    not_nightly = ("pre-upgrade-20261201T000000Z", ".failed-2026-12-01", ".tmp-2026-12-01")
+    for other in (*not_nightly, "9999-99-99"):  # the last has the shape but is no date
         folder(other, 1)
     assert await check() == ("warning", "backup_missing")
     folder("2026-11-28", 80)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -105,14 +105,35 @@ def older_folders(root: Path, *names: str) -> None:
         (root / name / "state.db").write_bytes(b"older")
 
 
-def break_the_check(monkeypatch: pytest.MonkeyPatch, database: str) -> None:
+def corrupt(path: Path) -> None:
+    path.write_bytes(b"not a database" * 1000)
+
+
+def truncate(path: Path) -> None:
+    path.write_bytes(b"")
+
+
+def delete(path: Path) -> None:
+    path.unlink()
+
+
+def other_schema(path: Path) -> None:
+    """A sound database that is not a copy of the source."""
+    path.unlink()
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("CREATE TABLE unrelated (x)")
+
+
+def break_the_check(
+    monkeypatch: pytest.MonkeyPatch, database: str, damage: Callable[[Path], None]
+) -> None:
     """Damage the copy of ``database`` just before it is verified."""
     real = backup._verify
 
-    def damaged(path: Path) -> None:
+    def damaged(path: Path, *args: Any) -> None:
         if path.name == database:
-            path.write_bytes(b"not a database" * 1000)
-        real(path)
+            damage(path)
+        real(path, *args)
 
     monkeypatch.setattr(backup, "_verify", damaged)
 
@@ -192,15 +213,19 @@ async def test_copy_is_one_snapshot_while_a_writer_continues(
     assert query(source, "SELECT count(*) FROM marker") == [(steps,)]
 
 
+@pytest.mark.parametrize("damage", [corrupt, truncate, delete, other_schema])
 @pytest.mark.parametrize("database", ["state.db", "cache.db"])
 async def test_failed_backup_prunes_nothing(
-    setup: Setup, monkeypatch: pytest.MonkeyPatch, database: str
+    setup: Setup,
+    monkeypatch: pytest.MonkeyPatch,
+    database: str,
+    damage: Callable[[Path], None],
 ) -> None:
-    """@spec CACHE-49: a copy that fails its integrity check is kept under .failed-<date>,
+    """@spec CACHE-49: a corrupt, empty, missing or foreign copy is kept under .failed-<date>,
     recorded with ok = 0, and neither prunes nor replaces a folder."""
     kept = [f"2026-11-{day}" for day in range(10, 20)]
     older_folders(setup.root, *kept, TODAY)
-    break_the_check(monkeypatch, database)
+    break_the_check(monkeypatch, database, damage)
 
     for _ in range(2):  # a second failure on the same day replaces the first
         with pytest.raises(BackupError):
@@ -208,8 +233,10 @@ async def test_failed_backup_prunes_nothing(
 
     assert setup.names() == [f".failed-{TODAY}", *kept, TODAY]
     assert (setup.root / TODAY / "state.db").read_bytes() == b"older"
-    assert (setup.root / f".failed-{TODAY}" / database).exists()
-    assert setup.runs() == [("backup_state", 0, f"integrity_check_failed:{database}")] * 2
+    # Verification is read-only: it never recreates a copy that is gone.
+    assert (setup.root / f".failed-{TODAY}" / database).exists() is (damage is not delete)
+    code = "schema_mismatch" if damage in (truncate, other_schema) else "integrity_check_failed"
+    assert setup.runs() == [("backup_state", 0, f"{code}:{database}")] * 2
 
 
 async def test_missing_database_is_a_failed_backup(setup: Setup) -> None:
@@ -255,9 +282,9 @@ async def test_cancelled_backup_leaves_no_partial_folder(
     with anyio.CancelScope() as scope:
         real = backup._copy_database
 
-        def cancelled(source: Path, target: Path, on_step: Any) -> None:
+        def cancelled(source: Path, target: Path, on_step: Any) -> int:
             anyio.from_thread.run_sync(scope.cancel)
-            real(source, target, on_step)
+            return real(source, target, on_step)
 
         monkeypatch.setattr(backup, "_copy_database", cancelled)
         await setup.service.backup_state()
@@ -265,3 +292,88 @@ async def test_cancelled_backup_leaves_no_partial_folder(
     assert scope.cancelled_caught
     assert setup.names() == []
     assert setup.runs() == []
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+async def test_cancel_during_verification_keeps_the_earlier_folder(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    """@spec CACHE-49: a cancel while the last copy is verified publishes nothing, so the
+    earlier folder of that date stays and no row is written."""
+    older_folders(setup.root, TODAY)
+    real = backup._verify
+    with anyio.CancelScope() as scope:
+
+        def cancelled(path: Path, *args: Any) -> None:
+            last = path.name == "cache.db"
+            if last and when == "before":
+                anyio.from_thread.run_sync(scope.cancel)
+            real(path, *args)
+            if last and when == "after":
+                anyio.from_thread.run_sync(scope.cancel)
+
+        monkeypatch.setattr(backup, "_verify", cancelled)
+        await setup.service.backup_state()
+
+    assert scope.cancelled_caught
+    assert setup.names() == [TODAY]
+    assert (setup.root / TODAY / "state.db").read_bytes() == b"older"
+    assert setup.runs() == []
+
+
+async def test_cancel_during_publication_still_records_it(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """@spec CACHE-49: once the rename has started a cancel cannot separate the published
+    folder from its maintenance row."""
+    older_folders(setup.root, TODAY)
+    real = backup._publish
+    with anyio.CancelScope() as scope:
+
+        def cancelled(*args: Path) -> None:
+            anyio.from_thread.run_sync(scope.cancel)
+            real(*args)
+
+        monkeypatch.setattr(backup, "_publish", cancelled)
+        await setup.service.backup_state()
+
+    assert setup.names() == [TODAY]
+    assert (setup.root / TODAY / "cache.db").exists()
+    assert setup.runs() == [("backup_state", 1, TODAY)]
+
+
+async def test_integrity_check_can_be_interrupted(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """@spec CACHE-49: a long integrity check asks for a cancel while SQLite is running."""
+    monkeypatch.setattr(backup, "VERIFY_OPS", 1)
+    copy = await setup.service.backup_state() / "cache.db"
+    version = Migrator(CACHE_MIGRATIONS).latest
+    calls = 0
+
+    class Stop(Exception):
+        pass
+
+    def count() -> None:
+        nonlocal calls
+        calls += 1
+
+    def stop() -> None:
+        raise Stop
+
+    backup._verify(copy, version, count)
+    assert calls > 1
+    with pytest.raises(Stop):
+        backup._verify(copy, version, stop)
+
+
+async def test_names_that_are_not_dates_are_not_nightly_folders(setup: Setup) -> None:
+    """@spec CACHE-49: a folder shaped like a date that no calendar has is neither pruned
+    nor counted among the seven."""
+    valid = [f"2026-11-{day}" for day in range(20, 26)]
+    impossible = ["0000-00-00", "2026-02-30", "9999-99-99"]
+    older_folders(setup.root, *valid, *impossible)
+
+    await setup.service.backup_state()
+
+    assert setup.names() == sorted([*valid, *impossible, TODAY])
