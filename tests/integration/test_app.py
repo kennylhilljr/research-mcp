@@ -441,7 +441,7 @@ class ContextAdapter:
 
 async def test_m1_scheduler_jobs_are_registered(tmp_path: Path) -> None:
     """@spec PLAT-70: build_app registers the M1 jobs: credential_sync at start,
-    health_evaluate, health_rollup, the local targets and the digest, then one
+    health_evaluate, health_rollup, the local targets, the digest and backup_state, then one
     probe:<source> per enabled, configured source after the first tick, so a start never
     waits on an upstream probe (M1 plan v6 2.2)."""
     settings = offline_settings(tmp_path)
@@ -454,7 +454,11 @@ async def test_m1_scheduler_jobs_are_registered(tmp_path: Path) -> None:
         for job in ("credential_sync", "health_evaluate", "local_targets"):
             row = await state.schedule_get(job)
             assert row is not None and row.last_run_at == NOW, job
-        for job in ("health_rollup", "digest"):  # first sight: due at their next time
+        for job in (
+            "health_rollup",
+            "digest",
+            "backup_state",
+        ):  # first sight: due at their next time
             row = await state.schedule_get(job)
             assert row is not None and row.last_run_at is None and row.next_due_at > NOW, job
         assert await state.schedule_get("probe:slow") is None
@@ -467,6 +471,33 @@ async def test_m1_scheduler_jobs_are_registered(tmp_path: Path) -> None:
             "local_cache_db",
             "local_disk",
         }
+
+
+async def test_backup_state_runs_daily_and_as_a_confirmed_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """@spec CACHE-49: the scheduler backs up at 03:30 local time without a job row, and the
+    backup_state job kind runs the same service."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    config = tmp_path / "home" / ".config" / "research-mcp" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_bytes(b"[backup]\nkeep = 7\n")
+    clock = FakeClock(NOW)
+    app, _ = make_app(offline_settings(tmp_path), clock=clock)
+    async with running(app):
+        runtime = app.state.runtime
+        row = await runtime.state.schedule_get("backup_state")
+        local = row.next_due_at.astimezone()
+        assert (local.hour, local.minute) == (3, 30)
+        clock.advance((row.next_due_at - NOW).total_seconds())
+        assert "backup_state" in await runtime.scheduler.tick()
+        folder = tmp_path / "state" / "backups" / local.date().isoformat()
+        assert {p.name for p in folder.iterdir()} == {"state.db", "cache.db", "config.toml"}
+        assert await runtime.jobs.list() == []
+
+        job_id = await runtime.jobs.submit("backup_state", {"confirmed_by": "cli"})
+        job = await runtime.jobs.wait(job_id)
+        assert (job.state, job.result) == ("succeeded", {"date": folder.name})
 
 
 async def test_call_sink_feeds_health_and_the_registry_ports(tmp_path: Path) -> None:

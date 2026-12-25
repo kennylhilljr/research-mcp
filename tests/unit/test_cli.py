@@ -397,8 +397,8 @@ def test_cli_commands_install_the_redacting_log_handlers_first(
 
 async def test_doctor_m1_checks_follow_the_skeleton(tmp_path: Path) -> None:
     """@spec HLTH-40: a full run adds one credential:<NAME> per credential, one
-    probe:<source> per enabled source and local target, terminal_notifier and launchd_jobs
-    after the four skeleton checks; --liveness still runs only the first two."""
+    probe:<source> per enabled source and local target, backup_recent, terminal_notifier
+    and launchd_jobs after the four skeleton checks; --liveness still runs only the first two."""
     settings = offline_settings(tmp_path, contact={"email": "owner@example.net"})
     adapters = [
         (keyed_spec("alpha"), probing_adapter(ProbeResult(ok=True, latency_ms=3, shape_ok=True)))
@@ -414,6 +414,7 @@ async def test_doctor_m1_checks_follow_the_skeleton(tmp_path: Path) -> None:
         "probe:alpha",
         "probe:local_cache_db",
         "probe:local_embeddings",
+        "backup_recent",
         "terminal_notifier",
         "launchd_jobs",
     ]
