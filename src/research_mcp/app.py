@@ -64,6 +64,7 @@ from research_mcp.platform.stores import (
     CacheStore,
     Database,
     Migrator,
+    OutboxDrain,
     SearchRow,
     StateStore,
 )
@@ -94,6 +95,7 @@ if TYPE_CHECKING:
 _log = logging.getLogger(__name__)
 
 FLUSH_S = 1.0
+OUTBOX_DRAIN_S = 5  # LLD-cache-v2 3.5; the scheduler ticks only every 60 s
 LOG_ROTATE_S = 15 * 60
 READY_TICK_MAX = timedelta(minutes=3)
 STDERR_LOG = "daemon.err.log"
@@ -351,6 +353,7 @@ def build_app(
     redactor: Redactor | None = None,
     google_adc: SecretProvider | None = None,
     notifier: NotifierPort | None = None,
+    drain_sleeper: Sleeper | None = None,
 ) -> Starlette:
     """The daemon's Starlette app. The keyword arguments are the test seams.
 
@@ -359,7 +362,9 @@ def build_app(
     ``launchctl`` is the ``LaunchctlPort`` seam (``FakeLaunchctl`` in tests). ``google_adc``
     serves ``gcloud_adc`` references; with a ``secrets`` seam and no ``google_adc`` the
     seam serves them too, so a test never reads the real sign-in. ``notifier`` is the macOS
-    channel (``FakeNotifier`` in tests). No signal handler is installed here.
+    channel (``FakeNotifier`` in tests). ``drain_sleeper`` paces the outbox loop; it is apart
+    from ``sleeper``, the HTTP client's, because a fake that returns at once suits a retry but
+    makes an endless loop spin. No signal handler is installed here.
     """
     runtime = Runtime(settings, redactor or Redactor(), clock or SystemClock())
     reload_lock = anyio.Lock()
@@ -392,6 +397,7 @@ def build_app(
                 adapters=adapters,
                 reload=reload_credentials,
                 notifier=notifier,
+                drain_sleeper=drain_sleeper or _AnyioSleeper(),
             )
             yield
 
@@ -428,6 +434,7 @@ async def _start(
     adapters: Iterable[tuple[SourceSpec, type[SourceAdapter]]] | None,
     reload: Callable[[], Awaitable[list[str]]],
     notifier: NotifierPort | None,
+    drain_sleeper: Sleeper,
 ) -> None:
     """Create every component in order; ``stack`` closes them in reverse."""
     settings, clock = runtime.settings, runtime.clock
@@ -589,6 +596,7 @@ async def _start(
     _add_probes(scheduler, registry, health)
     tasks.start_soon(_flush_every_second, state, health)
     tasks.start_soon(searches.run)
+    tasks.start_soon(_drain_outbox, OutboxDrain(store, state), drain_sleeper)
 
 
 def _add_m1_jobs(
@@ -679,6 +687,15 @@ async def _flush_every_second(state: StateStore, health: HealthService | None = 
         await _flush(state, health)
 
 
+async def _drain_outbox(drain: OutboxDrain, sleeper: Sleeper) -> None:
+    while True:
+        await sleeper.sleep(OUTBOX_DRAIN_S)
+        try:
+            await drain.drain()
+        except Exception:  # noqa: BLE001 - the rows stay in the outbox for the next drain
+            _log.warning("outbox.drain_failed", extra={"operation": "outbox_drain"})
+
+
 async def _healthz(request: Request) -> Response:
     return JSONResponse({"status": "ok", "version": __version__})
 
@@ -714,7 +731,7 @@ async def _stores_ok(runtime: Runtime) -> bool:
         return False
     try:
         await runtime.state.schedule_get("log_rotate")
-        await runtime.cache.outbox_drain(1)
+        await runtime.cache.outbox_page(0, 1)  # answers even if the row is malformed
     except Exception:  # noqa: BLE001 - any failure means not ready
         return False
     return True
