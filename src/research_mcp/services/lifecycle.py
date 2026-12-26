@@ -1,9 +1,16 @@
 """The document lifecycle of LLD-cache-v2 5.5 (CACHE-30).
 
 ``LifecycleService.transition`` is the only code that changes the state of a document; every
-caller goes through it. It changes database rows only: moving and deleting files belongs to
-the trash and archive services. Whether a review batch is open lives in ``state.db`` (3.3),
-so the caller checks that before it sends a review event.
+caller goes through it. It changes database rows only. Whether a review batch is open lives in
+``state.db`` (3.3), so the caller checks that before it sends a review event.
+
+``discard``, ``undo_discard`` and ``trash_purge`` also handle the stored files. ``settle_file``
+puts a file where the committed rows say it belongs and only then changes ``storage_path``. So
+that column, also of a purged or archived document, is the durable record of a file that is not
+settled yet: every ``trash_purge`` run settles what an interrupted or failed call left. A file
+that stays only because another document has the same bytes under another extension needs no
+record: its name is the hash with an extension of the downloader, and the last use of the hash
+removes the copies under all of these names.
 
 A pending archive request is ``archive_upload_state = 'pending'`` with the id of the request in
 ``archive_path``, on a document that is not archived yet. Once the copy is verified, the path of
@@ -16,13 +23,19 @@ logic of the ``collections`` tool, including the pins of rows 14 and 15.
 
 from __future__ import annotations
 
+import hashlib
+import logging
+import os
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import nullcontext
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import Any, NamedTuple, cast
+from pathlib import Path
+from typing import Any, Literal, NamedTuple, cast
 
 import aiosqlite
+import anyio
+import anyio.to_thread
 from pydantic import BaseModel, ConfigDict
 from ulid import ULID
 
@@ -30,7 +43,8 @@ from research_mcp.core.envelope import Untrusted
 from research_mcp.core.errors import ErrorCode, ToolError
 from research_mcp.core.ids import IdentifierError, parse_any
 from research_mcp.core.models import Clock
-from research_mcp.platform.stores import Database, _iso
+from research_mcp.platform.download import EXTENSIONS
+from research_mcp.platform.stores import Database, MaintenanceRunRow, StateStore, _iso
 from research_mcp.services.cache import (
     NO_STATE,
     DocumentRow,
@@ -43,7 +57,11 @@ from research_mcp.services.cache import (
     _execute,
     _reading,
 )
+from research_mcp.services.embeddings import EmbeddingsRepo
+from research_mcp.services.health_eval import HealthEvent
 from research_mcp.settings import CacheSettings
+
+_log = logging.getLogger(__name__)
 
 # Whether a pinning collection holds the work, read on the open transaction.
 PinnedByCollection = Callable[[aiosqlite.Connection, str], Awaitable[bool]]
@@ -51,6 +69,14 @@ PinnedByCollection = Callable[[aiosqlite.Connection, str], Awaitable[bool]]
 # The bounds of the ``collections`` tool arguments (the name bound is that of ``cite``).
 _MAX_NAME = 200
 _MAX_COLLECTION_IDS = 200
+
+NOTICE_LEAD = timedelta(hours=24)
+# How long before its purge an item must have been announced. The jobs run daily, so this only
+# stops a notice that was missed from being sent moments before the purge.
+NOTICE_MIN_AGE = timedelta(hours=12)
+_TITLE_CHARS = 100
+# Every extension of a stored file (``Downloader``).
+_STORED_EXTENSIONS = sorted({*EXTENSIONS.values(), "bin"})
 
 
 class Event(StrEnum):
@@ -93,6 +119,24 @@ class TransitionResult(NamedTuple):
     state: DocumentState | None
     code: ErrorCode | None = None
     request_id: str | None = None  # of an accepted ``ARCHIVE``
+
+
+class TrashPorts(NamedTuple):
+    """What the discard and purge methods need besides ``cache.db``."""
+
+    data_dir: Path
+    store: StateStore  # remembers in ``maintenance_runs`` which discards were announced
+    emit: Callable[[HealthEvent], Awaitable[object]]  # ``NotifyService.emit``
+
+
+class _Discarded(NamedTuple):
+    doc_id: str
+    trash_until: datetime
+    title: str
+
+
+# Who still needs a stored file; ``unknown`` when no document ever had it.
+FileUse = Literal["live", "trash", "unused", "unknown"]
 
 
 class ActionResult(BaseModel):
@@ -275,6 +319,7 @@ class LifecycleService:
         clock: Clock,
         settings: CacheSettings,
         pinned_by: PinnedByCollection | None = None,
+        trash: TrashPorts | None = None,
     ) -> None:
         self.db = db
         self.clock = clock
@@ -284,6 +329,9 @@ class LifecycleService:
         self.works = WorksRepo(db)
         self.documents = DocumentsRepo(db)
         self.outbox = OutboxRepo()
+        self.embeddings = EmbeddingsRepo(db)
+        self._trash_ports = trash
+        self._notice_lock = anyio.Lock()
 
     # @spec CACHE-30
     async def transition(
@@ -322,6 +370,9 @@ class LifecycleService:
         ``new`` is required for ``FETCH``, and ``archive_path`` and ``request_id`` for
         ``ARCHIVE_VERIFIED``.
         Pass ``conn`` to join a transaction of ``Database.write()``.
+
+        ``PURGE`` also needs a recorded decision and an earlier notice (``_may_purge``), and
+        deletes the text of the document in the same transaction.
         """
         decided_by, channel = _actor(event, decided_by, channel)
         _require(doc_id, event, batch_id, archive_path, request_id, new)
@@ -343,6 +394,10 @@ class LifecycleService:
             )
             if changes is None:
                 return _refused(document.state)
+            if event is Event.PURGE:
+                if not await self._may_purge(document, now):
+                    return _refused(document.state)
+                await self._delete_text(writer, doc_id)
             if event is Event.ARCHIVE_VERIFIED:
                 changes |= {"archive_path": archive_path, "archive_fallback": archive_fallback}
                 # Nothing else writes these while the request is pending.
@@ -570,6 +625,232 @@ class LifecycleService:
             )
         return results
 
+    @property
+    def _ports(self) -> TrashPorts:
+        if self._trash_ports is None:
+            raise RuntimeError("LifecycleService was made without its trash ports")
+        return self._trash_ports
+
+    # @spec CACHE-36
+    async def discard(
+        self, doc_ids: list[str], *, decided_by: str, channel: str, batch_id: str | None = None
+    ) -> list[ActionResult]:
+        """Rows 5 and 6: record each decision, then move the file to the trash. The chunks and
+        vectors stay until the purge. ``batch_id`` makes it a review decision."""
+        _ = self._ports  # before any row changes
+        results = []
+        for doc_id in doc_ids:
+            done = await self.transition(
+                doc_id, Event.DISCARD, decided_by=decided_by, channel=channel, batch_id=batch_id
+            )
+            if done.ok:
+                # The decision stands when a file cannot be moved; the daily run tries again.
+                for name in _stored_names(await self.documents.files(doc_id)):
+                    await self.settle_file(name)
+            results.append(ActionResult(id=doc_id, ok=done.ok, state=done.state, code=done.code))
+        return results
+
+    # @spec CACHE-36
+    async def undo_discard(
+        self, doc_ids: list[str], *, decided_by: str, channel: str
+    ) -> list[ActionResult]:
+        """Row 11: until ``trash_until``, make each document ``cached`` for a new retention
+        period and bring its file back.
+
+        A document whose file did not come back stays discarded, so the undo can be repeated:
+        ``not_found`` when no copy of the file exists or none is recorded, ``internal`` when
+        it cannot be moved."""
+        _ = self._ports
+        results = []
+        for doc_id in doc_ids:
+            code: ErrorCode | None = None
+            try:
+                # Nothing is deleted for good here, so the file moves before the commit.
+                async with self.db.write() as conn:
+                    done = await self.transition(
+                        doc_id, Event.RESTORE, decided_by=decided_by, channel=channel, conn=conn
+                    )
+                    if done.ok:
+                        files = await self.documents.files(doc_id, conn=conn)
+                        if not files or any(f.storage_path is None for f in files):
+                            raise FileNotFoundError(doc_id)
+                        for name in _stored_names(files):
+                            if not await self._settle(conn, name):
+                                raise FileNotFoundError(name)
+            except FileNotFoundError:
+                code = ErrorCode.NOT_FOUND
+            except OSError as exc:
+                _log.warning("cache.file_not_restored", extra={"error": type(exc).__name__})
+                code = ErrorCode.INTERNAL
+            if code is not None:
+                results.append(ActionResult(id=doc_id, ok=False, state="discarded", code=code))
+                continue
+            results.append(ActionResult(id=doc_id, ok=done.ok, state=done.state, code=done.code))
+        return results
+
+    # @spec CACHE-36
+    async def settle_file(self, name: str) -> bool:
+        """The file deletion rule (CACHE-INV-2) for the stored file ``<sha256>.<ext>``. Call it
+        after the commit that changed a document; the archive does so too.
+
+        While a live document uses the hash, the file is in ``files/``. Else, while a discard
+        of it waits for its purge, it is in ``trash/``. Only a file that neither uses is
+        removed. Returns whether that is so now: ``False`` when a file that is needed has no
+        copy, or when it could not be moved or removed, which is logged.
+        """
+        try:
+            async with self.db.write() as conn:
+                return await self._settle(conn, name)
+        except OSError as exc:
+            _log.warning("cache.file_not_settled", extra={"error": type(exc).__name__})
+            return False
+
+    async def _settle(self, conn: aiosqlite.Connection, name: str) -> bool:
+        """``settle_file`` on the open transaction; raises ``OSError``. The write lock keeps
+        a document from starting to use the file meanwhile.
+
+        Whether the file is needed depends on its hash alone. The rows change only where they
+        record this very name: the same bytes may be stored under another extension too, and
+        that path stays the record of a file that is not settled yet. Once the hash is unused,
+        its copies that no row records any more go too, under every name the downloader gives.
+        The path of this last document is cleared only after they are gone."""
+        home, trashed = (
+            self._ports.data_dir / folder / name[:2] / name for folder in ("files", "trash")
+        )
+        sha256 = name.partition(".")[0]
+        use = await _file_use(conn, sha256)
+        if use == "unknown":
+            return True
+        settled = True
+        if use == "unused":
+            rows = await _all(
+                conn,
+                "SELECT storage_path FROM files WHERE sha256 = ? AND storage_path IS NOT NULL",
+                (sha256,),
+            )
+            recorded = {_stored_name(sha256, path) for (path,) in rows} | {name}
+            names = {f"{sha256}.{extension}" for extension in _STORED_EXTENSIONS} - recorded
+            copies = [path.with_name(n) for path in (home, trashed) for n in sorted(names)]
+            await anyio.to_thread.run_sync(_remove, home, trashed)
+            await anyio.to_thread.run_sync(_remove_copies, sha256, copies)
+        else:
+            keep, other = (home, trashed) if use == "live" else (trashed, home)
+            settled = await anyio.to_thread.run_sync(_keep_one, keep, other)
+            if settled:
+                await _execute(
+                    conn,
+                    "UPDATE files SET storage_path = ? "
+                    "WHERE sha256 = ? AND substr(storage_path, -length(?)) = ?",
+                    (str(keep), sha256, name, name),
+                )
+        # A document that no longer needs the file is done with it.
+        await _execute(
+            conn,
+            "UPDATE files SET storage_path = NULL "
+            "WHERE sha256 = ? AND substr(storage_path, -length(?)) = ? AND doc_id IN "
+            "(SELECT doc_id FROM documents WHERE state = 'archived' OR purged_at IS NOT NULL)",
+            (sha256, name, name),
+        )
+        return settled
+
+    # @spec CACHE-36
+    async def trash_purge_notice(self, now: datetime) -> int:
+        """Announce, in one notification, every discard not announced yet whose trash period
+        ends within 24 hours or is over; return how many. When the emitter raises, nothing is
+        recorded and the next run tries again."""
+        ports = self._ports
+        async with self._notice_lock:
+            items = [
+                item
+                for item in await self._discarded(now + NOTICE_LEAD)
+                if await self._announced_at(item.doc_id, item.trash_until) is None
+            ]
+            if items:
+                await ports.emit(_purge_notice(items, now))
+            for item in items:
+                await ports.store.maintenance_run_put(
+                    MaintenanceRunRow(
+                        ts=now,
+                        check_name=_notice_check(item.doc_id),
+                        ok=True,
+                        detail=_iso(item.trash_until),
+                    )
+                )
+        return len(items)
+
+    # @spec CACHE-36
+    async def trash_purge(self, now: datetime) -> int:
+        """Row 16: purge the discards whose trash period is over and that an earlier run
+        announced; return how many. Those that no run announced are announced now, and a later
+        run purges them."""
+        purged = 0
+        _ = self._ports
+        for item in await self._discarded(now):
+            purged += (await self.transition(item.doc_id, Event.PURGE)).ok
+        for name in await self._unsettled():
+            await self.settle_file(name)
+        await self.trash_purge_notice(now)
+        return purged
+
+    async def _may_purge(self, document: DocumentRow, now: datetime) -> bool:
+        """Whether a person or agent decided this discard (CACHE-INV-1) and an earlier run
+        announced it. Without its trash ports the service cannot tell, so it refuses."""
+        until = document.trash_until
+        if self._trash_ports is None or until is None:
+            return False
+        if (document.decided_by, document.decided_channel) not in _PEOPLE:
+            return False
+        announced = await self._announced_at(document.doc_id, until)
+        return announced is not None and now - announced >= NOTICE_MIN_AGE
+
+    async def _delete_text(self, conn: aiosqlite.Connection, doc_id: str) -> None:
+        """The extractions, chunks and unused vectors of a purged document."""
+        await _execute(conn, "DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
+        await _execute(
+            conn,
+            "DELETE FROM extractions WHERE file_id IN (SELECT file_id FROM files WHERE doc_id = ?)",
+            (doc_id,),
+        )
+        await self.embeddings.remove_orphans(conn)
+
+    async def _unsettled(self) -> list[str]:
+        """The files that may not be where they belong: those of a discard, purged or not, those
+        an archived document still records, and those recorded in the trash."""
+        trash = f"{self._ports.data_dir / 'trash'}{os.sep}"
+        async with self.db.read() as conn:
+            found = await _all(
+                conn,
+                "SELECT DISTINCT f.sha256, f.storage_path FROM files f "
+                "JOIN documents d ON d.doc_id = f.doc_id WHERE f.storage_path IS NOT NULL "
+                "AND (d.state IN ('discarded', 'archived') "
+                "OR substr(f.storage_path, 1, length(?1)) = ?1)",
+                (trash,),
+            )
+        return sorted({_stored_name(sha256, path) for sha256, path in found})
+
+    async def _discarded(self, until: datetime) -> list[_Discarded]:
+        """The discards decided by a person or agent, not purged, whose trash period ends by
+        ``until`` (CACHE-INV-1)."""
+        async with self.db.read() as conn:
+            found = await _all(
+                conn,
+                "SELECT d.doc_id, d.trash_until, coalesce(w.title, '') FROM documents d "
+                "LEFT JOIN works w ON w.work_id = d.work_id "
+                "WHERE d.state = 'discarded' AND d.purged_at IS NULL AND d.trash_until <= ? "
+                "AND (d.decided_by, d.decided_channel) IN (VALUES ('owner', 'ui'), "
+                "('agent', 'mcp')) ORDER BY d.trash_until, d.doc_id",
+                (_iso(until),),
+            )
+        return [
+            _Discarded(doc_id, datetime.fromisoformat(trash_until), title)
+            for doc_id, trash_until, title in found
+        ]
+
+    async def _announced_at(self, doc_id: str, trash_until: datetime) -> datetime | None:
+        """When this discard was announced; one before an undo has another ``trash_until``."""
+        row = await self._ports.store.maintenance_run_latest(_notice_check(doc_id))
+        return row.ts if row is not None and row.detail == _iso(trash_until) else None
+
     # @spec CACHE-45
     async def collections(
         self,
@@ -661,6 +942,92 @@ class LifecycleService:
         for work_id in work_ids:
             found[work_id] = [_summary(row) for row in await self.documents.list_by_work(work_id)]
         return found
+
+
+async def _file_use(conn: aiosqlite.Connection, sha256: str) -> FileUse:
+    """Who needs the file. A discard needs it until its own purge, which can be later than
+    ``trash_until`` when its notice was missed."""
+    marks = ", ".join("?" for _ in _ACTIVE)
+    ((rows, live, waiting),) = await _all(
+        conn,
+        f"SELECT count(*), max(d.state IN ({marks})), "  # noqa: S608 (parameter marks)
+        "max(d.state = 'discarded' AND d.purged_at IS NULL) "
+        "FROM files f JOIN documents d ON d.doc_id = f.doc_id WHERE f.sha256 = ?",
+        (*_ACTIVE, sha256),
+    )
+    if not rows:
+        return "unknown"
+    return "live" if live else "trash" if waiting else "unused"
+
+
+def _stored_names(files: Sequence[FileRow]) -> set[str]:
+    return {_stored_name(f.sha256, f.storage_path) for f in files if f.storage_path}
+
+
+def _stored_name(sha256: str, storage_path: str) -> str:
+    return f"{sha256}{Path(storage_path).suffix}"
+
+
+def _notice_check(doc_id: str) -> str:
+    """The ``maintenance_runs.check_name`` of an announced discard."""
+    return f"trash_purge_notice:{doc_id}"
+
+
+def _purge_notice(items: Sequence[_Discarded], now: datetime) -> HealthEvent:
+    lines = []
+    for item in items:
+        # One line per item, whatever the title holds.
+        title = " ".join(item.title.split())[:_TITLE_CHARS] or item.doc_id
+        until = item.trash_until.astimezone(UTC)
+        undo = f"undo until {until:%Y-%m-%d %H:%M} UTC" if until > now else "undo period over"
+        lines.append(f"{title} ({undo})")
+    # The key names the discards, so a repeat after a crash is not sent twice and a second
+    # notice on the same day for other items is not swallowed.
+    ids = "\n".join(f"{item.doc_id} {_iso(item.trash_until)}" for item in items)
+    digest = hashlib.sha256(ids.encode("utf-8")).hexdigest()[:32]
+    noun = "item" if len(items) == 1 else "items"
+    return HealthEvent(
+        "cache_trash_purge_notice",
+        f"{len(items)} discarded {noun} will be deleted soon",
+        "warning",
+        "/ui/archive",
+        f"purge-notice:{digest}",
+        body="\n".join(lines),
+        urgent=True,  # the owner can only catch a wrong discard in time (LLD-cache-v2 2.5)
+    )
+
+
+# These run in a worker thread.
+
+
+def _remove(*paths: Path) -> None:
+    for path in paths:
+        path.unlink(missing_ok=True)
+
+
+def _remove_copies(sha256: str, paths: Sequence[Path]) -> None:
+    """Remove those of ``paths`` that hold the bytes of the hash. Only a missing file is passed
+    over: any other error is raised, so the caller tries again later."""
+    for path in paths:
+        try:
+            with path.open("rb") as file:
+                same = hashlib.file_digest(file, "sha256").hexdigest() == sha256
+        except FileNotFoundError:
+            continue
+        if same:
+            _remove(path)
+
+
+def _keep_one(keep: Path, other: Path) -> bool:
+    """Leave the file only at ``keep``; whether it is there. Both have the same bytes."""
+    if keep.exists():
+        other.unlink(missing_ok=True)
+    elif other.exists():
+        keep.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(other, keep)
+    else:
+        return False
+    return True
 
 
 def _invalid(message: str) -> ToolError:
