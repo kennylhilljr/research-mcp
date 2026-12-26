@@ -61,6 +61,8 @@ class Review:
         self.emit_error: Exception | None = None
         self.recheck_error: Exception | None = None
         self.rechecks = 0
+        self.recheck_takes = timedelta()
+        self.emits = 0
         self.service = self.start()
 
     def start(self, **ports: Any) -> LifecycleService:
@@ -75,11 +77,13 @@ class Review:
     async def _emit(self, event: HealthEvent) -> object:
         if self.emit_error is not None:
             raise self.emit_error
+        self.emits += 1
         return await self.notify.emit(event)
 
     async def _recheck(self) -> None:
         """As ``IntegrityService.recheck_cache``: the work of ``a`` turns out retracted."""
         self.rechecks += 1
+        self.advance(self.recheck_takes)
         if self.recheck_error is not None:
             raise self.recheck_error
         await self.sql("UPDATE works SET integrity_status = 'retracted' WHERE work_id = 'work-a'")
@@ -272,6 +276,53 @@ async def test_the_next_run_records_a_batch_that_was_interrupted(review: Review)
     assert len(review.webhook.posts) == 1
     assert await review.run() is None
     assert len(review.webhook.posts) == 1
+
+
+async def test_the_window_starts_at_the_notice_not_at_the_start_of_the_run(
+    review: Review,
+) -> None:
+    """@spec CACHE-31: a slow recheck does not shorten the time to answer."""
+    await review.store("a")
+    review.recheck_takes = timedelta(minutes=30)
+
+    batch_id = await review.run()
+
+    assert batch_id is not None
+    sent = NOW + timedelta(minutes=30)
+    batch = await review.state.review_batch_get(batch_id)
+    assert batch is not None
+    assert (batch.notified_at, batch.closes_at) == (sent, sent + DAY)
+    review.advance(DAY - timedelta(seconds=1))
+    assert await review.service.close_due_batches(review.clock.now()) == 0
+
+
+@pytest.mark.parametrize(("restart_after", "state"), [(DAY / 2, "expiring"), (DAY, "kept")])
+async def test_a_sent_notice_keeps_its_deadline_when_the_batch_row_failed(
+    review: Review, monkeypatch: pytest.MonkeyPatch, restart_after: timedelta, state: str
+) -> None:
+    """@spec CACHE-31: recovery reuses the stored notice and does not send it again."""
+    await review.store("a")
+
+    async def fail(row: object) -> None:
+        raise OSError("crash")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(review.state, "review_batch_insert", fail)
+        with pytest.raises(OSError, match="crash"):
+            await review.run()
+    batch_id = (await review.document("a")).review_batch_id
+    assert batch_id is not None
+    assert len(review.webhook.posts) == 1
+
+    review.advance(restart_after)
+    review.service = review.start()
+    await review.run()
+
+    batch = await review.state.review_batch_get(batch_id)
+    assert batch is not None
+    assert (batch.notified_at, batch.closes_at) == (NOW, NOW + DAY)
+    assert (await review.document("a")).state == state
+    assert (review.emits, len(review.notifier.runs), len(review.webhook.posts)) == (1, 1, 1)
 
 
 async def test_a_failed_recheck_does_not_stop_the_review(review: Review) -> None:

@@ -910,13 +910,14 @@ class LifecycleService:
 
     # @spec CACHE-31
     async def run_review(self, now: datetime) -> str | None:
-        """Close the due batches, finish an interrupted run, then put every document due for a
-        review into one new batch and announce it. Return the id of the last batch announced,
-        or ``None`` when nothing was due."""
+        """Finish an interrupted run, close the due batches, then put every document due for a
+        review into one new batch and announce it. Return the id of the last batch recorded,
+        or ``None`` when there was none."""
         ports = self._reviews
         async with self._review_lock:
+            # First, so that a recovered batch whose window is over closes in this run.
+            announced = await self._finish_interrupted()
             await self._close_due(now)
-            announced = await self._finish_interrupted(now)
             due = await self._due_for_review(now)
             if not due:
                 return announced
@@ -931,7 +932,7 @@ class LifecycleService:
                     count += done.ok
             if not count:
                 return announced
-            await self._announce(batch_id, count, now)
+            await self._announce(batch_id, count)
             return batch_id
 
     # @spec CACHE-33
@@ -955,8 +956,9 @@ class LifecycleService:
             await store.review_batch_set_closed(batch.batch_id, now)
         return len(batches)
 
-    async def _finish_interrupted(self, now: datetime) -> str | None:
-        """Announce and record each batch that has ``expiring`` items but no row."""
+    async def _finish_interrupted(self) -> str | None:
+        """Record each batch that has ``expiring`` items but no row, announcing it if that
+        did not happen yet."""
         async with self.db.read() as conn:
             found = await _all(
                 conn,
@@ -966,7 +968,7 @@ class LifecycleService:
         last = None
         for batch_id, count in found:
             if await self._reviews.store.review_batch_get(batch_id) is None:
-                await self._announce(batch_id, count, now)
+                await self._announce(batch_id, count)
                 last = batch_id
         return last
 
@@ -1003,28 +1005,34 @@ class LifecycleService:
         except Exception as exc:  # noqa: BLE001 (the review goes on with the stored status)
             _log.warning("cache.review_recheck_failed", extra={"error": type(exc).__name__})
 
-    async def _announce(self, batch_id: str, count: int, now: datetime) -> None:
-        """Send the one notice of a batch, then record it. When either fails the batch has no
-        row, so the next run does both again; the notice is sent only once per batch."""
+    async def _announce(self, batch_id: str, count: int) -> None:
+        """Send the one notice of a batch, then record the batch with a window that starts at
+        that notice. A batch whose notice is already stored is not announced again."""
         ports = self._reviews
         noun = "item is" if count == 1 else "items are"
         hours = self.settings.batch_open_hours
-        await ports.emit(
-            HealthEvent(
-                "review_batch_ready",
-                f"{count} cached {noun} due for review",
-                "info",
-                f"/ui/review/{batch_id}",
-                f"review_batch_ready:{batch_id}",
-                body=f"Answer within {hours} hours. Unanswered items are kept.",
+        key = f"review_batch_ready:{batch_id}"
+        sent = await ports.store.notification_by_dedupe_key(key)
+        if sent is None:
+            await ports.emit(
+                HealthEvent(
+                    "review_batch_ready",
+                    f"{count} cached {noun} due for review",
+                    "info",
+                    f"/ui/review/{batch_id}",
+                    key,
+                    body=f"Answer within {hours} hours. Unanswered items are kept.",
+                )
             )
-        )
+            sent = await ports.store.notification_by_dedupe_key(key)
+        # An emitter that stores nothing leaves only the clock.
+        notified = self.clock.now() if sent is None else sent.ts
         await ports.store.review_batch_insert(
             ReviewBatchRow(
                 batch_id=batch_id,
-                created_at=now,
-                notified_at=now,
-                closes_at=now + timedelta(hours=hours),
+                created_at=notified,
+                notified_at=notified,
+                closes_at=notified + timedelta(hours=hours),
                 item_count=count,
             )
         )
