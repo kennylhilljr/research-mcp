@@ -586,10 +586,11 @@ async def test_one_hash_under_two_names_is_settled_name_by_name(
 @pytest.mark.parametrize("other", ["discarded", "live"])
 @pytest.mark.parametrize("first", ["purged", "archived"])
 async def test_a_file_kept_for_another_name_is_removed_with_the_last_use(
-    cache: Cache, first: str, other: str
+    cache: Cache, monkeypatch: pytest.MonkeyPatch, first: str, other: str
 ) -> None:
     """@spec CACHE-36: <hash>.pdf of a finished document stays while the document of <hash>.bin
-    needs the bytes. Its path stays recorded, so it is removed later, also after a restart."""
+    needs the bytes. The finished document records no path any more, and the last purge of the
+    hash still removes the file, also after a restart and a removal that failed."""
     await cache.store("a")
     await cache.store("b")
     home, trashed = cache.home.with_suffix(".bin"), cache.trashed.with_suffix(".bin")
@@ -612,18 +613,31 @@ async def test_a_file_kept_for_another_name_is_removed_with_the_last_use(
     await cache.daily()
     cache.advance(DAY)
     assert await cache.daily() == (1 if first == "purged" else 0)
-    kept = cache.trashed if other == "discarded" else cache.home
+    # It stays where it was when "a" was done with it: in files/ while "b" was live.
+    kept = cache.trashed if (first, other) == ("purged", "discarded") else cache.home
     assert kept.read_bytes() == BYTES
-    assert await cache.path("a") == str(kept)
+    assert await cache.path("a") is None
+    if first == "purged":
+        assert (await cache.document("a")).purged_at == cache.clock.now()
 
     cache.service = cache.start()
     if other == "live":
         await cache.discard("b")
         cache.advance(5 * DAY)
-    for _ in range(3):
-        await cache.daily()
-        cache.advance(DAY)
+
+    def refuse(*paths: Path) -> None:
+        raise PermissionError("no")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle_module, "_remove", refuse)
+        for _ in range(3):
+            await cache.daily()
+            cache.advance(DAY)
     assert (await cache.document("b")).purged_at is not None
+    assert kept.exists()
+
+    cache.service = cache.start()
+    await cache.daily()
     assert not any(path.exists() for path in (cache.home, cache.trashed, home, trashed))
     assert (await cache.path("a"), await cache.path("b")) == (None, None)
 

@@ -7,7 +7,9 @@ caller goes through it. It changes database rows only. Whether a review batch is
 ``discard``, ``undo_discard`` and ``trash_purge`` also handle the stored files. ``settle_file``
 puts a file where the committed rows say it belongs and only then changes ``storage_path``. So
 that column, also of a purged or archived document, is the durable record of a file that is not
-settled yet: every ``trash_purge`` run settles what an interrupted or failed call left.
+settled yet: every ``trash_purge`` run settles what an interrupted or failed call left. A file
+that stays only because another document has the same bytes under another extension needs no
+record: its name holds the hash, and the last use of the hash removes every file of that name.
 
 A pending archive request is ``archive_upload_state = 'pending'`` with the id of the request in
 ``archive_path``, on a document that is not archived yet. Once the copy is verified, the path of
@@ -705,9 +707,9 @@ class LifecycleService:
 
         Whether the file is needed depends on its hash alone. The rows change only where they
         record this very name: the same bytes may be stored under another extension too, and
-        that path stays the record of a file that is not settled yet. For the same reason a
-        purged or archived document keeps its path while the file stays for another document
-        that records it under another name: no other row would lead to this file later."""
+        that path stays the record of a file that is not settled yet. Once the hash is unused,
+        its files that no row records any more go too. Their names are read from the disk, and
+        the path of this last document is cleared only after they are gone."""
         home, trashed = (
             self._ports.data_dir / folder / name[:2] / name for folder in ("files", "trash")
         )
@@ -717,7 +719,14 @@ class LifecycleService:
             return True
         settled = True
         if use == "unused":
-            await anyio.to_thread.run_sync(_remove, home, trashed)
+            rows = await _all(
+                conn,
+                "SELECT storage_path FROM files WHERE sha256 = ? AND storage_path IS NOT NULL",
+                (sha256,),
+            )
+            recorded = {_stored_name(sha256, path) for (path,) in rows} - {name}
+            folders = (home.parent, trashed.parent)
+            await anyio.to_thread.run_sync(_remove_unrecorded, sha256, folders, recorded)
         else:
             keep, other = (home, trashed) if use == "live" else (trashed, home)
             settled = await anyio.to_thread.run_sync(_keep_one, keep, other)
@@ -728,16 +737,13 @@ class LifecycleService:
                     "WHERE sha256 = ? AND substr(storage_path, -length(?)) = ?",
                     (str(keep), sha256, name, name),
                 )
-        # A document that no longer needs the file is done with it, once the file is gone or a
-        # document that does need it records this name.
-        gone = use == "unused" or not settled
-        done = "(SELECT doc_id FROM documents WHERE state = 'archived' OR purged_at IS NOT NULL)"
-        named = "sha256 = ?1 AND substr(storage_path, -length(?2)) = ?2"
+        # A document that no longer needs the file is done with it.
         await _execute(
             conn,
-            f"UPDATE files SET storage_path = NULL WHERE {named} AND doc_id IN {done} "  # noqa: S608 (constants)
-            f"AND (?3 OR EXISTS (SELECT 1 FROM files WHERE {named} AND doc_id NOT IN {done}))",
-            (sha256, name, gone),
+            "UPDATE files SET storage_path = NULL "
+            "WHERE sha256 = ? AND substr(storage_path, -length(?)) = ? AND doc_id IN "
+            "(SELECT doc_id FROM documents WHERE state = 'archived' OR purged_at IS NOT NULL)",
+            (sha256, name, name),
         )
         return settled
 
@@ -991,6 +997,12 @@ def _purge_notice(items: Sequence[_Discarded], now: datetime) -> HealthEvent:
 def _remove(*paths: Path) -> None:
     for path in paths:
         path.unlink(missing_ok=True)
+
+
+def _remove_unrecorded(sha256: str, folders: Sequence[Path], recorded: set[str]) -> None:
+    """Remove every stored file of the hash except the names in ``recorded``."""
+    found = [path for folder in folders for path in folder.glob(f"{sha256}.*")]
+    _remove(*(path for path in found if path.name not in recorded))
 
 
 def _keep_one(keep: Path, other: Path) -> bool:
