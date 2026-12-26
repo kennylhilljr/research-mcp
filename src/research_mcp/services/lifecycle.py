@@ -6,8 +6,8 @@ caller goes through it. It changes database rows only. Whether a review batch is
 
 ``discard``, ``undo_discard`` and ``trash_purge`` also handle the stored files. ``settle_file``
 puts a file where the committed rows say it belongs and only then changes ``storage_path``. So
-that column, also of a purged document, is the durable record of a file that is not settled
-yet: every ``trash_purge`` run settles what an interrupted or failed call left.
+that column, also of a purged or archived document, is the durable record of a file that is not
+settled yet: every ``trash_purge`` run settles what an interrupted or failed call left.
 
 A pending archive request is ``archive_upload_state = 'pending'`` with the id of the request in
 ``archive_path``, on a document that is not archived yet. Once the copy is verified, the path of
@@ -705,7 +705,9 @@ class LifecycleService:
 
         Whether the file is needed depends on its hash alone. The rows change only where they
         record this very name: the same bytes may be stored under another extension too, and
-        that path stays the record of a file that is not settled yet."""
+        that path stays the record of a file that is not settled yet. For the same reason a
+        purged or archived document keeps its path while the file stays for another document
+        that records it under another name: no other row would lead to this file later."""
         home, trashed = (
             self._ports.data_dir / folder / name[:2] / name for folder in ("files", "trash")
         )
@@ -726,13 +728,16 @@ class LifecycleService:
                     "WHERE sha256 = ? AND substr(storage_path, -length(?)) = ?",
                     (str(keep), sha256, name, name),
                 )
-        # A document that no longer needs the file is done with it.
+        # A document that no longer needs the file is done with it, once the file is gone or a
+        # document that does need it records this name.
+        gone = use == "unused" or not settled
+        done = "(SELECT doc_id FROM documents WHERE state = 'archived' OR purged_at IS NOT NULL)"
+        named = "sha256 = ?1 AND substr(storage_path, -length(?2)) = ?2"
         await _execute(
             conn,
-            "UPDATE files SET storage_path = NULL "
-            "WHERE sha256 = ? AND substr(storage_path, -length(?)) = ? AND doc_id IN "
-            "(SELECT doc_id FROM documents WHERE state = 'archived' OR purged_at IS NOT NULL)",
-            (sha256, name, name),
+            f"UPDATE files SET storage_path = NULL WHERE {named} AND doc_id IN {done} "  # noqa: S608 (constants)
+            f"AND (?3 OR EXISTS (SELECT 1 FROM files WHERE {named} AND doc_id NOT IN {done}))",
+            (sha256, name, gone),
         )
         return settled
 
@@ -797,15 +802,16 @@ class LifecycleService:
         await self.embeddings.remove_orphans(conn)
 
     async def _unsettled(self) -> list[str]:
-        """The files that may not be where they belong: those of a discard, purged or not, and
-        those recorded in the trash."""
+        """The files that may not be where they belong: those of a discard, purged or not, those
+        an archived document still records, and those recorded in the trash."""
         trash = f"{self._ports.data_dir / 'trash'}{os.sep}"
         async with self.db.read() as conn:
             found = await _all(
                 conn,
                 "SELECT DISTINCT f.sha256, f.storage_path FROM files f "
                 "JOIN documents d ON d.doc_id = f.doc_id WHERE f.storage_path IS NOT NULL "
-                "AND (d.state = 'discarded' OR substr(f.storage_path, 1, length(?1)) = ?1)",
+                "AND (d.state IN ('discarded', 'archived') "
+                "OR substr(f.storage_path, 1, length(?1)) = ?1)",
                 (trash,),
             )
         return sorted({_stored_name(sha256, path) for sha256, path in found})

@@ -583,6 +583,51 @@ async def test_one_hash_under_two_names_is_settled_name_by_name(
     assert await cache.path("a") is None
 
 
+@pytest.mark.parametrize("other", ["discarded", "live"])
+@pytest.mark.parametrize("first", ["purged", "archived"])
+async def test_a_file_kept_for_another_name_is_removed_with_the_last_use(
+    cache: Cache, first: str, other: str
+) -> None:
+    """@spec CACHE-36: <hash>.pdf of a finished document stays while the document of <hash>.bin
+    needs the bytes. Its path stays recorded, so it is removed later, also after a restart."""
+    await cache.store("a")
+    await cache.store("b")
+    home, trashed = cache.home.with_suffix(".bin"), cache.trashed.with_suffix(".bin")
+    home.write_bytes(BYTES)
+    async with cache.db.write() as conn:
+        await conn.execute("UPDATE files SET storage_path = ? WHERE doc_id = 'b'", (str(home),))
+    if first == "purged":
+        await cache.discard("a")
+        cache.advance(2 * DAY)
+    else:
+        asked = await cache.service.transition("a", Event.ARCHIVE, **OWNER)
+        verified = await cache.service.transition(
+            "a", Event.ARCHIVE_VERIFIED, archive_path="/archive/a", request_id=asked.request_id
+        )
+        assert verified.ok
+        assert await cache.service.settle_file(cache.home.name)
+    if other == "discarded":
+        await cache.discard("b")
+    cache.advance(4 * DAY)
+    await cache.daily()
+    cache.advance(DAY)
+    assert await cache.daily() == (1 if first == "purged" else 0)
+    kept = cache.trashed if other == "discarded" else cache.home
+    assert kept.read_bytes() == BYTES
+    assert await cache.path("a") == str(kept)
+
+    cache.service = cache.start()
+    if other == "live":
+        await cache.discard("b")
+        cache.advance(5 * DAY)
+    for _ in range(3):
+        await cache.daily()
+        cache.advance(DAY)
+    assert (await cache.document("b")).purged_at is not None
+    assert not any(path.exists() for path in (cache.home, cache.trashed, home, trashed))
+    assert (await cache.path("a"), await cache.path("b")) == (None, None)
+
+
 async def test_purge_leaves_unknown_files_in_the_trash(cache: Cache) -> None:
     """@spec CACHE-36: a file that no document ever had was never decided on."""
     unknown = cache.trashed.with_name(f"{'0' * 64}.pdf")
