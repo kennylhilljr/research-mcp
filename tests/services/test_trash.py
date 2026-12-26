@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -19,6 +19,7 @@ from research_mcp.platform.stores import (
     Migrator,
     StateStore,
 )
+from research_mcp.services import lifecycle as lifecycle_module
 from research_mcp.services.cache import (
     ChunksRepo,
     DocumentRow,
@@ -28,7 +29,7 @@ from research_mcp.services.cache import (
 )
 from research_mcp.services.embeddings import EmbeddingsRepo
 from research_mcp.services.health_eval import HealthEvent
-from research_mcp.services.lifecycle import LifecycleService, TrashPorts
+from research_mcp.services.lifecycle import Event, LifecycleService, TrashPorts
 from research_mcp.services.notify import NotifyService
 from research_mcp.settings import CacheSettings
 from research_mcp.testing.clock import FakeClock
@@ -331,57 +332,165 @@ async def test_agent_discards_only_in_a_review(cache: Cache) -> None:
     assert (done.ok, cache.home.exists(), cache.trashed.exists()) == (True, False, True)
 
 
-@pytest.mark.parametrize("moved", [True, False], ids=["in-trash", "discard-crashed-too"])
-async def test_crash_between_commit_and_file_removal(
-    cache: Cache, monkeypatch: pytest.MonkeyPatch, moved: bool
-) -> None:
-    """@spec CACHE-36: the rows are complete after a crash, and a later run removes the file."""
+async def _crash(*args: object) -> None:
+    raise RuntimeError("crash")
 
-    async def crash(name: str) -> None:
+
+@pytest.fixture
+def crash_after_rename(monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
+    """Stops the next file move after it changed the disk and before its rows commit."""
+    real = lifecycle_module._keep_one
+
+    def stop(keep: Path, other: Path) -> bool:
+        monkeypatch.setattr(lifecycle_module, "_keep_one", real)
+        real(keep, other)
         raise RuntimeError("crash")
 
+    return lambda: monkeypatch.setattr(lifecycle_module, "_keep_one", stop)
+
+
+@pytest.mark.parametrize("crashes", [("discard",), ("purge",), ("discard", "purge")])
+async def test_crash_between_commit_and_file_removal(
+    cache: Cache, monkeypatch: pytest.MonkeyPatch, crashes: tuple[str, ...]
+) -> None:
+    """@spec CACHE-36: the decision and the purge stand after a crash, and a later run removes
+    the file, also one that never reached the trash."""
     await cache.store("a")
-    if not moved:
-        monkeypatch.setattr(cache.service, "settle_file", crash)
-        with pytest.raises(RuntimeError, match="crash"):
-            await cache.discard("a")
+    if "discard" in crashes:
+        with monkeypatch.context() as patch:
+            patch.setattr(cache.service, "settle_file", _crash)
+            with pytest.raises(RuntimeError, match="crash"):
+                await cache.discard("a")
         assert (await cache.document("a")).state == "discarded"
-        cache.service = cache.start()
+        assert cache.home.exists()
     else:
         await cache.discard("a")
     cache.advance(6 * DAY)
-    await cache.daily()
+    if crashes == ("discard", "purge"):
+        await cache.service.trash_purge_notice(cache.clock.now())  # the file stays in files/
+    else:
+        await cache.daily()
     cache.advance(DAY)
-    if moved:
-        monkeypatch.setattr(cache.service, "settle_file", crash)
-        with pytest.raises(RuntimeError, match="crash"):
-            await cache.daily()
+    if "purge" in crashes:
+        with monkeypatch.context() as patch:
+            patch.setattr(cache.service, "settle_file", _crash)
+            with pytest.raises(RuntimeError, match="crash"):
+                await cache.daily()
         assert (await cache.document("a")).purged_at == cache.clock.now()
-        assert (await cache.path("a"), await cache.count("chunks")) == (None, 0)
-        assert cache.trashed.exists()
+        assert await cache.count("chunks") == 0
+        assert cache.home.exists() == ("discard" in crashes)
+        assert cache.trashed.exists() != cache.home.exists()
         cache.service = cache.start()
 
-    assert await cache.daily() == (0 if moved else 1)
+    assert await cache.daily() == (0 if "purge" in crashes else 1)
     assert not cache.trashed.exists()
     assert not cache.home.exists()
+    assert await cache.path("a") is None
 
 
-async def test_crash_in_an_undo_is_repaired(cache: Cache, monkeypatch: pytest.MonkeyPatch) -> None:
-    """@spec CACHE-36: the next daily run brings the file of the live document back."""
+async def test_undo_interrupted_after_the_rename(
+    cache: Cache, crash_after_rename: Callable[[], None]
+) -> None:
+    """@spec CACHE-36: the discard still stands, its file is found again and undo works."""
+    await cache.store("a")
+    await cache.discard("a")
+    crash_after_rename()
+    with pytest.raises(RuntimeError, match="crash"):
+        await cache.service.undo_discard(["a"], **OWNER)
+    assert (await cache.document("a")).state == "discarded"
+    assert cache.home.exists()
 
-    async def crash(name: str) -> None:
-        raise RuntimeError("crash")
+    cache.service = cache.start()
+    await cache.daily()
+    assert (cache.home.exists(), cache.trashed.exists()) == (False, True)
+    (undone,) = await cache.service.undo_discard(["a"], **OWNER)
+    assert undone.ok
+    assert (cache.home.read_bytes(), await cache.path("a")) == (BYTES, str(cache.home))
+
+
+async def test_a_stale_trash_path_of_a_live_document_is_repaired(
+    cache: Cache, crash_after_rename: Callable[[], None]
+) -> None:
+    """@spec CACHE-36: a live row that still names the trash, with the file already home."""
+    await cache.store("a")
+    await cache.discard("a")
+    await cache.service.transition("a", Event.RESTORE, **OWNER)
+    crash_after_rename()
+    with pytest.raises(RuntimeError, match="crash"):
+        await cache.daily()
+    assert (cache.home.exists(), cache.trashed.exists()) == (True, False)
+    assert await cache.path("a") == str(cache.trashed)
+
+    await cache.daily()
+    assert await cache.path("a") == str(cache.home)
+    assert cache.home.read_bytes() == BYTES
+
+
+async def test_undo_without_a_copy_is_not_reported_as_done(cache: Cache) -> None:
+    """@spec CACHE-36: the document stays discarded, and the undo works once a copy is back."""
+    await cache.store("a")
+    await cache.discard("a")
+    cache.trashed.unlink()
+    before = await cache.document("a")
+    events = await cache.count("outbox")
+
+    (failed,) = await cache.service.undo_discard(["a"], **OWNER)
+
+    assert (failed.ok, failed.state, failed.code) == (False, "discarded", ErrorCode.NOT_FOUND)
+    assert (await cache.document("a"), await cache.count("outbox")) == (before, events)
+    cache.trashed.write_bytes(BYTES)
+    (undone,) = await cache.service.undo_discard(["a"], **OWNER)
+    assert (undone.ok, cache.home.exists()) == (True, True)
+
+
+async def test_undo_that_cannot_move_the_file_can_be_repeated(
+    cache: Cache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """@spec CACHE-36: a failed rename fails its own item only."""
+
+    def refuse(src: Path, dst: Path) -> None:
+        raise PermissionError("no")
 
     await cache.store("a")
     await cache.discard("a")
-    monkeypatch.setattr(cache.service, "settle_file", crash)
-    with pytest.raises(RuntimeError, match="crash"):
-        await cache.service.undo_discard(["a"], **OWNER)
-    cache.service = cache.start()
+    with monkeypatch.context() as patch:
+        patch.setattr(lifecycle_module.os, "replace", refuse)
+        failed, missing = await cache.service.undo_discard(["a", "nope"], **OWNER)
+    assert (failed.ok, failed.state, failed.code) == (False, "discarded", ErrorCode.INTERNAL)
+    assert missing.code == ErrorCode.NOT_FOUND
+    assert missing.state is None
+    assert cache.trashed.exists()
 
+    (undone,) = await cache.service.undo_discard(["a"], **OWNER)
+    assert (undone.ok, cache.home.exists()) == (True, True)
+
+
+async def test_direct_purge_needs_the_decision_and_the_notice(cache: Cache) -> None:
+    """@spec CACHE-36: the transition itself refuses an unannounced purge, and an allowed one
+    deletes the text with it and leaves the file to the next run."""
+    await cache.store("a")
+    await cache.store(
+        "b", state="discarded", discarded_at=NOW, trash_until=NOW + DAY, decided_by="system"
+    )
+    await cache.discard("a")
+    cache.advance(8 * DAY)
+    before = await cache.document("a")
+    unwired = LifecycleService(cache.db, clock=cache.clock, settings=CacheSettings())
+    for service in (cache.service, unwired):
+        for doc_id in ("a", "b"):
+            refused = await service.transition(doc_id, Event.PURGE)
+            assert (refused.ok, refused.code) == (False, ErrorCode.INVALID_ARGUMENT)
+    assert await cache.document("a") == before
     assert await cache.daily() == 0
-    assert (cache.home.exists(), cache.trashed.exists()) == (True, False)
-    assert await cache.path("a") == str(cache.home)
+    assert not (await cache.service.transition("a", Event.PURGE)).ok  # announced just now
+    assert (cache.trashed.exists(), await cache.count("chunks")) == (True, 4)
+
+    cache.advance(DAY)
+    assert (await cache.service.transition("a", Event.PURGE)).ok
+    assert await cache.count("chunks") == 2
+    await cache.daily()
+    assert await cache.path("a") is None
+    assert cache.trashed.exists()  # "b" was never decided on
 
 
 async def test_purge_leaves_unknown_files_in_the_trash(cache: Cache) -> None:
@@ -400,9 +509,13 @@ async def test_purge_leaves_unknown_files_in_the_trash(cache: Cache) -> None:
 async def test_a_file_that_cannot_be_moved_does_not_undo_the_decision(cache: Cache) -> None:
     """@spec CACHE-36: the discard stands and the file waits for the purge."""
     await cache.store("a")
-    (cache.data_dir / "trash").write_bytes(b"in the way")
+    blocker = cache.data_dir / "trash"
+    blocker.write_bytes(b"in the way")
 
     await cache.discard("a")
 
     assert cache.home.exists()
     assert await cache.path("a") == str(cache.home)
+    blocker.unlink()
+    await cache.daily()
+    assert (cache.home.exists(), cache.trashed.exists()) == (False, True)
