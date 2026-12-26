@@ -9,6 +9,9 @@ A pending archive request is ``archive_upload_state = 'pending'`` with the id of
 ``archive_path``, on a document that is not archived yet. Once the copy is verified, the path of
 the copy replaces the id and ``pending`` means that it waits for its upload (5.7). So both
 columns describe an archived copy only together with ``state = 'archived'``.
+
+``CollectionsRepo`` holds the collections of 5.9, and ``LifecycleService.collections`` is the
+logic of the ``collections`` tool, including the pins of rows 14 and 15.
 """
 
 from __future__ import annotations
@@ -23,9 +26,11 @@ import aiosqlite
 from pydantic import BaseModel, ConfigDict
 from ulid import ULID
 
-from research_mcp.core.errors import ErrorCode
+from research_mcp.core.envelope import Untrusted
+from research_mcp.core.errors import ErrorCode, ToolError
+from research_mcp.core.ids import IdentifierError, parse_any
 from research_mcp.core.models import Clock
-from research_mcp.platform.stores import Database
+from research_mcp.platform.stores import Database, _iso
 from research_mcp.services.cache import (
     NO_STATE,
     DocumentRow,
@@ -33,11 +38,19 @@ from research_mcp.services.cache import (
     DocumentState,
     FileRow,
     OutboxRepo,
+    WorksRepo,
+    _all,
+    _execute,
+    _reading,
 )
 from research_mcp.settings import CacheSettings
 
 # Whether a pinning collection holds the work, read on the open transaction.
 PinnedByCollection = Callable[[aiosqlite.Connection, str], Awaitable[bool]]
+
+# The bounds of the ``collections`` tool arguments (the name bound is that of ``cite``).
+_MAX_NAME = 200
+_MAX_COLLECTION_IDS = 200
 
 
 class Event(StrEnum):
@@ -112,6 +125,148 @@ class DocSummary(BaseModel):
     archive_path: str | None
 
 
+class CollectionInfo(BaseModel):
+    model_config = ConfigDict(frozen=True, defer_build=True)
+
+    name: str
+    pin_members: bool
+    size: int
+    created_at: datetime
+
+
+class CollectionList(BaseModel):
+    model_config = ConfigDict(frozen=True, defer_build=True)
+
+    collections: list[CollectionInfo]
+
+
+class CollectionMember(BaseModel):
+    model_config = ConfigDict(frozen=True, defer_build=True)
+
+    work_id: str
+    title: Untrusted
+    added_at: datetime
+
+
+class CollectionView(BaseModel):
+    model_config = ConfigDict(frozen=True, defer_build=True)
+
+    name: str
+    pin_members: bool
+    created_at: datetime
+    members: list[CollectionMember]
+
+
+class CollectionItemResult(BaseModel):
+    """What ``create``, ``add`` or ``remove`` did with one id."""
+
+    model_config = ConfigDict(frozen=True, defer_build=True)
+
+    id: str
+    ok: bool
+    work_id: str | None = None
+    code: ErrorCode | None = None
+
+
+class CollectionActionResult(BaseModel):
+    model_config = ConfigDict(frozen=True, defer_build=True)
+
+    name: str
+    pin_members: bool
+    results: list[CollectionItemResult]
+
+
+class CollectionsRepo:
+    """``collections`` and ``collection_items``."""
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    async def create(
+        self, conn: aiosqlite.Connection, name: str, *, pin_members: bool, now: datetime
+    ) -> None:
+        await _execute(
+            conn,
+            "INSERT INTO collections (name, pin_members, created_at) VALUES (?, ?, ?)",
+            (name, int(pin_members), _iso(now)),
+        )
+
+    async def list_all(
+        self, *, name: str | None = None, conn: aiosqlite.Connection | None = None
+    ) -> list[CollectionInfo]:
+        """Every collection by name, or only ``name``."""
+        async with _reading(self.db, conn) as reader:
+            found = await _all(
+                reader,
+                "SELECT c.name, c.pin_members, count(i.work_id), c.created_at "
+                "FROM collections c LEFT JOIN collection_items i ON i.name = c.name "
+                "WHERE ?1 IS NULL OR c.name = ?1 GROUP BY c.name ORDER BY c.name",
+                (name,),
+            )
+        return [
+            CollectionInfo(name=row[0], pin_members=bool(row[1]), size=row[2], created_at=row[3])
+            for row in found
+        ]
+
+    async def get(
+        self, name: str, *, conn: aiosqlite.Connection | None = None
+    ) -> CollectionInfo | None:
+        found = await self.list_all(name=name, conn=conn)
+        return found[0] if found else None
+
+    async def add(
+        self, conn: aiosqlite.Connection, name: str, work_id: str, *, now: datetime
+    ) -> None:
+        """A member that is added again keeps its first ``added_at``."""
+        await _execute(
+            conn,
+            "INSERT INTO collection_items (name, work_id, added_at) VALUES (?, ?, ?) "
+            "ON CONFLICT (name, work_id) DO NOTHING",
+            (name, work_id, _iso(now)),
+        )
+
+    async def remove(self, conn: aiosqlite.Connection, name: str, work_id: str) -> bool:
+        """Whether the work was a member."""
+        sql = "DELETE FROM collection_items WHERE name = ? AND work_id = ?"
+        return bool(await _execute(conn, sql, (name, work_id)))
+
+    async def items(
+        self, name: str, *, conn: aiosqlite.Connection | None = None
+    ) -> list[CollectionMember]:
+        """The members in ``added_at`` order; those of one call keep the order given."""
+        async with _reading(self.db, conn) as reader:
+            found = await _all(
+                reader,
+                "SELECT i.work_id, w.title, i.added_at FROM collection_items i "
+                "JOIN works w ON w.work_id = i.work_id WHERE i.name = ? "
+                "ORDER BY i.added_at, i.rowid",
+                (name,),
+            )
+        return [
+            CollectionMember(
+                work_id=work_id, title=Untrusted(source="cache", content=title), added_at=added_at
+            )
+            for work_id, title, added_at in found
+        ]
+
+    async def members(self, name: str) -> list[str]:
+        """The work ids of ``name``; ``not_found`` for an unknown collection."""
+        async with self.db.read() as conn:
+            if await self.get(name, conn=conn) is None:
+                raise _unknown_collection()
+            return [member.work_id for member in await self.items(name, conn=conn)]
+
+    async def holds(self, conn: aiosqlite.Connection, work_id: str) -> bool:
+        """Whether a pinning collection holds the work (``PinnedByCollection``)."""
+        found = await _all(
+            conn,
+            "SELECT 1 FROM collection_items i JOIN collections c ON c.name = i.name "
+            "WHERE i.work_id = ? AND c.pin_members = 1 LIMIT 1",
+            (work_id,),
+        )
+        return bool(found)
+
+
 class LifecycleService:
     def __init__(
         self,
@@ -119,12 +274,14 @@ class LifecycleService:
         *,
         clock: Clock,
         settings: CacheSettings,
-        pinned_by: PinnedByCollection,
+        pinned_by: PinnedByCollection | None = None,
     ) -> None:
         self.db = db
         self.clock = clock
         self.settings = settings
-        self.pinned_by = pinned_by
+        self.collections_repo = CollectionsRepo(db)
+        self.pinned_by = pinned_by or self.collections_repo.holds
+        self.works = WorksRepo(db)
         self.documents = DocumentsRepo(db)
         self.outbox = OutboxRepo()
 
@@ -413,12 +570,105 @@ class LifecycleService:
             )
         return results
 
+    # @spec CACHE-45
+    async def collections(
+        self,
+        action: str,
+        name: str | None = None,
+        ids: Sequence[str] = (),
+        pin_members: bool = False,
+    ) -> CollectionList | CollectionView | CollectionActionResult:
+        """The ``collections`` tool. ``pin_members`` is honored only by ``create``.
+
+        Raises ``ToolError``: ``disabled`` while ``cache.collections_enabled`` is off,
+        ``invalid_argument`` for a bad argument or a name that is taken, ``not_found`` for an
+        unknown collection. An id with no stored work fails only its own item.
+        """
+        if not self.settings.collections_enabled:
+            raise ToolError(ErrorCode.DISABLED, "Collections are disabled")
+        if action not in ("create", "add", "remove", "list", "show"):
+            raise _invalid("Unknown collections action")
+        if action == "list":
+            return CollectionList(collections=await self.collections_repo.list_all())
+        if name is None or not name.strip() or len(name) > _MAX_NAME:
+            raise _invalid(f"A collection name of 1 to {_MAX_NAME} characters is needed")
+        if len(ids) > _MAX_COLLECTION_IDS:
+            raise _invalid(f"At most {_MAX_COLLECTION_IDS} ids per call")
+        if action == "show":
+            async with self.db.read() as conn:
+                found = await self.collections_repo.get(name, conn=conn)
+                if found is None:
+                    raise _unknown_collection()
+                return CollectionView(
+                    name=name,
+                    pin_members=found.pin_members,
+                    created_at=found.created_at,
+                    members=await self.collections_repo.items(name, conn=conn),
+                )
+        return await self._change_collection(action, name, ids, pin_members)
+
+    async def _change_collection(
+        self, action: str, name: str, ids: Sequence[str], pin_members: bool
+    ) -> CollectionActionResult:
+        """``create``, ``add`` or ``remove``, with the pins it causes, in one transaction."""
+        async with self.db.write() as conn:
+            found = await self.collections_repo.get(name, conn=conn)
+            if action == "create":
+                if found is not None:
+                    raise _invalid("A collection with this name exists")
+                await self.collections_repo.create(
+                    conn, name, pin_members=pin_members, now=self.clock.now()
+                )
+                pins = pin_members
+            elif found is None:
+                raise _unknown_collection()
+            else:
+                pins = found.pin_members
+            results = [
+                await self._change_member(conn, name, raw, remove=action == "remove", pins=pins)
+                for raw in dict.fromkeys(ids)
+            ]
+        return CollectionActionResult(name=name, pin_members=pins, results=results)
+
+    async def _change_member(
+        self, conn: aiosqlite.Connection, name: str, raw: str, *, remove: bool, pins: bool
+    ) -> CollectionItemResult:
+        """Add or remove the work of one id; for a pinning collection, rows 14 and 15."""
+        work = await self.works.get(raw, conn=conn)
+        if work is None:
+            try:
+                ident = parse_any(raw)
+            except IdentifierError:
+                return CollectionItemResult(id=raw, ok=False, code=ErrorCode.INVALID_ARGUMENT)
+            work = await self.works.find_by_identifier(ident.scheme, ident.value, conn=conn)
+        if work is None:
+            return CollectionItemResult(id=raw, ok=False, code=ErrorCode.NOT_FOUND)
+        work_id = work.work_id
+        if not remove:
+            await self.collections_repo.add(conn, name, work_id, now=self.clock.now())
+        elif not await self.collections_repo.remove(conn, name, work_id):
+            return CollectionItemResult(id=raw, ok=False, work_id=work_id, code=ErrorCode.NOT_FOUND)
+        if pins:
+            event = Event.COLLECTION_REMOVE if remove else Event.COLLECTION_ADD
+            for document in await self.documents.list_by_work(work_id, conn=conn):
+                # The table refuses the states a collection does not change.
+                await self.transition(document.doc_id, event, conn=conn)
+        return CollectionItemResult(id=raw, ok=True, work_id=work_id)
+
     async def summaries(self, work_ids: list[str]) -> dict[str, list[DocSummary]]:
         """The documents of each work; a work with none has an empty list."""
         found: dict[str, list[DocSummary]] = {}
         for work_id in work_ids:
             found[work_id] = [_summary(row) for row in await self.documents.list_by_work(work_id)]
         return found
+
+
+def _invalid(message: str) -> ToolError:
+    return ToolError(ErrorCode.INVALID_ARGUMENT, message)
+
+
+def _unknown_collection() -> ToolError:
+    return ToolError(ErrorCode.NOT_FOUND, "No collection has this name")
 
 
 def _summary(document: DocumentRow) -> DocSummary:

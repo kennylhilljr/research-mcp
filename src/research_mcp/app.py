@@ -76,6 +76,7 @@ from research_mcp.services.federation import FederationService, store_recorder
 from research_mcp.services.health import HealthService
 from research_mcp.services.health_eval import HealthEvent
 from research_mcp.services.integrity import IntegrityService
+from research_mcp.services.lifecycle import CollectionsRepo
 from research_mcp.services.notify import (
     WEBHOOK_SOURCE,
     WEBHOOK_TOKEN,
@@ -546,6 +547,8 @@ async def _start(
             store,
             http,
             works.get_work,
+            collection_members=CollectionsRepo(store.db).members,
+            collections_enabled=settings.cache.collections_enabled,
             doi_negotiation=settings.cite.doi_negotiation,
             deadline_s=settings.federation.deadline_s,
         ),
