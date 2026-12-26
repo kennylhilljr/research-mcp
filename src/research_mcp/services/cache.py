@@ -5,31 +5,81 @@ of a larger transaction takes the open connection of ``Database.write()``. It mu
 that connection there: the write lock is not reentrant, so a second ``write()`` would wait
 for itself. Times come from the caller, and every value reaches SQL as a parameter
 (SEC-INV-8).
+
+``CacheService.fetch`` is steps 1 to 5 of the fetch pipeline (LLD-cache-v2 5.2) for one item.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import AsyncIterator, Mapping, Sequence
+import re
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Any, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
+from urllib.parse import urlsplit
 
 import aiosqlite
+import anyio
+from pydantic import BaseModel, ConfigDict
 from ulid import ULID
 
-from research_mcp.core.ids import Identifier, title_key
-from research_mcp.core.models import Work, WorkRecord
+from research_mcp.core.envelope import Untrusted
+from research_mcp.core.errors import ErrorCode, HttpError, ToolError
+from research_mcp.core.ids import Identifier, IdentifierError, normalize_url, parse_any, title_key
+from research_mcp.core.models import Clock, DownloadedFile, OaLocation, Work, WorkRecord
+from research_mcp.platform.download import Downloader, DownloadPolicy
 
 # The row helpers of the platform stores, so both write times and booleans the same way.
 from research_mcp.platform.stores import Database, _insert, _iso, _Row, _select
-from research_mcp.services.works import to_csl
+from research_mcp.services.works import WorksService, to_csl
+from research_mcp.settings import Settings
+from research_mcp.sources.registry import SourceRegistry, default_has_extra
+
+if TYPE_CHECKING:
+    # ``lifecycle`` imports this module, so it is only imported for types here.
+    from research_mcp.services.lifecycle import LifecycleService
 
 DocumentState = Literal["cached", "pinned", "expiring", "kept", "archived", "discarded"]
 ExtractStatus = Literal["pending", "ok", "extract_failed", "needs_ocr"]
 # The ``from_state`` of a document that did not exist before (LLD-cache-v2 5.2 step 5).
 NO_STATE = "(none)"
+
+PDF_INSTALL_HINT = "uv tool install 'research-mcp[pdf]'"
+# The ``source`` of a document fetched from a URL of the caller; no adapter has this id.
+CALLER_SOURCE = "caller"
+_PDF_TYPE = "application/pdf"
+_MEDIA_TYPES = frozenset({_PDF_TYPE, "text/html"})
+# The preference order of CACHE-FR-1, and the class of each source that reports a location.
+# No setting holds the order yet, so this is the configured one.
+_PREFERENCE = (
+    "publisher", "arxiv", "pmc", "repository", "unpaywall", "openalex", "core", "osf",
+)  # fmt: skip
+_SOURCE_CLASS = {
+    "doaj": "publisher",
+    "ietf": "publisher",
+    "nist": "publisher",
+    "arxiv": "arxiv",
+    "europe_pmc": "pmc",
+    "biorxiv": "repository",
+    "medrxiv": "repository",
+    "hal": "repository",
+    "zenodo": "repository",
+    "openaire": "repository",
+    "loc": "repository",
+    "dspace": "repository",
+    "unpaywall": "unpaywall",
+    "openalex": "openalex",
+    "semantic_scholar": "openalex",
+    "core": "core",
+    "osf": "osf",
+}
+_KINDS = {"pdf": 0, "html": 1, "landing": 2}
+_RETRYABLE = frozenset(
+    {ErrorCode.UPSTREAM_ERROR, ErrorCode.UPSTREAM_TIMEOUT, ErrorCode.RATE_LIMITED}
+)
+_SUMMARY_CHARS = 600
 
 
 class WorkRow(_Row):
@@ -620,3 +670,409 @@ class OutboxRepo:
             "INSERT INTO outbox (ts, kind, payload_json) VALUES (?, ?, ?)",
             (at, kind, json.dumps({**payload, "ts": at})),
         )
+
+
+class FetchResult(BaseModel):
+    """What ``fetch`` returns for one item (contract: cache tools v1)."""
+
+    model_config = ConfigDict(frozen=True, defer_build=True)
+
+    doc_id: str
+    work_id: str | None
+    state: DocumentState
+    title: Untrusted
+    kind: Literal["pdf", "html", "text"]
+    source: str
+    final_url: str | None
+    license: str | None
+    oa_status: str | None
+    expires_at: datetime | None
+    pages: int | None
+    chunks: int
+    coverage: float
+    extract_status: ExtractStatus
+    summary: Untrusted
+    reused: bool
+
+
+class _Request(NamedTuple):
+    ident: Identifier
+    url: str | None  # set only for a URL that is downloaded as it is
+
+
+class _Target(NamedTuple):
+    """One place to download from, and what the document records about it."""
+
+    location: OaLocation
+    identifier: str
+    prefer: list[str]
+    landing_url: str | None = None
+    oa_status: str | None = None
+
+
+def _invalid() -> ToolError:
+    return ToolError(ErrorCode.INVALID_ARGUMENT, "fetch needs an identifier or an https URL")
+
+
+# @spec CACHE-11
+def _parse(text: str) -> _Request:
+    """Step 1: an identifier ``core.ids`` can parse, or an ``https`` URL.
+
+    A URL that names an identifier (a DOI or arXiv link) is that identifier.
+    """
+    text = text.strip()
+    # Also after a prefix such as ``doi:``, which the normalizers would strip.
+    if re.search(r"(?:^|:)\s*(?:http|file):", text, flags=re.I):
+        raise _invalid()
+    bare = text[4:].strip() if text[:4].lower() == "url:" else text
+    is_https = bare.lower().startswith("https://")
+    try:
+        ident = parse_any(text)
+    except IdentifierError:
+        if not is_https:
+            raise _invalid() from None
+        try:
+            ident = Identifier("url", normalize_url(bare))
+        except IdentifierError:
+            raise _invalid() from None
+    if ident.scheme != "url":
+        return _Request(ident, None)
+    if not is_https:
+        raise _invalid()
+    return _Request(ident, bare)
+
+
+def _is_pdf(location: OaLocation) -> bool:
+    return location.kind == "pdf" or urlsplit(location.url).path.lower().endswith(".pdf")
+
+
+def _pdf_unconfigured() -> ToolError:
+    return ToolError(
+        ErrorCode.UNCONFIGURED,
+        f"The optional extra `pdf` is not installed. Install it: `{PDF_INSTALL_HINT}`",
+    )
+
+
+def _newest(documents: Sequence[DocumentRow]) -> DocumentRow | None:
+    return max(documents, key=lambda d: (d.cached_at, d.doc_id), default=None)
+
+
+def _live(documents: Sequence[DocumentRow]) -> DocumentRow | None:
+    return _newest([d for d in documents if d.state != "discarded"])
+
+
+def _recipe_target(document: DocumentRow) -> _Target | None:
+    """The stored recipe as a target; ``None`` when it does not say where from."""
+    recipe = json.loads(document.fetch_recipe_json)
+    url, source = recipe.get("url"), recipe.get("source")
+    if not url or not source:
+        return None
+    kind = recipe.get("kind") or ("pdf" if document.kind == "pdf" else "html")
+    return _Target(
+        OaLocation.model_validate(
+            {
+                "url": url,
+                "source": source,
+                "kind": kind,
+                "license": document.license,
+                "version": recipe.get("version"),
+            }
+        ),
+        identifier=recipe.get("identifier", ""),
+        prefer=recipe.get("prefer", []),
+        landing_url=document.landing_url,
+        oa_status=document.oa_status,
+    )
+
+
+class CacheService:
+    def __init__(
+        self,
+        db: Database,
+        *,
+        works: WorksService,
+        registry: SourceRegistry,
+        downloader: Downloader,
+        lifecycle: LifecycleService,
+        clock: Clock,
+        settings: Settings,
+        has_extra: Callable[[str], bool] = default_has_extra,
+    ) -> None:
+        self.db = db
+        self._works = works
+        self._registry = registry
+        self._downloader = downloader
+        self._lifecycle = lifecycle
+        self._clock = clock
+        self._settings = settings
+        self._has_extra = has_extra
+        self.works_repo = WorksRepo(db)
+        self.documents = DocumentsRepo(db)
+        self.chunks = ChunksRepo(db)
+        # A lock per identifier with the number of calls that use it.
+        self._locks: dict[tuple[str, str], tuple[anyio.Lock, int]] = {}
+
+    # @spec CACHE-10, CACHE-12
+    async def fetch(
+        self, id_or_url: str, *, prefer: Sequence[str] = (), pin: bool = False
+    ) -> FetchResult:
+        """One work or URL, from the cache or downloaded and stored as ``cached``.
+
+        ``prefer`` names source ids or classes of ``_PREFERENCE``, best first. The document
+        keeps ``extract_status = 'pending'``; nothing is extracted here.
+        """
+        request = _parse(id_or_url)
+        async with self._single(request.ident):
+            return await self._fetch(id_or_url, request, list(prefer), pin)
+
+    @asynccontextmanager
+    async def _single(self, ident: Identifier) -> AsyncIterator[None]:
+        """One fetch of an identifier at a time, so a second one finds the first's document."""
+        key = (ident.scheme, ident.value)
+        lock, users = self._locks.get(key) or (anyio.Lock(), 0)
+        self._locks[key] = (lock, users + 1)
+        try:
+            async with lock:
+                yield
+        finally:
+            lock, users = self._locks.pop(key)
+            if users > 1:
+                self._locks[key] = (lock, users - 1)
+
+    async def _fetch(
+        self, id_or_url: str, request: _Request, prefer: list[str], pin: bool
+    ) -> FetchResult:
+        ident = request.ident
+        work: Work | None = None
+        row = await self.works_repo.find_by_identifier(ident.scheme, ident.value)
+        documents = await self.documents.list_by_work(row.work_id) if row else []
+        if not documents and request.url is None:
+            work, _ = await self._works.get_work(id_or_url.strip())
+            # The work may be cached under another of its identifiers.
+            for other in work.ids:
+                row = row or await self.works_repo.find_by_identifier(other.scheme, other.value)
+            documents = await self.documents.list_by_work(row.work_id) if row else []
+
+        if (found := _live(documents)) is not None:
+            return await self._reuse(found, pin)
+
+        discarded = _newest(documents)
+        target = _recipe_target(discarded) if discarded else None
+        if row is not None and target is not None:
+            downloaded = await self._download(target.location)
+            return await self._record(row.work_id, None, target, downloaded, pin)
+
+        if request.url is not None:
+            work = _caller_work(ident)
+            targets = [_caller_target(request.url, ident, prefer)]
+        else:
+            if work is None:
+                work, _ = await self._works.get_work(id_or_url.strip())
+            targets = self._targets(work, ident, prefer)
+        target, downloaded = await self._first(targets)
+        return await self._record(None, work, target, downloaded, pin)
+
+    def _targets(self, work: Work, ident: Identifier, prefer: list[str]) -> list[_Target]:
+        """The locations of ``work``, best first: by ``prefer``, then files before landing
+        pages, then the order of CACHE-FR-1."""
+
+        def order(location: OaLocation) -> tuple[int, bool, int, int]:
+            registered = self._registry.get(location.source)
+            kind = (registered.spec.instance_of if registered else None) or location.source
+            group = _SOURCE_CLASS.get(kind, "")
+            wanted = next(
+                (i for i, name in enumerate(prefer) if name in (location.source, group)),
+                len(prefer),
+            )
+            rank = _PREFERENCE.index(group) if group else len(_PREFERENCE)
+            return wanted, location.kind == "landing", rank, _KINDS[location.kind]
+
+        landing = next((x.url for x in work.oa_locations if x.kind == "landing"), None)
+        return [
+            _Target(location, f"{ident.scheme}:{ident.value}", prefer, landing)
+            for location in sorted(work.oa_locations, key=order)
+        ]
+
+    async def _first(self, targets: Sequence[_Target]) -> tuple[_Target, DownloadedFile]:
+        """Step 3: try each target until one downloads."""
+        failure: ToolError | None = None
+        for target in targets:
+            try:
+                return target, await self._download(target.location)
+            except ToolError as exc:
+                if exc.code is ErrorCode.UNCONFIGURED:
+                    raise
+                failure = exc
+        raise failure or ToolError(ErrorCode.NOT_FOUND, "No open access location is known")
+
+    # @spec CACHE-10
+    async def _download(self, location: OaLocation) -> DownloadedFile:
+        """Step 4: refuse a PDF without the extra, then download under the host policy."""
+        has_pdf = self._has_extra("pdf")
+        if _is_pdf(location) and not has_pdf:
+            raise _pdf_unconfigured()
+        max_bytes = self._settings.limits.download_bytes
+        try:
+            if location.source == CALLER_SOURCE:
+                policy = DownloadPolicy(_MEDIA_TYPES, max_bytes, public_any=True)
+            else:
+                hosts = self._registry.policy(location.source).hosts
+                policy = DownloadPolicy(_MEDIA_TYPES, max_bytes, allowed_hosts=hosts)
+            downloaded = await self._downloader.download(location.url, policy=policy)
+        except HttpError as exc:
+            raise ToolError(
+                exc.code, "The download failed", retryable=exc.code in _RETRYABLE
+            ) from None
+        if downloaded.media_type == _PDF_TYPE and not has_pdf:
+            await self._drop_unused(downloaded)
+            raise _pdf_unconfigured()
+        return downloaded
+
+    async def _drop_unused(self, downloaded: DownloadedFile) -> None:
+        """Remove a downloaded file unless a document uses it. A file row that only shares the
+        hash does not: it stays, without its path, when its file leaves the cache."""
+        # Under the write lock, so no document can be recorded between check and removal.
+        async with self.db.write() as conn:
+            path = downloaded.storage_path
+            used = await _all(conn, "SELECT 1 FROM files WHERE storage_path = ? LIMIT 1", (path,))
+            if not used:
+                await anyio.Path(path).unlink(missing_ok=True)
+
+    async def _record(
+        self,
+        work_id: str | None,
+        work: Work | None,
+        target: _Target,
+        downloaded: DownloadedFile,
+        pin: bool,
+    ) -> FetchResult:
+        """Step 5, in one transaction. ``work`` is stored; ``work_id`` names a stored work."""
+        from research_mcp.services.lifecycle import Event
+
+        now = self._clock.now()
+        location = target.location
+        doc_id = str(ULID())
+        recipe = {
+            "identifier": target.identifier,
+            "url": location.url,
+            "source": location.source,
+            "prefer": target.prefer,
+            "kind": location.kind,
+            "version": location.version,
+        }
+        async with self.db.write() as conn:
+            if location.source == CALLER_SOURCE and work is not None:
+                # The work of a bare URL knows nothing, so it never updates a stored one.
+                url = work.ids[0]
+                known = await self.works_repo.find_by_identifier(url.scheme, url.value, conn=conn)
+                work_id = known.work_id if known else None
+            if work is not None and work_id is None:
+                work_id = await self.works_repo.upsert(conn, work, now=now)
+            # A fetch under another identifier of the work may have stored it meanwhile.
+            stored = str(work_id)  # the caller gives one of ``work`` and ``work_id``
+            found = _live(await self.documents.list_by_work(stored, conn=conn))
+            if found is None:
+                row = await self.works_repo.get(stored, conn=conn)
+                document = DocumentRow(
+                    doc_id=doc_id,
+                    work_id=stored,
+                    kind="pdf" if downloaded.media_type == _PDF_TYPE else "html",
+                    origin_url=location.url,
+                    landing_url=target.landing_url,
+                    source=location.source,
+                    license=location.license,
+                    oa_status=target.oa_status,
+                    state="cached",
+                    cached_at=now,
+                    fetch_recipe_json=json.dumps(recipe),
+                    integrity_at_fetch=row.integrity_status if row else "unknown",
+                )
+                file = FileRow(
+                    file_id=str(ULID()),
+                    doc_id=doc_id,
+                    sha256=downloaded.sha256,
+                    size_bytes=downloaded.size,
+                    media_type=downloaded.media_type,
+                    storage_path=downloaded.storage_path,
+                    version_label=location.version,
+                    final_url=downloaded.final_url,
+                    http_status=downloaded.http_status,
+                    etag=downloaded.etag,
+                    last_modified=downloaded.last_modified,
+                    fetched_at=now,
+                )
+                events = [Event.FETCH, Event.PIN] if pin else [Event.FETCH]
+                for event in events:
+                    await self._lifecycle.transition(
+                        doc_id,
+                        event,
+                        decided_by="agent",
+                        channel="mcp",
+                        new=(document, file) if event is Event.FETCH else None,
+                        conn=conn,
+                    )
+        if found is not None:
+            # The unused file stays for orphan cleanup: another fetch may be about to use it.
+            return await self._reuse(found, pin)
+        return await self._result(doc_id, reused=False)
+
+    async def _reuse(self, document: DocumentRow, pin: bool) -> FetchResult:
+        if pin:
+            from research_mcp.services.lifecycle import Event
+
+            # The lifecycle table refuses a pin of an archived document, which stays archived.
+            await self._lifecycle.transition(
+                document.doc_id, Event.PIN, decided_by="agent", channel="mcp"
+            )
+        return await self._result(document.doc_id, reused=True)
+
+    async def _result(self, doc_id: str, *, reused: bool) -> FetchResult:
+        document = await self.documents.get(doc_id)
+        if document is None:
+            raise ToolError(ErrorCode.NOT_FOUND, "The document no longer exists")
+        work = await self.works_repo.get(document.work_id) if document.work_id else None
+        files = await self.documents.files(doc_id)
+        file = files[-1] if files else None
+        chunks = await self.chunks.read(doc_id)
+        summary = (work.abstract if work else None) or "\n".join(c.content for c in chunks)[
+            :_SUMMARY_CHARS
+        ]
+        return FetchResult(
+            doc_id=doc_id,
+            work_id=document.work_id,
+            state=document.state,
+            title=Untrusted(source="cache", content=work.title if work else ""),
+            kind=document.kind,
+            source=document.source,
+            final_url=file.final_url if file else None,
+            license=document.license,
+            oa_status=document.oa_status,
+            expires_at=document.expires_at,
+            pages=file.page_count if file else None,
+            chunks=len(chunks),
+            coverage=0.0,  # nothing is embedded yet
+            extract_status=document.extract_status,
+            summary=Untrusted(source="cache", content=summary),
+            reused=reused,
+        )
+
+
+def _caller_work(ident: Identifier) -> Work:
+    """A URL that names no identifier has no metadata: the work is the URL."""
+    return Work(
+        ids=[ident],
+        title=Untrusted(source=CALLER_SOURCE, content=ident.value),
+        authors=[],
+        year=None,
+        venue=None,
+        work_type="webpage",
+        abstract=None,
+        oa_locations=[],
+        found_in=[CALLER_SOURCE],
+    )
+
+
+def _caller_target(url: str, ident: Identifier, prefer: list[str]) -> _Target:
+    kind: Literal["pdf", "html"] = "pdf" if urlsplit(url).path.lower().endswith(".pdf") else "html"
+    location = OaLocation(url=url, source=CALLER_SOURCE, kind=kind)
+    return _Target(location, f"url:{ident.value}", prefer)
