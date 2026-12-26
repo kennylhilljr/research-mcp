@@ -8,8 +8,9 @@ deadline, so a slow or failing source only ever costs its own status (SRCH-FR-3)
 
 import logging
 import re
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Protocol
 
 import anyio
 from pydantic import BaseModel
@@ -26,6 +27,7 @@ from research_mcp.core.models import (
     Work,
     WorkRecord,
 )
+from research_mcp.platform.stores import CacheStore
 from research_mcp.settings import Settings
 from research_mcp.sources.base import GROUPS, Capability, SourceAdapter
 from research_mcp.sources.orcid import bare_orcid
@@ -39,7 +41,30 @@ _HTTP_STATES: dict[ErrorCode, str] = {
     ErrorCode.UNCONFIGURED: "unconfigured",
     ErrorCode.DISABLED: "disabled",
 }
+# The cache state each document state shows as, strongest first (LLD-search-v5 3): a work with
+# several documents shows the first of these that any of them has.
+_CACHE_STATES: tuple[tuple[str, frozenset[str]], ...] = (
+    ("pinned", frozenset({"pinned"})),
+    ("cached", frozenset({"cached", "expiring", "kept"})),
+    ("archived", frozenset({"archived"})),
+    ("discarded", frozenset({"discarded"})),
+)
 _log = logging.getLogger(__name__)
+
+
+class _Document(Protocol):
+    @property
+    def state(self) -> str: ...
+
+
+# The shape of ``LifecycleService.summaries``, which cannot be imported here: the cache
+# services import this module.
+Summaries = Callable[[list[str]], Awaitable[Mapping[str, Sequence[_Document]]]]
+
+
+def _cache_state(documents: Iterable[_Document]) -> str:
+    states = {document.state for document in documents}
+    return next((shown for shown, held in _CACHE_STATES if states & held), "none")
 
 
 @dataclass
@@ -475,11 +500,20 @@ class WorkLookupError(ToolError):
 
 
 class WorksService:
-    def __init__(self, registry: SourceRegistry, settings: Settings) -> None:
+    def __init__(
+        self,
+        registry: SourceRegistry,
+        settings: Settings,
+        *,
+        cache: CacheStore | None = None,
+        summaries: Summaries | None = None,
+    ) -> None:
         self._registry = registry
         self._settings = settings
+        self._cache = cache
+        self._summaries = summaries
 
-    # @spec SRCH-17
+    # @spec SRCH-17, SRCH-36
     async def get_work(self, id: str) -> tuple[Work, list[SourceStatus]]:
         """The work behind ``id``, merged from every source that understands its scheme.
 
@@ -527,7 +561,23 @@ class WorksService:
         # Keep the selection order, so source priority ties break the same way every time.
         rank = {item.source: index for index, item in enumerate(selected)}
         records.sort(key=lambda r: rank.get(r.provenance.source, len(rank)))
-        return merge(Group(records)), ordered
+        return await self._with_cache(ident, merge(Group(records))), ordered
+
+    async def _with_cache(self, ident: Identifier, work: Work) -> Work:
+        """``work`` with the ``integrity_status`` and ``cache_state`` of its stored work, if
+        the cache holds one under ``ident`` or else under one of ``work.ids``. Reads only."""
+        if self._cache is None:
+            return work
+        for known in (ident, *work.ids):
+            row = await self._cache.work_by_identifier(known.scheme, known.value)
+            if row is None:
+                continue
+            update = {"integrity_status": row.integrity_status}
+            if self._summaries is not None:
+                documents = await self._summaries([row.work_id])
+                update["cache_state"] = _cache_state(documents.get(row.work_id, ()))
+            return work.model_copy(update=update)
+        return work
 
     # @spec SRCH-31
     async def authors(
