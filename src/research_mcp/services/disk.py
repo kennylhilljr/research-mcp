@@ -38,9 +38,12 @@ from research_mcp.settings import Settings
 
 Level = Literal["ok", "warning", "critical"]
 
-# ``maintenance_runs.check_name``: ``ok`` is 0 while a level change is not yet notified and
-# ``detail`` is the dedupe key of its notice.
-NOTICE_CHECK = "disk_notice"
+# ``maintenance_runs.check_name`` per level: ``ok`` is 0 while a change to that level is not
+# yet notified and ``detail`` is the dedupe key of its notice.
+NOTICE_CHECKS: dict[Level, str] = {
+    "warning": "disk_notice_warning",
+    "critical": "disk_notice_critical",
+}
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _DBSTAT = "SELECT name, SUM(pgsize) FROM dbstat GROUP BY name"
 _INDEX_NAMES = "SELECT name FROM sqlite_master WHERE type = 'index'"
@@ -164,33 +167,38 @@ class DiskService:
         """Write one sample, notify when the level changed and prune samples over 90 days.
 
         The previous level comes from the last stored sample, so a restart repeats nothing.
-        A change is stored as pending in the same transaction as its sample. When the emitter
-        raises, this raises too, and a later sample that is not ``ok`` sends the notice."""
+        When the emitter raises, this raises too, and the next sample at the same level sends
+        the notice.
+
+        A change is marked pending before its sample is stored, so a stored change always has
+        its marker. A marker whose sample was not stored is never sent: the marker of a level
+        is read only when that level is the stored one, and every change to a level writes a
+        newer marker for it."""
         async with self._lock:
             previous = await self._store.disk_sample_latest()
             row = await anyio.to_thread.run_sync(self._measure)
             level = self._level(row)
-            marker = None
             if level != "ok" and level != ("ok" if previous is None else self._level(previous)):
                 stamp = row.ts.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
-                marker = self._marker(row.ts, f"disk_warning:{stamp}", sent=False)
-            await self._store.disk_sample_insert(row, marker=marker)
+                await self._mark(row.ts, level, f"disk_warning:{stamp}", sent=False)
+            await self._store.disk_sample_insert(row)
             await self._store.disk_samples_prune(row.ts)
             if level != "ok":
                 await self._send_pending(row, level)
             return row
 
     async def _send_pending(self, row: DiskSampleRow, level: Level) -> None:
-        marker = await self._store.maintenance_run_latest(NOTICE_CHECK)
+        marker = await self._store.maintenance_run_latest(NOTICE_CHECKS[level])
         if marker is None or marker.ok or marker.detail is None:
             return
         # The same key on every attempt, so ``NotifyService`` stores one notice.
         await self._emit(self._notice(row, level, marker.detail))
-        await self._store.maintenance_run_put(self._marker(row.ts, marker.detail, sent=True))
+        await self._mark(row.ts, level, marker.detail, sent=True)
 
-    @staticmethod
-    def _marker(ts: datetime, key: str, *, sent: bool) -> MaintenanceRunRow:
-        return MaintenanceRunRow(ts=ts, check_name=NOTICE_CHECK, ok=sent, detail=key)
+    async def _mark(self, ts: datetime, level: Level, key: str, *, sent: bool) -> None:
+        await self._store.maintenance_run_put(
+            MaintenanceRunRow(ts=ts, check_name=NOTICE_CHECKS[level], ok=sent, detail=key)
+        )
 
     async def latest(self) -> DiskSample | None:
         """The ``DiskPort`` of ``HealthService``; its ``cache_bytes`` is the cache total."""
