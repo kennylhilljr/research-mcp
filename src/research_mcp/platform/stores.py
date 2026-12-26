@@ -903,9 +903,14 @@ class StateStore:
             ReviewEventRow, "review_events", " WHERE doc_id = ? ORDER BY ts, rowid", (doc_id,)
         )
 
-    async def disk_sample_insert(self, row: DiskSampleRow) -> None:
+    async def disk_sample_insert(
+        self, row: DiskSampleRow, *, marker: MaintenanceRunRow | None = None
+    ) -> None:
+        """Insert one sample and, in the same transaction, its ``maintenance_runs`` marker."""
         async with self.db.write() as conn:
             await _run(conn, _insert(DiskSampleRow, "disk_samples"), row.to_db())
+            if marker is not None:
+                await _run(conn, _insert(MaintenanceRunRow, "maintenance_runs"), marker.to_db())
 
     async def disk_sample_latest(self) -> DiskSampleRow | None:
         rows = await self._fetch(DiskSampleRow, "disk_samples", " ORDER BY ts DESC LIMIT 1")

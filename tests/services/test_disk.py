@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sqlite3
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -268,3 +269,36 @@ async def test_failed_notice_is_retried_and_does_not_skip_the_prune(
     await sample()
     assert [e.subject for e in events] == ["Disk space is critically low"]
     assert len(attempted) == 3 and len(set(attempted)) == 1
+
+
+async def test_failed_sample_insert_leaves_no_pending_notice(
+    tmp_path: Path, state: StateStore
+) -> None:
+    """@spec CACHE-46: a level change that was not stored is never notified."""
+    settings = OfflineSettings(
+        paths={"state_dir": tmp_path, "data_dir": tmp_path, "model_cache_dir": tmp_path / "m"},
+        disk={"free_warn_bytes": FREE_WARN, "free_crit_bytes": FREE_CRIT},
+    )
+    clock, events, free = FakeClock(NOW), list[HealthEvent](), [WARN]
+
+    async def emit(event: HealthEvent) -> None:
+        events.append(event)
+
+    async def sample() -> None:
+        clock.advance(900)
+        await DiskService(state, settings, clock, emit, free_space=lambda _: free[0]).sample()
+
+    await sample()
+    async with state.db.write() as conn:
+        await conn.execute(
+            "CREATE TRIGGER fail_sample BEFORE INSERT ON disk_samples"
+            " BEGIN SELECT RAISE(ABORT, 'insert failed'); END"
+        )
+    free[0] = CRIT
+    with pytest.raises(sqlite3.IntegrityError):
+        await sample()
+    async with state.db.write() as conn:
+        await conn.execute("DROP TRIGGER fail_sample")
+    free[0] = WARN
+    await sample()
+    assert [e.subject for e in events] == ["Disk space is low"]

@@ -164,16 +164,17 @@ class DiskService:
         """Write one sample, notify when the level changed and prune samples over 90 days.
 
         The previous level comes from the last stored sample, so a restart repeats nothing.
-        A change is recorded as pending before the sample is stored. When the emitter
+        A change is stored as pending in the same transaction as its sample. When the emitter
         raises, this raises too, and a later sample that is not ``ok`` sends the notice."""
         async with self._lock:
             previous = await self._store.disk_sample_latest()
             row = await anyio.to_thread.run_sync(self._measure)
             level = self._level(row)
+            marker = None
             if level != "ok" and level != ("ok" if previous is None else self._level(previous)):
                 stamp = row.ts.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
-                await self._mark(row.ts, f"disk_warning:{stamp}", sent=False)
-            await self._store.disk_sample_insert(row)
+                marker = self._marker(row.ts, f"disk_warning:{stamp}", sent=False)
+            await self._store.disk_sample_insert(row, marker=marker)
             await self._store.disk_samples_prune(row.ts)
             if level != "ok":
                 await self._send_pending(row, level)
@@ -185,12 +186,11 @@ class DiskService:
             return
         # The same key on every attempt, so ``NotifyService`` stores one notice.
         await self._emit(self._notice(row, level, marker.detail))
-        await self._mark(row.ts, marker.detail, sent=True)
+        await self._store.maintenance_run_put(self._marker(row.ts, marker.detail, sent=True))
 
-    async def _mark(self, ts: datetime, key: str, *, sent: bool) -> None:
-        await self._store.maintenance_run_put(
-            MaintenanceRunRow(ts=ts, check_name=NOTICE_CHECK, ok=sent, detail=key)
-        )
+    @staticmethod
+    def _marker(ts: datetime, key: str, *, sent: bool) -> MaintenanceRunRow:
+        return MaintenanceRunRow(ts=ts, check_name=NOTICE_CHECK, ok=sent, detail=key)
 
     async def latest(self) -> DiskSample | None:
         """The ``DiskPort`` of ``HealthService``; its ``cache_bytes`` is the cache total."""
