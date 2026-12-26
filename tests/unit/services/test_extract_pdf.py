@@ -5,13 +5,14 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
+from unittest.mock import Mock
 
 import pymupdf
 import pytest
 
 from research_mcp.core.errors import ErrorCode, ToolError
 from research_mcp.platform.stores import CACHE_MIGRATIONS, Database, Migrator
-from research_mcp.platform.workers import WorkerRunner
+from research_mcp.platform.workers import TaskFailed, WorkerRunner
 from research_mcp.services.cache import (
     ChunksRepo,
     DocumentRow,
@@ -199,6 +200,34 @@ def test_outline_title_missing_from_the_page_keeps_the_order(tmp_path: Path) -> 
 
 
 @pytest.mark.parametrize(
+    "sentence",
+    ["References to earlier studies are common.", "Referencesand other joined words."],
+    ids=["sentence", "longer-word"],
+)
+def test_heading_line_wins_over_a_line_that_starts_with_the_title(
+    tmp_path: Path, sentence: str
+) -> None:
+    text = f"Discussion\n{sentence}\nMore discussion.\n7. References\n[1] A paper."
+    toc = [[1, "Discussion", 1], [1, "References", 1]]
+
+    result = extract_pdf(_pdf(tmp_path, [text], toc))
+
+    assert result["sections"][1] == {
+        "title": "References",
+        "page": 1,
+        "char_start": result["text_by_page"][0].index("7. References"),
+    }
+
+
+def test_heading_that_shares_its_line_is_still_found(tmp_path: Path) -> None:
+    pages = ["Preface\nAbstract. We measured things."]
+
+    result = extract_pdf(_pdf(tmp_path, pages, [[1, "Abstract", 1]]))
+
+    assert result["sections"][0]["char_start"] == len("Preface\n")
+
+
+@pytest.mark.parametrize(
     "heading", ["References", "REFERENCES", "7. References", "VI. Bibliography", "Works Cited"]
 )
 def test_references_heading_is_tagged_without_an_outline(tmp_path: Path, heading: str) -> None:
@@ -214,14 +243,18 @@ def test_references_heading_is_tagged_without_an_outline(tmp_path: Path, heading
 def test_page_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = _pdf(tmp_path, ["a", "b", "c"])
     assert extract_pdf(path, max_pages=3)["page_count"] == 3
+    # Calls are recorded, not raised: extract_pdf turns any error into extract_failed.
+    load_page, get_text = Mock(), Mock()
+    monkeypatch.setattr(pymupdf.Document, "load_page", load_page)
+    monkeypatch.setattr(pymupdf.Page, "get_text", get_text)
 
-    def unread(*args: object, **kwargs: object) -> None:
-        raise AssertionError("a page was read")
+    with pytest.raises(TaskFailed) as raised:
+        extract_pdf(path, max_pages=2)
 
-    monkeypatch.setattr(pymupdf.Page, "get_text", unread)
-    monkeypatch.setattr(pymupdf.Document, "load_page", unread)
-
-    _refused(path, max_pages=2)
+    assert raised.value.code is ErrorCode.EXTRACT_FAILED
+    assert raised.value.reason == "page_cap"
+    load_page.assert_not_called()
+    get_text.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -237,16 +270,31 @@ async def test_page_cap_reason_reaches_the_log_from_the_worker(
     assert [getattr(record, "reason", None) for record in caplog.records] == ["page_cap"]
 
 
-def test_encrypted_pdf_is_extract_failed(tmp_path: Path) -> None:
-    _refused(
-        _pdf(
-            tmp_path,
-            ["secret"],
-            encryption=pymupdf.PDF_ENCRYPT_AES_256,
-            user_pw="user",
-            owner_pw="owner",
-        )
+@pytest.mark.parametrize("user_pw", ["user", ""], ids=["user-password", "owner-password-only"])
+def test_encrypted_pdf_is_extract_failed(tmp_path: Path, user_pw: str) -> None:
+    path = _pdf(
+        tmp_path,
+        ["secret"],
+        encryption=pymupdf.PDF_ENCRYPT_AES_256,
+        user_pw=user_pw,
+        owner_pw="owner",
     )
+
+    _refused(path)
+
+
+@pytest.mark.parametrize("pages", [["Readable words"], [""]], ids=["text", "no-text"])
+def test_repaired_pdf_is_extract_failed(tmp_path: Path, pages: list[str]) -> None:
+    path = Path(_pdf(tmp_path, pages))
+    data = path.read_bytes()
+    # Point the cross-reference offset nowhere, so that MuPDF has to rebuild the table.
+    start = data.rindex(b"startxref")
+    path.write_bytes(data[:start] + b"startxref\n1\n%%EOF\n")
+    with pymupdf.open(path) as doc:
+        assert doc.is_repaired
+        assert doc[0].get_text().strip() == pages[0]
+
+    _refused(str(path))
 
 
 @pytest.mark.parametrize(

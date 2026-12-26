@@ -223,14 +223,17 @@ def extract_html(path: str) -> ExtractionResult:
 
 
 def _heading_start(text: str, title: str, after: int) -> int:
-    """Where the line that begins with ``title`` starts, searching from ``after``.
+    """Where the heading line of ``title`` starts, searching from ``after``.
 
-    A title that the page does not print stays at ``after``, so sections keep their order.
+    A line that is the whole title wins over one that only begins with it. A title that
+    the page does not print stays at ``after``, so sections keep their order.
     """
     words = r"\s+".join(re.escape(word) for word in title.split())
-    pattern = re.compile(rf"^[ \t]*{_NUMBERING}{words}", re.IGNORECASE | re.MULTILINE)
-    found = pattern.search(text, after)
-    return found.start() if found else after
+    for ending in (r"[ \t]*$", r"(?!\w)"):
+        pattern = rf"^[ \t]*{_NUMBERING}{words}{ending}"
+        if found := re.compile(pattern, re.IGNORECASE | re.MULTILINE).search(text, after):
+            return found.start()
+    return after
 
 
 def _pdf_sections(toc: list[list[object]], pages: list[str]) -> list[Section]:
@@ -258,8 +261,10 @@ def _pdf_sections(toc: list[list[object]], pages: list[str]) -> list[Section]:
 
 
 def _read_pdf(doc: pymupdf.Document, max_pages: int) -> tuple[list[str], list[Section]]:
-    # ``needs_pass`` is false for a file that only restricts printing or copying.
-    if not doc.is_pdf or doc.needs_pass or doc.page_count == 0:
+    # A file with only an owner password opens without one (``needs_pass`` is false), and
+    # its metadata still names the encryption.
+    encrypted = doc.needs_pass or (doc.metadata or {}).get("encryption")
+    if not doc.is_pdf or encrypted or doc.page_count == 0:
         raise extract_failed()
     if doc.page_count > max_pages:
         raise TaskFailed("page_cap")
@@ -267,10 +272,11 @@ def _read_pdf(doc: pymupdf.Document, max_pages: int) -> tuple[list[str], list[Se
         page.get_text("text", sort=True).rstrip()
         for page in map(doc.load_page, range(doc.page_count))
     ]
-    # A repaired file that yields no text is damaged, not a scan.
-    if doc.is_repaired and not any(pages):
+    toc = doc.get_toc()
+    # MuPDF repairs damaged files as it reads them, so this is checked after reading.
+    if doc.is_repaired:
         raise extract_failed()
-    return pages, _pdf_sections(doc.get_toc(), pages)
+    return pages, _pdf_sections(toc, pages)
 
 
 # @spec CACHE-17
