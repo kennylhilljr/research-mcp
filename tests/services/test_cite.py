@@ -743,6 +743,23 @@ async def test_cite_collection_exports_every_item(store: CacheStore) -> None:
     assert len(plain.items) == 1
 
 
+async def test_collection_member_without_a_snapshot_is_missing(store: CacheStore) -> None:
+    """@spec CACHE-63: a member with no row or no CSL object is listed as missing and is never
+    looked up as an identifier."""
+    async with store.db.write() as conn:
+        await conn.execute("UPDATE works SET csl_json = '[]' WHERE work_id = 'w3'")
+
+    async def members(name: str) -> list[str]:
+        return ["w1", "gone", "w3"]
+
+    resolve = Resolver()
+    cite = service(store, resolve=resolve, collection_members=members, doi_negotiation=False)
+    result, _ = await cite.cite(collection="thesis", format="csl-json")
+    assert resolve.calls == []
+    assert [i.work_id for i in result.items] == ["w1"]
+    assert result.missing == ["gone", "w3"]
+
+
 @pytest.mark.parametrize("enabled", [True, False])
 async def test_built_app_cites_a_collection(tmp_path: Path, enabled: bool) -> None:
     """@spec CACHE-63: ``build_app`` gives ``cite`` the collections and their feature flag."""

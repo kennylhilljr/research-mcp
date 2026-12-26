@@ -190,7 +190,9 @@ class CiteService:
         if collection is not None:
             entries.extend(await self._collection(collection, {e.work_id for e in entries}))
         # A work known only by a non-DOI id may still have a DOI once resolved.
-        await self._resolve_all([e for e in entries if e.csl is None and e.doi is None])
+        await self._resolve_all(
+            [e for e in entries if not e.resolved and e.csl is None and e.doi is None]
+        )
         with_doi = [e for e in entries if e.doi is not None]
         if self._negotiate_on:
             await self._negotiate_all(with_doi, format, style)
