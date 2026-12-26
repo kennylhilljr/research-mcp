@@ -11,6 +11,7 @@ import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
@@ -23,6 +24,7 @@ from research_mcp.core.ids import Identifier, IdentifierError
 from research_mcp.core.models import Author, AuthorRecord, OaLocation, Provenance, Work, WorkRecord
 from research_mcp.core.specs import RateSpec
 from research_mcp.platform.http import HttpClient
+from research_mcp.platform.stores import CACHE_MIGRATIONS, CacheStore, Database, Migrator
 from research_mcp.services.works import (
     Group,
     WorkLookupError,
@@ -122,7 +124,9 @@ class Harness:
 
         self.adapters.append((source, Scripted))
 
-    def service(self, **settings: Any) -> WorksService:
+    def service(
+        self, cache: CacheStore | None = None, summaries: Any = None, **settings: Any
+    ) -> WorksService:
         config = OfflineSettings(**settings)
         ctx = SourceContext(
             http=cast(Any, None),
@@ -138,7 +142,7 @@ class Harness:
             modules=[],
             extra_adapters=self.adapters,
         )
-        return WorksService(registry, config)
+        return WorksService(registry, config, cache=cache, summaries=summaries)
 
 
 def returns(record: WorkRecord | None) -> Get:
@@ -391,6 +395,92 @@ async def test_get_work_outage_is_not_not_found() -> None:
         "crossref": "error",
         "offline": "empty",
     }
+
+
+@pytest.mark.parametrize(
+    ("states", "expected"),
+    [
+        ((), "none"),
+        (("pinned",), "pinned"),
+        (("cached",), "cached"),
+        (("expiring",), "cached"),
+        (("kept",), "cached"),
+        (("archived",), "archived"),
+        (("discarded",), "discarded"),
+        # The order with several documents: pinned, cached, archived, discarded.
+        (("discarded", "archived", "kept", "pinned"), "pinned"),
+        (("discarded", "archived", "expiring"), "cached"),
+        (("discarded", "archived"), "archived"),
+    ],
+)
+async def test_get_work_cache_state_and_integrity(
+    tmp_path: Path, states: tuple[str, ...], expected: str
+) -> None:
+    """@spec SRCH-36: get_work reports the cache state of the stored work's documents and its
+    stored integrity status, and writes nothing."""
+    db = Database(tmp_path / "cache.db")
+    await db.open(Migrator(CACHE_MIGRATIONS))
+    try:
+        async with db.write() as conn:
+            await conn.execute(
+                "INSERT INTO works (work_id, work_type, title, title_key, csl_json,"
+                " integrity_status, created_at, updated_at)"
+                " VALUES ('w1', 'article', 'P', 'p', '{}', 'retracted', ?, ?)",
+                (NOW.isoformat(), NOW.isoformat()),
+            )
+            # Stored under the OpenAlex id only: not the id that is asked for.
+            await conn.execute(
+                "INSERT INTO identifiers (scheme, value, raw, work_id, source, first_seen_at)"
+                " VALUES ('openalex', 'W1', 'W1', 'w1', 'openalex', ?)",
+                (NOW.isoformat(),),
+            )
+        asked: list[list[str]] = []
+
+        async def summaries(work_ids: list[str]) -> dict[str, list[SimpleNamespace]]:
+            asked.append(work_ids)
+            return {work_id: [SimpleNamespace(state=s) for s in states] for work_id in work_ids}
+
+        harness = Harness()
+        record = rec("openalex", "W1", "P", ("doi", "10.1234/a"), ("openalex", "W1"))
+        harness.add(spec("openalex", "doi", "openalex"), returns(record))
+        store = CacheStore(db)
+        async with db.read() as conn:
+            changes = conn.total_changes
+
+        service = harness.service(cache=store, summaries=summaries)
+        for asked_id in ("doi:10.1234/a", "openalex:W1"):
+            found, _ = await service.get_work(asked_id)
+            assert (found.cache_state, found.integrity_status) == (expected, "retracted")
+        assert asked == [["w1"], ["w1"]]
+
+        # Without the injected function the state stays none.
+        found, _ = await harness.service(cache=store).get_work("doi:10.1234/a")
+        assert (found.cache_state, found.integrity_status) == ("none", "retracted")
+
+        async with db.read() as conn:
+            assert conn.total_changes == changes
+    finally:
+        await db.close()
+
+
+async def test_get_work_without_a_stored_work(tmp_path: Path) -> None:
+    """@spec SRCH-36: a work the cache does not hold is none and unknown."""
+    db = Database(tmp_path / "cache.db")
+    await db.open(Migrator(CACHE_MIGRATIONS))
+    try:
+
+        async def summaries(work_ids: list[str]) -> dict[str, list[SimpleNamespace]]:
+            raise AssertionError("there is no stored work to read documents for")
+
+        harness = Harness()
+        harness.add(
+            spec("crossref", "doi"), returns(rec("crossref", "c", "P", ("doi", "10.1234/a")))
+        )
+        service = harness.service(cache=CacheStore(db), summaries=summaries)
+        found, _ = await service.get_work("doi:10.1234/a")
+        assert (found.cache_state, found.integrity_status) == ("none", "unknown")
+    finally:
+        await db.close()
 
 
 def untrusted(source: str, content: str) -> dict[str, Any]:
