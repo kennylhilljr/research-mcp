@@ -11,13 +11,13 @@ and the embeddings are already inside ``cache.db``. A size that could not be rea
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import sqlite3
-import stat
 from collections.abc import Awaitable, Callable
 from contextlib import closing
-from datetime import UTC
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, Protocol
 from urllib.parse import quote
@@ -26,13 +26,22 @@ import anyio
 import anyio.to_thread
 
 from research_mcp.core.models import Clock
-from research_mcp.platform.stores import BUSY_TIMEOUT_MS, DiskSampleRow, StateStore
+from research_mcp.platform.stores import (
+    BUSY_TIMEOUT_MS,
+    DiskSampleRow,
+    MaintenanceRunRow,
+    StateStore,
+)
 from research_mcp.services.health import DiskSample
 from research_mcp.services.health_eval import HealthEvent
 from research_mcp.settings import Settings
 
 Level = Literal["ok", "warning", "critical"]
 
+# ``maintenance_runs.check_name``: ``ok`` is 0 while a level change is not yet notified and
+# ``detail`` is the dedupe key of its notice.
+NOTICE_CHECK = "disk_notice"
+_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _DBSTAT = "SELECT name, SUM(pgsize) FROM dbstat GROUP BY name"
 _INDEX_NAMES = "SELECT name FROM sqlite_master WHERE type = 'index'"
 _FTS_PREFIX = "chunks_fts_"
@@ -58,29 +67,39 @@ def _free_bytes(folder: Path) -> int:
     return shutil.disk_usage(folder).free
 
 
+def _dir_bytes(name: str, parent: int | None) -> int:
+    """The size of the regular files in the directory ``name`` of the open directory
+    ``parent``. Each directory is opened without following a link and scanned through its
+    descriptor; one that is gone, or is no longer a directory, counts as empty."""
+    try:
+        fd = os.open(name, _DIRECTORY, dir_fd=parent)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            return 0
+        raise
+    try:
+        total, folders = 0, []
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        folders.append(entry.name)
+                    elif entry.is_file(follow_symlinks=False):
+                        total += entry.stat(follow_symlinks=False).st_size
+                except FileNotFoundError:
+                    pass  # removed during the scan
+        return total + sum(_dir_bytes(folder, fd) for folder in folders)
+    finally:
+        os.close(fd)
+
+
 def _tree_bytes(root: Path) -> int | None:
     """The size of the regular files under ``root``. Links are neither followed nor
     counted; a missing folder is empty; None when a part cannot be read."""
-    total = 0
-    pending = [root]
     try:
-        if not stat.S_ISDIR(root.lstat().st_mode):
-            return 0
-        while pending:
-            with os.scandir(pending.pop()) as entries:
-                for entry in entries:
-                    try:
-                        if entry.is_dir(follow_symlinks=False):
-                            pending.append(Path(entry.path))
-                        elif entry.is_file(follow_symlinks=False):
-                            total += entry.stat(follow_symlinks=False).st_size
-                    except FileNotFoundError:
-                        pass  # removed during the scan
-    except FileNotFoundError:
-        return total
+        return _dir_bytes(str(root), None)
     except OSError:
         return None
-    return total
 
 
 def _database_bytes(path: Path) -> int | None:
@@ -144,16 +163,34 @@ class DiskService:
     async def sample(self) -> DiskSampleRow:
         """Write one sample, notify when the level changed and prune samples over 90 days.
 
-        The previous level comes from the last stored sample, so a restart repeats nothing."""
+        The previous level comes from the last stored sample, so a restart repeats nothing.
+        A change is recorded as pending before the sample is stored. When the emitter
+        raises, this raises too, and a later sample that is not ``ok`` sends the notice."""
         async with self._lock:
             previous = await self._store.disk_sample_latest()
             row = await anyio.to_thread.run_sync(self._measure)
-            await self._store.disk_sample_insert(row)
             level = self._level(row)
             if level != "ok" and level != ("ok" if previous is None else self._level(previous)):
-                await self._emit(self._notice(row, level))
+                stamp = row.ts.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+                await self._mark(row.ts, f"disk_warning:{stamp}", sent=False)
+            await self._store.disk_sample_insert(row)
             await self._store.disk_samples_prune(row.ts)
+            if level != "ok":
+                await self._send_pending(row, level)
             return row
+
+    async def _send_pending(self, row: DiskSampleRow, level: Level) -> None:
+        marker = await self._store.maintenance_run_latest(NOTICE_CHECK)
+        if marker is None or marker.ok or marker.detail is None:
+            return
+        # The same key on every attempt, so ``NotifyService`` stores one notice.
+        await self._emit(self._notice(row, level, marker.detail))
+        await self._mark(row.ts, marker.detail, sent=True)
+
+    async def _mark(self, ts: datetime, key: str, *, sent: bool) -> None:
+        await self._store.maintenance_run_put(
+            MaintenanceRunRow(ts=ts, check_name=NOTICE_CHECK, ok=sent, detail=key)
+        )
 
     async def latest(self) -> DiskSample | None:
         """The ``DiskPort`` of ``HealthService``; its ``cache_bytes`` is the cache total."""
@@ -173,7 +210,7 @@ class DiskService:
             return "warning"
         return "ok"
 
-    def _notice(self, row: DiskSampleRow, level: Level) -> HealthEvent:
+    def _notice(self, row: DiskSampleRow, level: Level, key: str) -> HealthEvent:
         free = [f for f in (row.free_cache_vol, row.free_archive_vol) if f is not None]
         if level == "critical":
             subject, body = "Disk space is critically low", "Free disk space is below the limit."
@@ -186,7 +223,7 @@ class DiskService:
             subject,
             "warning",
             "/ui/status",
-            f"disk_warning:{row.ts.astimezone(UTC).strftime('%Y%m%dT%H%M%SZ')}",
+            key,
             body=body,
         )
 

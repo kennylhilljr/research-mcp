@@ -5,7 +5,10 @@ Free space is injected; folder and database sizes are read from ``tmp_path``.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import os
+import shutil
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -176,3 +179,92 @@ async def test_samples_thresholds_and_notices(
     assert (await sample(disk)).free_archive_vol is None
     folder.folder = None
     assert (await sample(disk)).free_archive_vol is None
+
+
+def _after_first_scan(monkeypatch: pytest.MonkeyPatch, change: Callable[[list[str]], None]) -> None:
+    """Call ``change`` with the root's entry names once the root has been listed."""
+    scan, pending = os.scandir, [change]
+
+    @contextmanager
+    def scandir(target: Any) -> Iterator[Iterator[os.DirEntry[str]]]:
+        with scan(target) as found:
+            entries = list(found)
+            yield iter(entries)
+        if pending:
+            pending.pop()([entry.name for entry in entries])
+
+    monkeypatch.setattr(os, "scandir", scandir)
+
+
+def _files_service(tmp_path: Path, state: StateStore) -> DiskService:
+    async def emit(event: HealthEvent) -> None:
+        pass
+
+    settings = OfflineSettings(
+        paths={"state_dir": tmp_path, "data_dir": tmp_path, "model_cache_dir": tmp_path / "m"}
+    )
+    return DiskService(state, settings, FakeClock(NOW), emit, free_space=lambda _: 1 << 40)
+
+
+async def test_directory_swapped_for_a_link_is_not_followed(
+    tmp_path: Path, state: StateStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """@spec CACHE-46: a queued directory that becomes a link is not scanned."""
+    _write(tmp_path / "files" / "ab" / "one.pdf", 1000)
+    _write(tmp_path / "outside" / "big", 5000)
+
+    def swap(_: list[str]) -> None:
+        shutil.rmtree(tmp_path / "files" / "ab")
+        (tmp_path / "files" / "ab").symlink_to(tmp_path / "outside", target_is_directory=True)
+
+    _after_first_scan(monkeypatch, swap)
+    assert (await _files_service(tmp_path, state).sample()).files_bytes == 0
+
+
+async def test_vanished_directory_does_not_end_the_scan(
+    tmp_path: Path, state: StateStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """@spec CACHE-46: the siblings of a removed directory are still counted."""
+    for name in ("aa", "bb", "cc"):
+        _write(tmp_path / "files" / name / "one.pdf", 1000)
+
+    def remove(names: list[str]) -> None:
+        shutil.rmtree(tmp_path / "files" / names[0])
+        shutil.rmtree(tmp_path / "files" / names[-1])
+
+    _after_first_scan(monkeypatch, remove)
+    assert (await _files_service(tmp_path, state).sample()).files_bytes == 1000
+
+
+async def test_failed_notice_is_retried_and_does_not_skip_the_prune(
+    tmp_path: Path, state: StateStore
+) -> None:
+    """@spec CACHE-46: an undelivered level change is sent by a later sample, once."""
+    settings = OfflineSettings(
+        paths={"state_dir": tmp_path, "data_dir": tmp_path, "model_cache_dir": tmp_path / "m"},
+        disk={"free_warn_bytes": FREE_WARN, "free_crit_bytes": FREE_CRIT},
+    )
+    clock, events, failures = FakeClock(NOW), list[HealthEvent](), [OSError("no"), OSError("no")]
+    attempted: list[str] = []
+
+    async def emit(event: HealthEvent) -> None:
+        attempted.append(event.dedupe_key)
+        if failures:
+            raise failures.pop()
+        events.append(event)
+
+    async def sample() -> None:
+        clock.advance(900)  # a new service each time: the retry survives a restart
+        await DiskService(state, settings, clock, emit, free_space=lambda _: CRIT).sample()
+
+    await state.disk_sample_insert(DiskSampleRow(ts=NOW - timedelta(days=91)))
+    for _ in range(2):
+        with pytest.raises(OSError):
+            await sample()
+    async with state.db.read() as conn:
+        cursor = await conn.execute("SELECT COUNT(*) FROM disk_samples")
+        assert await cursor.fetchone() == (2,)  # both samples stored, the old one pruned
+    await sample()
+    await sample()
+    assert [e.subject for e in events] == ["Disk space is critically low"]
+    assert len(attempted) == 3 and len(set(attempted)) == 1
