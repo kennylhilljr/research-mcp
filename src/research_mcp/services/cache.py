@@ -770,7 +770,13 @@ def _recipe_target(document: DocumentRow) -> _Target | None:
     kind = recipe.get("kind") or ("pdf" if document.kind == "pdf" else "html")
     return _Target(
         OaLocation.model_validate(
-            {"url": url, "source": source, "kind": kind, "license": document.license}
+            {
+                "url": url,
+                "source": source,
+                "kind": kind,
+                "license": document.license,
+                "version": recipe.get("version"),
+            }
         ),
         identifier=recipe.get("identifier", ""),
         prefer=recipe.get("prefer", []),
@@ -867,9 +873,10 @@ class CacheService:
         return await self._record(None, work, target, downloaded, pin)
 
     def _targets(self, work: Work, ident: Identifier, prefer: list[str]) -> list[_Target]:
-        """The locations of ``work``, best first; landing pages only after every file."""
+        """The locations of ``work``, best first: by ``prefer``, then files before landing
+        pages, then the order of CACHE-FR-1."""
 
-        def order(location: OaLocation) -> tuple[bool, int, int, int]:
+        def order(location: OaLocation) -> tuple[int, bool, int, int]:
             registered = self._registry.get(location.source)
             kind = (registered.spec.instance_of if registered else None) or location.source
             group = _SOURCE_CLASS.get(kind, "")
@@ -878,7 +885,7 @@ class CacheService:
                 len(prefer),
             )
             rank = _PREFERENCE.index(group) if group else len(_PREFERENCE)
-            return location.kind == "landing", wanted, rank, _KINDS[location.kind]
+            return wanted, location.kind == "landing", rank, _KINDS[location.kind]
 
         landing = next((x.url for x in work.oa_locations if x.kind == "landing"), None)
         return [
@@ -922,12 +929,14 @@ class CacheService:
         return downloaded
 
     async def _drop_unused(self, downloaded: DownloadedFile) -> None:
-        """Remove a downloaded file that no document records."""
+        """Remove a downloaded file unless a document uses it. A file row that only shares the
+        hash does not: it stays, without its path, when its file leaves the cache."""
         # Under the write lock, so no document can be recorded between check and removal.
         async with self.db.write() as conn:
-            used = await _all(conn, "SELECT 1 FROM files WHERE sha256 = ?", (downloaded.sha256,))
+            path = downloaded.storage_path
+            used = await _all(conn, "SELECT 1 FROM files WHERE storage_path = ? LIMIT 1", (path,))
             if not used:
-                await anyio.Path(downloaded.storage_path).unlink(missing_ok=True)
+                await anyio.Path(path).unlink(missing_ok=True)
 
     async def _record(
         self,
@@ -949,9 +958,15 @@ class CacheService:
             "source": location.source,
             "prefer": target.prefer,
             "kind": location.kind,
+            "version": location.version,
         }
         async with self.db.write() as conn:
-            if work is not None:
+            if location.source == CALLER_SOURCE and work is not None:
+                # The work of a bare URL knows nothing, so it never updates a stored one.
+                url = work.ids[0]
+                known = await self.works_repo.find_by_identifier(url.scheme, url.value, conn=conn)
+                work_id = known.work_id if known else None
+            if work is not None and work_id is None:
                 work_id = await self.works_repo.upsert(conn, work, now=now)
             # A fetch under another identifier of the work may have stored it meanwhile.
             stored = str(work_id)  # the caller gives one of ``work`` and ``work_id``
