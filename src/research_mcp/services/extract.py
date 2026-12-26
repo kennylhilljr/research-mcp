@@ -1,7 +1,7 @@
 """Text extraction from stored documents (LLD-cache-v2 5.3).
 
 The functions take a file path and return JSON-friendly data, so they run as worker tasks.
-HTML is here; ``extract_pdf`` returns the same ``ExtractionResult``.
+``extract_pdf`` needs the optional ``pdf`` extra and imports PyMuPDF only when it runs.
 """
 
 from __future__ import annotations
@@ -11,11 +11,15 @@ import re
 from collections.abc import Iterator
 from importlib.metadata import version
 from pathlib import Path
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 from selectolax.lexbor import LexborHTMLParser, LexborNode
 
-from research_mcp.platform.workers import extract_failed
+from research_mcp.core.errors import ToolError
+from research_mcp.platform.workers import TaskFailed, extract_failed
+
+if TYPE_CHECKING:
+    import pymupdf
 
 _DROPPED = frozenset({"nav", "header", "footer", "script", "style"})
 _HEADINGS = frozenset({"h1", "h2", "h3"})
@@ -28,6 +32,16 @@ _BLOCKS = _HEADINGS | frozenset(
 _CONTENT_CHARSET = re.compile(r"charset\s*=\s*[\"']?\s*([^\s\"';]+)", re.IGNORECASE)
 _CHARSET_SCAN_BYTES = 4096
 _BREAK = "\n\n"
+# The default of ``limits.pdf_pages``; the caller passes the configured value.
+PDF_PAGES = 500
+# A heading may carry a number: "2", "2.1.", "IV." or "A.".
+_NUMBERING = r"(?:(?:\d+(?:\.\d+)*\.?|[IVXLC]+\.|[A-Z]\.)[ \t]+)?"
+_REFERENCES = r"(?:references(?:[ \t]+and[ \t]+notes)?|bibliography|works cited|literature cited)"
+_REFERENCES_TITLE = re.compile(_NUMBERING + _REFERENCES, re.IGNORECASE)
+# A whole line of page text, so that "references" in running text is not a heading.
+_REFERENCES_LINE = re.compile(
+    rf"^[ \t]*{_NUMBERING}{_REFERENCES}[ \t]*$", re.IGNORECASE | re.MULTILINE
+)
 
 
 class Section(TypedDict):
@@ -204,5 +218,90 @@ def extract_html(path: str) -> ExtractionResult:
             "parser": "selectolax",
             "parser_version": version("selectolax"),
         }
+    except Exception:  # noqa: BLE001 (any input must end as a clean failure)
+        raise extract_failed() from None
+
+
+def _heading_start(text: str, title: str, after: int) -> int:
+    """Where the heading line of ``title`` starts, searching from ``after``.
+
+    A line that is the whole title wins over one that only begins with it. A title that
+    the page does not print stays at ``after``, so sections keep their order.
+    """
+    words = r"\s+".join(re.escape(word) for word in title.split())
+    for ending in (r"[ \t]*$", r"(?!\w)"):
+        pattern = rf"^[ \t]*{_NUMBERING}{words}{ending}"
+        if found := re.compile(pattern, re.IGNORECASE | re.MULTILINE).search(text, after):
+            return found.start()
+    return after
+
+
+def _pdf_sections(toc: list[list[object]], pages: list[str]) -> list[Section]:
+    """The outline as sections, with the references section titled ``References``."""
+    sections: list[Section] = []
+    previous: dict[int, int] = {}
+    for _, raw, number in toc:
+        title = " ".join(str(raw).split())
+        # An entry without a target in the document has page -1.
+        if not title or not isinstance(number, int) or not 1 <= number <= len(pages):
+            continue
+        start = _heading_start(pages[number - 1], title, previous.get(number, 0))
+        previous[number] = start
+        if _REFERENCES_TITLE.fullmatch(title):
+            title = "References"
+        sections.append({"title": title, "page": number, "char_start": start})
+    if not any(section["title"] == "References" for section in sections):
+        # No outline entry names them: take the last such heading in the text.
+        for number in range(len(pages), 0, -1):
+            if found := list(_REFERENCES_LINE.finditer(pages[number - 1])):
+                start = found[-1].start()
+                sections.append({"title": "References", "page": number, "char_start": start})
+                break
+    return sorted(sections, key=lambda section: (section["page"], section["char_start"]))
+
+
+def _read_pdf(doc: pymupdf.Document, max_pages: int) -> tuple[list[str], list[Section]]:
+    # A file with only an owner password opens without one (``needs_pass`` is false), and
+    # its metadata still names the encryption.
+    encrypted = doc.needs_pass or (doc.metadata or {}).get("encryption")
+    if not doc.is_pdf or encrypted or doc.page_count == 0:
+        raise extract_failed()
+    if doc.page_count > max_pages:
+        raise TaskFailed("page_cap")
+    pages = [
+        page.get_text("text", sort=True).rstrip()
+        for page in map(doc.load_page, range(doc.page_count))
+    ]
+    toc = doc.get_toc()
+    # MuPDF repairs damaged files as it reads them, so this is checked after reading.
+    if doc.is_repaired:
+        raise extract_failed()
+    return pages, _pdf_sections(toc, pages)
+
+
+# @spec CACHE-17
+# @spec CACHE-18
+def extract_pdf(path: str, max_pages: int = PDF_PAGES) -> ExtractionResult:
+    """The text of a stored PDF file by page, with the sections of its outline.
+
+    ``needs_ocr`` is set when no page has text. Raises ``ToolError(EXTRACT_FAILED)`` for an
+    encrypted, malformed or unreadable file, and for one of more than ``max_pages`` pages,
+    which is refused before any page is read.
+    """
+    import pymupdf
+
+    try:
+        with pymupdf.open(path, filetype="pdf") as doc:  # type: ignore[no-untyped-call]
+            pages, sections = _read_pdf(doc, max_pages)
+        return {
+            "text_by_page": pages,
+            "sections": sections,
+            "page_count": len(pages),
+            "needs_ocr": not any(pages),
+            "parser": "pymupdf",
+            "parser_version": version("pymupdf"),
+        }
+    except ToolError:
+        raise
     except Exception:  # noqa: BLE001 (any input must end as a clean failure)
         raise extract_failed() from None

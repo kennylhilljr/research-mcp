@@ -37,6 +37,9 @@ SAMPLE_SECONDS = 1.0
 MAX_OUTPUT_BYTES = 64 * 1024**2
 # How long to wait for a killed child's stdout to close.
 DRAIN_SECONDS = 5.0
+# The reasons a task may report with ``TaskFailed``. Only these reach the log, so a child
+# cannot put document text there.
+TASK_REASONS = ("page_cap",)
 
 # Task name to module and function. The modules are imported only when a task runs.
 TASKS: Mapping[str, tuple[str, str]] = {
@@ -71,6 +74,15 @@ def extract_failed() -> ToolError:
         "The extraction worker failed",
         correlation_id=correlation_id.get() or "",
     )
+
+
+class TaskFailed(ToolError):
+    """``extract_failed`` with a reason code from ``TASK_REASONS`` for the log."""
+
+    def __init__(self, reason: str) -> None:
+        failed = extract_failed()
+        super().__init__(failed.code, failed.message, correlation_id=failed.correlation_id)
+        self.reason = reason
 
 
 def sample_rss(pid: int) -> int:
@@ -249,6 +261,8 @@ def _parse_result(output: bytearray) -> Any:
         reply = json.loads(output, parse_float=_finite, parse_constant=_finite)
     except (ValueError, RecursionError):
         raise _Failed("invalid_output") from None
+    if isinstance(reply, dict) and set(reply) == {"failed"} and reply["failed"] in TASK_REASONS:
+        raise _Failed(reply["failed"])
     if not isinstance(reply, dict) or set(reply) != {"result"}:
         raise _Failed("invalid_output")
     return reply["result"]
@@ -276,8 +290,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     os.dup2(null_fd, 1)
     request = json.loads(sys.stdin.buffer.read())
     _limit_cpu(request["cpu_seconds"])
-    result = resolve_task(arguments[0])(**request["input"])
-    reply = encode_result({"result": result})
+    # Run as ``__main__``, this file is not the module the tasks import ``TaskFailed`` from.
+    from research_mcp.platform.workers import TaskFailed
+
+    try:
+        reply = encode_result({"result": resolve_task(arguments[0])(**request["input"])})
+    except TaskFailed as failure:
+        reply = encode_result({"failed": failure.reason})
     with os.fdopen(reply_fd, "wb") as out:
         out.write(reply.encode())
     return 0
