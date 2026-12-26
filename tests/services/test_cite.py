@@ -17,12 +17,14 @@ import anyio
 import httpx
 import pytest
 
+from research_mcp.app import build_app
 from research_mcp.core.envelope import SourceStatus, Untrusted
 from research_mcp.core.errors import ErrorCode, HttpError, ToolError
 from research_mcp.core.ids import Identifier, IdentifierError
 from research_mcp.core.models import Author, CallRecord, JsonValue, TextResponse, Work
 from research_mcp.core.specs import RateSpec
 from research_mcp.platform.http import HttpClient
+from research_mcp.platform.secrets import FakeProvider
 from research_mcp.platform.stores import CACHE_MIGRATIONS, CacheStore, Database, Migrator
 from research_mcp.services import cite as cite_module
 from research_mcp.services.cite import (
@@ -34,12 +36,14 @@ from research_mcp.services.cite import (
     to_bibtex,
     to_ris,
 )
+from research_mcp.services.lifecycle import CollectionsRepo, LifecycleService
 from research_mcp.services.works import WorkLookupError
-from research_mcp.settings import Settings
+from research_mcp.settings import CacheSettings, Settings
 from research_mcp.sources import doi_resolver
 from research_mcp.sources.base import Capability, SourceContext, SourceSpec
 from research_mcp.sources.registry import SourceRegistry
 from research_mcp.testing.clock import FakeClock, FakeSleeper
+from research_mcp.testing.notifier import FakeNotifier
 
 T0 = datetime(2026, 12, 17, 9, tzinfo=UTC)
 
@@ -688,23 +692,94 @@ async def test_arguments_rejected_before_any_lookup(store: CacheStore) -> None:
 
 
 async def test_collection_members_are_cited(store: CacheStore) -> None:
-    """A collection's members join the ids (once each); without the collection service a
-    collection is ``unconfigured``."""
+    """A collection's members (work ids) join the ids, each work once; without the collection
+    service a collection is ``unconfigured``."""
     asked: list[str] = []
 
     async def members(name: str) -> list[str]:
         asked.append(name)
-        return ["arxiv:2401.00001", "doi:10.1234/abc", "arxiv:2401.00001"]
+        return ["w2", "w1", "w2"]
 
     cite = service(store, collection_members=members, doi_negotiation=False)
     result, _ = await cite.cite(["doi:10.1234/abc"], collection="thesis", format="csl-json")
-    assert [i.id for i in result.items] == ["doi:10.1234/abc", "arxiv:2401.00001"]
+    assert [i.id for i in result.items] == ["doi:10.1234/abc", "w2"]
     assert asked == ["thesis"]
     only, _ = await cite.cite(collection="thesis", format="csl-json")
     assert [i.work_id for i in only.items] == ["w2", "w1"]
     with pytest.raises(ToolError) as caught:
         await service(store).cite(collection="thesis")
     assert caught.value.code is ErrorCode.UNCONFIGURED
+
+
+async def test_cite_collection_exports_every_item(store: CacheStore) -> None:
+    """@spec CACHE-63: every member of the collection is exported, in the order added."""
+    lifecycle = LifecycleService(store.db, clock=FakeClock(T0), settings=CacheSettings())
+    await lifecycle.collections("create", "thesis", ["w3", "arxiv:2401.00001", "w1"])
+    resolve = Resolver()
+    http = ScriptedHttp(via_agency(refuse))
+    members = CollectionsRepo(store.db).members
+    cite = service(store, http, resolve, collection_members=members)
+
+    for format in ("bibtex", "csl-json", "ris"):
+        result, _ = await cite.cite(collection="thesis", format=format)
+        assert [(i.id, i.work_id) for i in result.items] == [
+            ("w3", "w3"),
+            ("w2", "w2"),
+            ("w1", "w1"),
+        ]
+        assert result.missing == []
+    assert resolve.calls == []
+    # A member with a DOI is still negotiated.
+    assert any("10.1234" in url for url, _, _ in http.calls)
+
+    with pytest.raises(ToolError) as caught:
+        await cite.cite(collection="nope")
+    assert caught.value.code is ErrorCode.NOT_FOUND
+    off = service(store, collection_members=members, collections_enabled=False)
+    with pytest.raises(ToolError) as caught:
+        await off.cite(["doi:10.1234/abc"], collection="thesis")
+    assert caught.value.code is ErrorCode.DISABLED
+    plain, _ = await off.cite(["doi:10.1234/abc"])
+    assert len(plain.items) == 1
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_built_app_cites_a_collection(tmp_path: Path, enabled: bool) -> None:
+    """@spec CACHE-63: ``build_app`` gives ``cite`` the collections and their feature flag."""
+    settings = OfflineSettings(
+        paths={
+            "state_dir": tmp_path / "state",
+            "data_dir": tmp_path / "state" / "cache",
+            "model_cache_dir": tmp_path / "models",
+            "log_dir": tmp_path / "logs",
+        },
+        cite={"doi_negotiation": False},
+        cache={"collections_enabled": enabled},
+    )
+    settings.paths.create_directories()
+    clock = FakeClock(T0)
+    app = build_app(
+        settings,
+        secrets=FakeProvider({"DAEMON_TOKEN": "daemon-token-0123456789abcdefghijklmnopqrstuv"}),
+        adapters=[],
+        clock=clock,
+        sleeper=FakeSleeper(clock),
+        notifier=FakeNotifier(),
+    )
+    async with app.router.lifespan_context(app):
+        runtime = app.state.runtime
+        db = runtime.cache.db
+        await put_work(db, "w1", ARTICLE)
+        await LifecycleService(db, clock=clock, settings=CacheSettings()).collections(
+            "create", "thesis", ["w1"]
+        )
+        if enabled:
+            result, _ = await runtime.services.cite.cite(collection="thesis")
+            assert [i.work_id for i in result.items] == ["w1"]
+        else:
+            with pytest.raises(ToolError) as caught:
+                await runtime.services.cite.cite(collection="thesis")
+            assert caught.value.code is ErrorCode.DISABLED
 
 
 def test_serializers_escape_and_stay_on_one_line() -> None:

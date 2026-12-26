@@ -90,7 +90,9 @@ class CiteResult(BaseModel):
 
 
 class WorkRows(Protocol):
-    """The ``CacheStore`` lookup ``cite`` reads (LLD-search-v4 3; M1-31)."""
+    """The ``CacheStore`` lookups ``cite`` reads (LLD-search-v4 3; M1-31)."""
+
+    async def work_get(self, work_id: str) -> WorkCiteRow | None: ...
 
     async def work_by_identifier(self, scheme: str, value: str) -> WorkCiteRow | None: ...
 
@@ -111,7 +113,7 @@ def citeproc_installed() -> bool:
 @dataclass
 class _Entry:
     id: str
-    ident: Identifier
+    ident: Identifier | None  # None for a collection member, which is a work id
     work_id: str | None = None
     csl: dict[str, JsonValue] | None = None
     text: str | None = None
@@ -121,7 +123,7 @@ class _Entry:
 
     @property
     def doi(self) -> str | None:
-        if self.ident.scheme == "doi":
+        if self.ident is not None and self.ident.scheme == "doi":
             return self.ident.value
         value = (self.csl or {}).get("DOI")
         if not isinstance(value, str):
@@ -142,24 +144,27 @@ class CiteService:
         resolve: Resolve,
         *,
         collection_members: Members | None = None,
+        collections_enabled: bool = True,
         doi_negotiation: bool = True,
         deadline_s: float = 8.0,
         text_formatter: TextFormatter | None = None,
         text_available: Callable[[], bool] = citeproc_installed,
     ) -> None:
-        """``resolve`` is ``WorksService.get_work``; ``collection_members`` is the cache
-        component's collection lookup (M2), absent until then; ``doi_negotiation`` is the
-        ``cite.doi_negotiation`` setting, on by default (LLD-search-v5 7.2)."""
+        """``resolve`` is ``WorksService.get_work``; ``collection_members`` is
+        ``CollectionsRepo.members`` and ``collections_enabled`` the
+        ``cache.collections_enabled`` setting (LLD-cache-v2 5.9, 7); ``doi_negotiation`` is
+        the ``cite.doi_negotiation`` setting, on by default (LLD-search-v5 7.2)."""
         self._works = works
         self._http = http
         self._resolve = resolve
         self._members = collection_members
+        self._collections_enabled = collections_enabled
         self._negotiate_on = doi_negotiation
         self._deadline_s = deadline_s
         self._format_text = text_formatter or format_text
         self._text_available = text_available
 
-    # @spec SRCH-32
+    # @spec SRCH-32, CACHE-63
     async def cite(
         self,
         ids: Sequence[str] = (),
@@ -169,16 +174,21 @@ class CiteService:
     ) -> tuple[CiteResult, list[str]]:
         """Format ``ids`` plus the members of ``collection``; return the result and warnings.
 
+        A member's item is identified by its work id, and a work also named in ``ids`` is
+        cited once. ``MAX_IDS`` bounds ``ids`` only: every member is exported.
+
         Raises ``ToolError(invalid_argument)`` for an unknown format or style, no ids, or
         more than ``MAX_IDS``, and ``IdentifierError`` for an id that does not parse, all
-        before any lookup. An id with no work goes to ``missing`` and does not fail the call.
+        before any lookup; ``disabled`` for a collection while collections are off, and
+        ``not_found`` for an unknown one. An id with no work goes to ``missing`` and does not
+        fail the call.
         """
         self._validate(ids, collection, format, style)
         entries = [_Entry(raw, parse_any(raw)) for raw in _unique(ids)]
-        if collection is not None:
-            entries.extend(await self._collection(collection, {e.id for e in entries}))
         for entry in entries:
             await self._stored(entry)
+        if collection is not None:
+            entries.extend(await self._collection(collection, {e.work_id for e in entries}))
         # A work known only by a non-DOI id may still have a DOI once resolved.
         await self._resolve_all([e for e in entries if e.csl is None and e.doi is None])
         with_doi = [e for e in entries if e.doi is not None]
@@ -208,6 +218,8 @@ class CiteService:
             raise ToolError(ErrorCode.INVALID_ARGUMENT, f"At most {MAX_IDS} ids per call")
         if not ids and collection is None:
             raise ToolError(ErrorCode.INVALID_ARGUMENT, "Give ids, a collection or both")
+        if collection is not None and not self._collections_enabled:
+            raise ToolError(ErrorCode.DISABLED, "Collections are disabled")
         if format == "text" and not self._text_available():
             raise ToolError(
                 ErrorCode.UNCONFIGURED, f"The text format needs the cite extra: {INSTALL_HINT}"
@@ -240,22 +252,21 @@ class CiteService:
             )
         return warnings
 
-    async def _collection(self, name: str, seen: set[str]) -> list[_Entry]:
+    async def _collection(self, name: str, seen: set[str | None]) -> list[_Entry]:
         # The name is only ever a key for the collection service, never a path (SEC-25).
         if self._members is None:
             raise ToolError(ErrorCode.UNCONFIGURED, "Collections are not available in this version")
         members = [m for m in _unique(await self._members(name)) if m not in seen]
-        return [_Entry(member, parse_any(member)) for member in members]
+        entries = [_Entry(member, None, resolved=True) for member in members]
+        for entry in entries:
+            _fill(entry, await self._works.work_get(entry.id))
+        return entries
 
     async def _stored(self, entry: _Entry) -> None:
         # Archived and discarded works are found too: the row outlives the files (SRCH-FR-23).
-        row = await self._works.work_by_identifier(entry.ident.scheme, entry.ident.value)
-        if row is None:
-            return
-        entry.work_id = row.work_id
-        csl = json.loads(row.csl_json)
-        if isinstance(csl, dict):
-            entry.csl = csl
+        if entry.ident is not None:
+            row = await self._works.work_by_identifier(entry.ident.scheme, entry.ident.value)
+            _fill(entry, row)
 
     async def _resolve_all(self, entries: Sequence[_Entry]) -> None:
         if not entries:
@@ -357,6 +368,16 @@ class CiteService:
         # subprocess that is killed when the call is cancelled. WorkerRunner, with its memory
         # and wall-clock limits, arrives in M2 (LLD-platform-v3 5.5); this moves to it then.
         return await anyio.to_process.run_sync(format_text, csl, style, cancellable=True)
+
+
+def _fill(entry: _Entry, row: WorkCiteRow | None) -> None:
+    """The stored work id and CSL snapshot of ``entry``, when there is a row."""
+    if row is None:
+        return
+    entry.work_id = row.work_id
+    csl = json.loads(row.csl_json)
+    if isinstance(csl, dict):
+        entry.csl = csl
 
 
 def _unique(ids: Iterable[str]) -> list[str]:
