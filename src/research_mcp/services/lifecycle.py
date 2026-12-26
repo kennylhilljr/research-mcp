@@ -9,7 +9,8 @@ puts a file where the committed rows say it belongs and only then changes ``stor
 that column, also of a purged or archived document, is the durable record of a file that is not
 settled yet: every ``trash_purge`` run settles what an interrupted or failed call left. A file
 that stays only because another document has the same bytes under another extension needs no
-record: its name holds the hash, and the last use of the hash removes every file of that name.
+record: its name is the hash with an extension of the downloader, and the last use of the hash
+removes the copies under all of these names.
 
 A pending archive request is ``archive_upload_state = 'pending'`` with the id of the request in
 ``archive_path``, on a document that is not archived yet. Once the copy is verified, the path of
@@ -42,6 +43,7 @@ from research_mcp.core.envelope import Untrusted
 from research_mcp.core.errors import ErrorCode, ToolError
 from research_mcp.core.ids import IdentifierError, parse_any
 from research_mcp.core.models import Clock
+from research_mcp.platform.download import EXTENSIONS
 from research_mcp.platform.stores import Database, MaintenanceRunRow, StateStore, _iso
 from research_mcp.services.cache import (
     NO_STATE,
@@ -73,6 +75,8 @@ NOTICE_LEAD = timedelta(hours=24)
 # stops a notice that was missed from being sent moments before the purge.
 NOTICE_MIN_AGE = timedelta(hours=12)
 _TITLE_CHARS = 100
+# Every extension of a stored file (``Downloader``).
+_STORED_EXTENSIONS = sorted({*EXTENSIONS.values(), "bin"})
 
 
 class Event(StrEnum):
@@ -708,8 +712,8 @@ class LifecycleService:
         Whether the file is needed depends on its hash alone. The rows change only where they
         record this very name: the same bytes may be stored under another extension too, and
         that path stays the record of a file that is not settled yet. Once the hash is unused,
-        its files that no row records any more go too. Their names are read from the disk, and
-        the path of this last document is cleared only after they are gone."""
+        its copies that no row records any more go too, under every name the downloader gives.
+        The path of this last document is cleared only after they are gone."""
         home, trashed = (
             self._ports.data_dir / folder / name[:2] / name for folder in ("files", "trash")
         )
@@ -724,9 +728,11 @@ class LifecycleService:
                 "SELECT storage_path FROM files WHERE sha256 = ? AND storage_path IS NOT NULL",
                 (sha256,),
             )
-            recorded = {_stored_name(sha256, path) for (path,) in rows} - {name}
-            folders = (home.parent, trashed.parent)
-            await anyio.to_thread.run_sync(_remove_unrecorded, sha256, folders, recorded)
+            recorded = {_stored_name(sha256, path) for (path,) in rows} | {name}
+            names = {f"{sha256}.{extension}" for extension in _STORED_EXTENSIONS} - recorded
+            copies = [path.with_name(n) for path in (home, trashed) for n in sorted(names)]
+            await anyio.to_thread.run_sync(_remove, home, trashed)
+            await anyio.to_thread.run_sync(_remove_copies, sha256, copies)
         else:
             keep, other = (home, trashed) if use == "live" else (trashed, home)
             settled = await anyio.to_thread.run_sync(_keep_one, keep, other)
@@ -999,10 +1005,17 @@ def _remove(*paths: Path) -> None:
         path.unlink(missing_ok=True)
 
 
-def _remove_unrecorded(sha256: str, folders: Sequence[Path], recorded: set[str]) -> None:
-    """Remove every stored file of the hash except the names in ``recorded``."""
-    found = [path for folder in folders for path in folder.glob(f"{sha256}.*")]
-    _remove(*(path for path in found if path.name not in recorded))
+def _remove_copies(sha256: str, paths: Sequence[Path]) -> None:
+    """Remove those of ``paths`` that hold the bytes of the hash. Only a missing file is passed
+    over: any other error is raised, so the caller tries again later."""
+    for path in paths:
+        try:
+            with path.open("rb") as file:
+                same = hashlib.file_digest(file, "sha256").hexdigest() == sha256
+        except FileNotFoundError:
+            continue
+        if same:
+            _remove(path)
 
 
 def _keep_one(keep: Path, other: Path) -> bool:

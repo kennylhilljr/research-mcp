@@ -642,6 +642,65 @@ async def test_a_file_kept_for_another_name_is_removed_with_the_last_use(
     assert (await cache.path("a"), await cache.path("b")) == (None, None)
 
 
+async def _before_the_last_purge(cache: Cache) -> None:
+    """<hash>.pdf of the purged "a" stays in the trash, and the next daily run purges "b" with
+    <hash>.bin, the last document of the hash."""
+    await cache.store("a")
+    await cache.store("b")
+    home = cache.home.with_suffix(".bin")
+    home.write_bytes(BYTES)
+    async with cache.db.write() as conn:
+        await conn.execute("UPDATE files SET storage_path = ? WHERE doc_id = 'b'", (str(home),))
+    await cache.discard("a")
+    cache.advance(2 * DAY)
+    await cache.discard("b")
+    cache.advance(4 * DAY)
+    for purged in (0, 1, 0):
+        assert await cache.daily() == purged
+        cache.advance(DAY)
+    assert (cache.trashed.exists(), await cache.path("a")) == (True, None)
+
+
+async def test_last_purge_is_repeated_when_the_trash_cannot_be_read(cache: Cache) -> None:
+    """@spec CACHE-36: no access to the folder is not taken for a folder without files."""
+    await _before_the_last_purge(cache)
+    trashed = cache.trashed.with_suffix(".bin")
+    shard = cache.trashed.parent
+    shard.chmod(0)
+    try:
+        assert await cache.daily() == 1
+    finally:
+        shard.chmod(0o700)
+    assert (cache.trashed.exists(), trashed.exists()) == (True, True)
+    assert await cache.path("b") == str(trashed)
+
+    cache.service = cache.start()
+    await cache.daily()
+    assert (cache.trashed.exists(), trashed.exists()) == (False, False)
+    assert await cache.path("b") is None
+
+
+async def test_last_purge_leaves_files_that_only_look_like_a_copy(cache: Cache) -> None:
+    """@spec CACHE-36: a file that shares the hash prefix goes only when it has a name that the
+    downloader gives and the bytes of the hash."""
+    await _before_the_last_purge(cache)
+    others = {
+        cache.trashed.with_name(f"{SHA}.pdf.bak"): b"notes",
+        cache.trashed.with_name(f"{SHA}.txt"): BYTES,
+        cache.trashed.with_suffix(".html"): b"<p>other bytes",
+        cache.home.with_name(f"{SHA}.pdf.bak"): BYTES,
+    }
+    for path, content in others.items():
+        path.write_bytes(content)
+
+    assert await cache.daily() == 1
+
+    assert {path: path.read_bytes() for path in others if path.exists()} == others
+    assert not cache.trashed.exists()
+    assert not cache.trashed.with_suffix(".bin").exists()
+    assert await cache.path("b") is None
+
+
 async def test_purge_leaves_unknown_files_in_the_trash(cache: Cache) -> None:
     """@spec CACHE-36: a file that no document ever had was never decided on."""
     unknown = cache.trashed.with_name(f"{'0' * 64}.pdf")
