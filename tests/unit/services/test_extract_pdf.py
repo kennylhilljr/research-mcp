@@ -12,7 +12,7 @@ import pytest
 
 from research_mcp.core.errors import ErrorCode, ToolError
 from research_mcp.platform.stores import CACHE_MIGRATIONS, Database, Migrator
-from research_mcp.platform.workers import TaskFailed, WorkerRunner
+from research_mcp.platform.workers import WorkerRunner
 from research_mcp.services.cache import (
     ChunksRepo,
     DocumentRow,
@@ -21,7 +21,9 @@ from research_mcp.services.cache import (
     FileRow,
 )
 from research_mcp.services.chunking import CHUNKER_VERSION, chunk
-from research_mcp.services.extract import ExtractionResult, extract_pdf
+from research_mcp.services.extract import ExtractionResult, run_extract_pdf
+from research_mcp.services.extract import extract_pdf as extract_pdf_task
+from research_mcp.testing.workers import FakeWorkerRunner
 
 
 def _pdf(
@@ -42,13 +44,20 @@ def _pdf(
     return str(path)
 
 
+def extract_pdf(path: str, **options: int) -> ExtractionResult:
+    """Run the task in this process on a file that is within the page cap."""
+    result = extract_pdf_task(path, **options)
+    assert "refused" not in result
+    return result
+
+
 def _titles(result: ExtractionResult) -> list[tuple[str, int]]:
     return [(section["title"], section["page"]) for section in result["sections"]]
 
 
-def _refused(path: str, **options: int) -> None:
+def _refused(path: str) -> None:
     with pytest.raises(ToolError) as raised:
-        extract_pdf(path, **options)
+        extract_pdf_task(path)
     assert raised.value.code is ErrorCode.EXTRACT_FAILED
 
 
@@ -248,11 +257,8 @@ def test_page_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pymupdf.Document, "load_page", load_page)
     monkeypatch.setattr(pymupdf.Page, "get_text", get_text)
 
-    with pytest.raises(TaskFailed) as raised:
-        extract_pdf(path, max_pages=2)
+    assert extract_pdf_task(path, max_pages=2) == {"refused": "page_cap"}
 
-    assert raised.value.code is ErrorCode.EXTRACT_FAILED
-    assert raised.value.reason == "page_cap"
     load_page.assert_not_called()
     get_text.assert_not_called()
 
@@ -262,12 +268,35 @@ async def test_page_cap_reason_reaches_the_log_from_the_worker(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     path = _pdf(tmp_path, ["a", "b"])
+    runner = WorkerRunner()
 
-    with caplog.at_level(logging.WARNING), pytest.raises(ToolError) as raised:
-        await WorkerRunner().run("extract_pdf", {"path": path, "max_pages": 1})
+    with caplog.at_level(logging.WARNING):
+        result = await run_extract_pdf(runner, path, max_pages=2)
+        assert result == extract_pdf(path)
+        assert caplog.records == []
+        with pytest.raises(ToolError) as raised:
+            await run_extract_pdf(runner, path, max_pages=1)
 
     assert raised.value.code is ErrorCode.EXTRACT_FAILED
-    assert [getattr(record, "reason", None) for record in caplog.records] == ["page_cap"]
+    [record] = caplog.records
+    assert record.getMessage() == "worker.failed"
+    assert vars(record)["operation"] == "extract_pdf"
+    assert vars(record)["error_code"] == "extract_failed"
+    assert vars(record)["reason"] == "page_cap"
+
+
+@pytest.mark.asyncio
+async def test_worker_failure_is_not_logged_as_page_cap(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    runner = FakeWorkerRunner(failure="crash")
+
+    with caplog.at_level(logging.WARNING), pytest.raises(ToolError) as raised:
+        await run_extract_pdf(runner, str(tmp_path / "doc.pdf"), max_pages=7)
+
+    assert raised.value.code is ErrorCode.EXTRACT_FAILED
+    assert caplog.records == []
+    assert runner.calls == [("extract_pdf", {"path": str(tmp_path / "doc.pdf"), "max_pages": 7})]
 
 
 @pytest.mark.parametrize("user_pw", ["user", ""], ids=["user-password", "owner-password-only"])
