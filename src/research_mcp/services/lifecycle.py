@@ -389,7 +389,7 @@ class LifecycleService:
             if changes is None:
                 return _refused(document.state)
             if event is Event.PURGE:
-                if not await self._may_purge(writer, document, now):
+                if not await self._may_purge(document, now):
                     return _refused(document.state)
                 await self._delete_text(writer, doc_id)
             if event is Event.ARCHIVE_VERIFIED:
@@ -652,7 +652,8 @@ class LifecycleService:
         period and bring its file back.
 
         A document whose file did not come back stays discarded, so the undo can be repeated:
-        ``not_found`` when no copy of the file exists, ``internal`` when it cannot be moved."""
+        ``not_found`` when no copy of the file exists or none is recorded, ``internal`` when
+        it cannot be moved."""
         _ = self._ports
         results = []
         for doc_id in doc_ids:
@@ -664,7 +665,10 @@ class LifecycleService:
                         doc_id, Event.RESTORE, decided_by=decided_by, channel=channel, conn=conn
                     )
                     if done.ok:
-                        for name in _stored_names(await self.documents.files(doc_id, conn=conn)):
+                        files = await self.documents.files(doc_id, conn=conn)
+                        if not files or any(f.storage_path is None for f in files):
+                            raise FileNotFoundError(doc_id)
+                        for name in _stored_names(files):
                             if not await self._settle(conn, name):
                                 raise FileNotFoundError(name)
             except FileNotFoundError:
@@ -697,7 +701,11 @@ class LifecycleService:
 
     async def _settle(self, conn: aiosqlite.Connection, name: str) -> bool:
         """``settle_file`` on the open transaction; raises ``OSError``. The write lock keeps
-        a document from starting to use the file meanwhile."""
+        a document from starting to use the file meanwhile.
+
+        Whether the file is needed depends on its hash alone. The rows change only where they
+        record this very name: the same bytes may be stored under another extension too, and
+        that path stays the record of a file that is not settled yet."""
         home, trashed = (
             self._ports.data_dir / folder / name[:2] / name for folder in ("files", "trash")
         )
@@ -715,15 +723,16 @@ class LifecycleService:
                 await _execute(
                     conn,
                     "UPDATE files SET storage_path = ? "
-                    "WHERE sha256 = ? AND storage_path IS NOT NULL",
-                    (str(keep), sha256),
+                    "WHERE sha256 = ? AND substr(storage_path, -length(?)) = ?",
+                    (str(keep), sha256, name, name),
                 )
         # A document that no longer needs the file is done with it.
         await _execute(
             conn,
-            "UPDATE files SET storage_path = NULL WHERE sha256 = ? AND doc_id IN "
+            "UPDATE files SET storage_path = NULL "
+            "WHERE sha256 = ? AND substr(storage_path, -length(?)) = ? AND doc_id IN "
             "(SELECT doc_id FROM documents WHERE state = 'archived' OR purged_at IS NOT NULL)",
-            (sha256,),
+            (sha256, name, name),
         )
         return settled
 
@@ -766,16 +775,13 @@ class LifecycleService:
         await self.trash_purge_notice(now)
         return purged
 
-    async def _may_purge(
-        self, conn: aiosqlite.Connection, document: DocumentRow, now: datetime
-    ) -> bool:
+    async def _may_purge(self, document: DocumentRow, now: datetime) -> bool:
         """Whether a person or agent decided this discard (CACHE-INV-1) and an earlier run
-        announced it. Without its trash ports the service cannot tell, so it refuses a
-        document that still has a stored file."""
-        if self._trash_ports is None:
-            return not _stored_names(await self.documents.files(document.doc_id, conn=conn))
+        announced it. Without its trash ports the service cannot tell, so it refuses."""
         until = document.trash_until
-        if until is None or (document.decided_by, document.decided_channel) not in _PEOPLE:
+        if self._trash_ports is None or until is None:
+            return False
+        if (document.decided_by, document.decided_channel) not in _PEOPLE:
             return False
         announced = await self._announced_at(document.doc_id, until)
         return announced is not None and now - announced >= NOTICE_MIN_AGE

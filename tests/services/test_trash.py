@@ -493,6 +493,96 @@ async def test_direct_purge_needs_the_decision_and_the_notice(cache: Cache) -> N
     assert cache.trashed.exists()  # "b" was never decided on
 
 
+@pytest.mark.parametrize("wired", [True, False])
+@pytest.mark.parametrize("decided", [("system", "system"), ("owner", "ui"), (None, None)])
+async def test_direct_purge_without_a_stored_path_is_refused(
+    cache: Cache, wired: bool, decided: tuple[str | None, str | None]
+) -> None:
+    """@spec CACHE-36: a purge without a decision or a notice deletes no text either."""
+    decided_by, channel = decided
+    await cache.store(
+        "a",
+        state="discarded",
+        discarded_at=NOW - 9 * DAY,
+        trash_until=NOW - DAY,
+        decided_by=decided_by,
+        decided_channel=channel,
+    )
+    async with cache.db.write() as conn:
+        await conn.execute("UPDATE files SET storage_path = NULL")
+    before = await cache.document("a")
+    service = cache.service
+    if not wired:
+        service = LifecycleService(cache.db, clock=cache.clock, settings=CacheSettings())
+
+    refused = await service.transition("a", Event.PURGE)
+
+    assert (refused.ok, refused.code) == (False, ErrorCode.INVALID_ARGUMENT)
+    assert await cache.document("a") == before
+    counts = [await cache.count(t) for t in ("chunks", "extractions", "embeddings", "outbox")]
+    assert counts == [2, 1, 2, 0]
+
+
+async def test_undo_without_a_recorded_path_is_not_reported_as_done(cache: Cache) -> None:
+    """@spec CACHE-36: no stored path means that no copy is known to restore."""
+    await cache.store("a")
+    await cache.discard("a")
+    cache.trashed.unlink()
+    async with cache.db.write() as conn:
+        await conn.execute("UPDATE files SET storage_path = NULL")
+    before = await cache.document("a")
+
+    for _ in range(2):  # the undo stays possible
+        (failed,) = await cache.service.undo_discard(["a"], **OWNER)
+        assert (failed.ok, failed.state, failed.code) == (
+            False,
+            "discarded",
+            ErrorCode.NOT_FOUND,
+        )
+    assert await cache.document("a") == before
+
+
+async def test_one_hash_under_two_names_is_settled_name_by_name(
+    cache: Cache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """@spec CACHE-36: removing <hash>.bin keeps the record of <hash>.pdf, so a crash between
+    the two leaves no file behind."""
+    await cache.store("a")
+    await cache.store("b")
+    home, trashed = cache.home.with_suffix(".bin"), cache.trashed.with_suffix(".bin")
+    home.write_bytes(BYTES)
+    async with cache.db.write() as conn:
+        await conn.execute("UPDATE files SET storage_path = ? WHERE doc_id = 'b'", (str(home),))
+    await cache.discard("a", "b")
+    await cache.service.trash_purge(NOW)
+    assert (await cache.path("a"), await cache.path("b")) == (str(cache.trashed), str(trashed))
+    assert (cache.trashed.exists(), trashed.exists()) == (True, True)
+    cache.advance(6 * DAY)
+    await cache.daily()
+    cache.advance(DAY)
+
+    settle = cache.service.settle_file
+    settled: list[str] = []
+
+    async def crash_on_the_second(name: str) -> bool:
+        if settled:
+            raise RuntimeError("crash")
+        settled.append(name)
+        return await settle(name)
+
+    monkeypatch.setattr(cache.service, "settle_file", crash_on_the_second)
+    with pytest.raises(RuntimeError, match="crash"):
+        await cache.daily()
+    assert settled == [trashed.name]
+    assert (cache.trashed.exists(), trashed.exists()) == (True, False)
+    assert (await cache.path("a"), await cache.path("b")) == (str(cache.trashed), None)
+
+    cache.service = cache.start()
+    await cache.daily()
+    assert not cache.trashed.exists()
+    assert await cache.path("a") is None
+
+
 async def test_purge_leaves_unknown_files_in_the_trash(cache: Cache) -> None:
     """@spec CACHE-36: a file that no document ever had was never decided on."""
     unknown = cache.trashed.with_name(f"{'0' * 64}.pdf")
