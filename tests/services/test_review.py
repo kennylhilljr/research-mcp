@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -10,13 +11,17 @@ from typing import Any
 import anyio
 import pytest
 
+from research_mcp.core.envelope import Untrusted
+from research_mcp.core.errors import ErrorCode, ToolError
 from research_mcp.core.models import JsonValue
 from research_mcp.platform.redact import Redactor
 from research_mcp.platform.stores import (
     CACHE_MIGRATIONS,
     STATE_MIGRATIONS,
+    CacheStore,
     Database,
     Migrator,
+    OutboxDrain,
     ReviewBatchRow,
     StateStore,
 )
@@ -554,3 +559,201 @@ async def test_ninety_simulated_days_without_answers_delete_nothing(
     assert len(batches) > 6
     assert len(review.notifier.runs) + len(review.http.posts) == 2 * len(batches)
     assert {e.kind for e in review.events} == {"review_batch_ready"}
+
+
+async def _work(cache: Cache, work_id: str, title: str, integrity: str) -> None:
+    csl = {
+        "type": "article-journal",
+        "title": title,
+        "author": [{"family": "Turing", "given": "Alan"}],
+        "issued": {"date-parts": [[1950]]},
+    }
+    async with cache.db.write() as conn:
+        await conn.execute(
+            "INSERT INTO works (work_id, work_type, title, title_key, csl_json, "
+            "integrity_status, created_at, updated_at) "
+            "VALUES (?, 'paper', ?, ?, ?, ?, ?, ?)",
+            (work_id, title, work_id, json.dumps(csl), integrity, NOW.isoformat(), NOW.isoformat()),
+        )
+
+
+async def test_review_items_show_citation_size_age_asks_access_and_integrity_change(
+    cache: Cache, review: Review
+) -> None:
+    """@spec CACHE-35: each item of the newest open batch shows its citation, size, age, times
+    asked, last access and integrity change."""
+    await cache.batch("older", NOW + 2 * DAY)
+    await cache.state.review_batch_insert(
+        ReviewBatchRow(batch_id="b1", created_at=NOW, closes_at=NOW + DAY, item_count=4)
+    )
+    await _work(cache, "w-retracted", "Computing Machinery", "retracted")
+    await _work(cache, "w-same", "Already corrected", "corrected")
+    await _work(cache, "w-unknown", "Not checked now", "unknown")
+    accessed = NOW - 5 * DAY
+    await cache.store("a", work_id="w-retracted", reask_count=2, last_accessed_at=accessed)
+    await cache.store("b", work_id="w-same", integrity_at_fetch="corrected")
+    await cache.store("c", work_id="w-unknown", integrity_at_fetch="ok", state="cached")
+    await cache.store("d", source="web")
+    await cache.store("other", "older")
+
+    found = await review.service.review_list()
+
+    assert (found.batch_id, found.created_at, found.closes_at, found.open) == (
+        "b1",
+        NOW,
+        NOW + DAY,
+        True,
+    )
+    first, same, unchecked, bare = found.items
+    assert first.title == Untrusted(source="cache", content="Computing Machinery")
+    assert first.citation.source == "cache"
+    for part in ("Turing, Alan", "Computing Machinery", "1950"):
+        assert part in first.citation.content
+    assert (first.doc_id, first.source, first.size_bytes, first.age_days) == ("a", "arxiv", 1, 120)
+    assert (first.times_asked, first.last_accessed_at) == (2, accessed)
+    assert first.integrity_change == "retracted since caching"
+    assert (same.integrity_change, same.last_accessed_at) == (None, None)
+    assert unchecked.integrity_change is None
+    assert (bare.doc_id, bare.source, bare.integrity_change) == ("d", "web", None)
+    assert bare.citation.content.startswith("@misc{item")
+    assert [item.decision for item in found.items] == [None] * 4
+    assert bare.title == Untrusted(source="cache", content="")
+    assert [item.doc_id for item in (await review.service.review_list("older")).items] == ["other"]
+
+
+async def test_review_list_without_an_open_batch_or_with_an_unknown_id(
+    cache: Cache, review: Review
+) -> None:
+    """@spec CACHE-35: no open batch gives an empty result; an unknown id is ``not_found``."""
+    await cache.batch("due", NOW)
+
+    empty = await review.service.review_list()
+
+    assert (empty.batch_id, empty.open, empty.items) == (None, False, [])
+    due = await review.service.review_list("due")
+    assert (due.batch_id, due.open) == ("due", False)
+    with pytest.raises(ToolError) as raised:
+        await review.service.review_list("missing")
+    assert raised.value.code is ErrorCode.NOT_FOUND
+
+
+async def test_review_list_uses_the_injected_citation_formatter(cache: Cache) -> None:
+    """@spec CACHE-35: the citation comes from the formatter the service was given."""
+    await cache.batch("b1", NOW + DAY)
+    await _work(cache, "w", "A title", "ok")
+    await cache.store("a", work_id="w")
+    ports = ReviewPorts(cache.state, _emit, _recheck, cite=lambda csl: f"cited {csl['title']}")
+    service = LifecycleService(
+        cache.db, clock=FakeClock(NOW), settings=CacheSettings(), review=ports
+    )
+
+    [item] = (await service.review_list()).items
+
+    assert item.citation == Untrusted(source="cache", content="cited A title")
+
+
+async def test_review_list_has_the_fields_of_the_contract(cache: Cache, review: Review) -> None:
+    """@spec CACHE-35: the result has the fields of ``ReviewBatchView`` and ``ReviewItem``,
+    and a document with no work is cited by its address."""
+    await cache.batch("b1", NOW + DAY)
+    await cache.store("a", landing_url="https://example.test/page", reask_count=2)
+
+    found = (await review.service.review_list()).model_dump()
+
+    assert set(found) == {"batch_id", "created_at", "closes_at", "open", "items"}
+    [item] = found["items"]
+    assert set(item) == {
+        "doc_id",
+        "title",
+        "citation",
+        "source",
+        "size_bytes",
+        "age_days",
+        "times_asked",
+        "last_accessed_at",
+        "integrity_change",
+        "decision",
+    }
+    assert item["times_asked"] == 2
+    assert "https://example.test/page" in item["citation"]["content"]
+
+
+@pytest.mark.parametrize("drained", [False, True])
+async def test_review_list_shows_the_recorded_decision(
+    cache: Cache, review: Review, drained: bool
+) -> None:
+    """@spec CACHE-35: each answered item shows its choice, from the outbox or from
+    ``review_events``; a later change keeps it, and a batch close is no decision."""
+    await cache.batch("b1", NOW + DAY)
+    for doc_id in ("archive", "discard", "keep", "pin", "silent"):
+        await cache.store(doc_id)
+    answers = {
+        "archive": Event.ARCHIVE,
+        "discard": Event.DISCARD,
+        "keep": Event.KEEP,
+        "pin": Event.PIN,
+    }
+    owner: dict[str, Any] = {"decided_by": "owner", "channel": "ui"}
+    for doc_id, event in answers.items():
+        assert (await review.service.transition(doc_id, event, batch_id="b1", **owner)).ok
+    review.clock.advance(60)
+    assert (await review.service.transition("keep", Event.PIN, **owner)).ok
+    assert await review.service.close_due_batches(NOW + DAY) == 1
+    if drained:
+        await OutboxDrain(CacheStore(cache.db), cache.state).drain()
+        assert await cache.outbox() == 0
+
+    found = await review.service.review_list("b1")
+
+    assert found.open is False
+    assert {item.doc_id: item.decision for item in found.items} == {
+        "archive": "archive",
+        "discard": "discard",
+        "keep": "keep",
+        "pin": "pin",
+        "silent": None,
+    }
+
+
+async def test_review_list_reads_past_a_malformed_outbox_row(cache: Cache, review: Review) -> None:
+    """@spec CACHE-35: a malformed row, which the drainer leaves in the outbox for a person,
+    neither breaks the list nor counts as a decision."""
+    await cache.batch("b1", NOW + DAY)
+    await cache.store("a")
+    event = {
+        "doc_id": "a",
+        "batch_id": "b1",
+        "from_state": "expiring",
+        "to_state": "discarded",
+        "channel": "ui",
+    }
+    async with cache.db.write() as conn:
+        for payload in ("not json", json.dumps(event), json.dumps(event | {"ts": "someday"})):
+            await conn.execute(
+                "INSERT INTO outbox (ts, kind, payload_json) VALUES (?, 'transition', ?)",
+                (NOW.isoformat(), payload),
+            )
+    assert [item.decision for item in (await review.service.review_list()).items] == [None]
+
+    owner: dict[str, Any] = {"decided_by": "owner", "channel": "ui"}
+    assert (await review.service.transition("a", Event.KEEP, batch_id="b1", **owner)).ok
+
+    assert [item.decision for item in (await review.service.review_list()).items] == ["keep"]
+
+
+async def test_review_list_runs_on_the_oldest_supported_sqlite(
+    cache: Cache, review: Review
+) -> None:
+    """@spec PLAT-50: SQLite 3.37 is supported, and it has no ``->`` or ``->>`` (added in 3.38)."""
+    await cache.batch("b1", NOW + DAY)
+    await cache.store("a")
+    statements: list[str] = []
+    for db in (cache.db, cache.state.db):
+        async with db.read() as first, db.read() as second:  # both pooled readers
+            await first.set_trace_callback(statements.append)
+            await second.set_trace_callback(statements.append)
+
+    assert len((await review.service.review_list()).items) == 1
+
+    assert any("FROM outbox" in sql for sql in statements)
+    assert [sql for sql in statements if "->" in sql] == []

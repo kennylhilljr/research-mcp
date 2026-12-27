@@ -19,7 +19,8 @@ columns describe an archived copy only together with ``state = 'archived'``.
 
 ``run_review`` and ``close_due_batches`` are the review batch of 5.6. The batch row is in
 ``state.db`` and the membership of its items in ``cache.db``, with no transaction over both, so
-a run first gives a row to any batch that an interrupted run left without one.
+a run first gives a row to any batch that an interrupted run left without one. ``review_list``
+shows the items of one batch.
 
 ``CollectionsRepo`` holds the collections of 5.9, and ``LifecycleService.collections`` is the
 logic of the ``collections`` tool, including the pins of rows 14 and 15.
@@ -28,9 +29,10 @@ logic of the ``collections`` tool, including the pins of rows 14 and 15.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -46,14 +48,19 @@ from ulid import ULID
 from research_mcp.core.envelope import Untrusted
 from research_mcp.core.errors import ErrorCode, ToolError
 from research_mcp.core.ids import IdentifierError, parse_any
-from research_mcp.core.models import Clock
+from research_mcp.core.models import Clock, JsonValue
 from research_mcp.platform.download import EXTENSIONS
 from research_mcp.platform.stores import (
+    OUTBOX_PAGE,
+    CacheStore,
     Database,
     MaintenanceRunRow,
     ReviewBatchRow,
+    ReviewEventRow,
     StateStore,
     _iso,
+    _parsed,
+    _review_event,
 )
 from research_mcp.services.cache import (
     NO_STATE,
@@ -67,6 +74,7 @@ from research_mcp.services.cache import (
     _execute,
     _reading,
 )
+from research_mcp.services.cite import to_bibtex
 from research_mcp.services.embeddings import EmbeddingsRepo
 from research_mcp.services.health_eval import HealthEvent
 from research_mcp.settings import CacheSettings
@@ -141,6 +149,15 @@ class TrashPorts(NamedTuple):
     emit: Callable[[HealthEvent], Awaitable[object]]  # ``NotifyService.emit``
 
 
+# The citation of one CSL-JSON item. It is local: listing a batch never asks a source.
+CitationFormatter = Callable[[Mapping[str, JsonValue]], str]
+
+
+def _bibtex(csl: Mapping[str, JsonValue]) -> str:
+    # ``CiteService.cite`` looks ids up and negotiates DOIs; the fixed serializer is cheap.
+    return to_bibtex(csl, "item")
+
+
 class ReviewPorts(NamedTuple):
     """What the review batch methods need besides ``cache.db``."""
 
@@ -148,6 +165,7 @@ class ReviewPorts(NamedTuple):
     emit: Callable[[HealthEvent], Awaitable[object]]  # ``NotifyService.emit``
     recheck: Callable[[], Awaitable[object]]  # ``IntegrityService.recheck_cache``
     recheck_before_review: bool = True  # ``integrity.recheck_before_review``
+    cite: CitationFormatter = _bibtex  # for ``review_list``
 
 
 class _Discarded(NamedTuple):
@@ -239,6 +257,46 @@ class CollectionActionResult(BaseModel):
     name: str
     pin_members: bool
     results: list[CollectionItemResult]
+
+
+ReviewChoice = Literal["archive", "discard", "keep", "pin"]
+# The state an ``expiring`` item goes to with each answer.
+_CHOICES: dict[str, ReviewChoice] = {
+    "archived": "archive",
+    "discarded": "discard",
+    "cached": "keep",
+    "pinned": "pin",
+}
+
+
+class ReviewItem(BaseModel):
+    """One document of a review batch (contract: cache tools v1)."""
+
+    model_config = ConfigDict(frozen=True, defer_build=True)
+
+    doc_id: str
+    title: Untrusted
+    citation: Untrusted
+    source: str
+    size_bytes: int
+    age_days: int  # whole days since it was cached
+    times_asked: int  # ``documents.reask_count``
+    last_accessed_at: datetime | None
+    integrity_change: str | None
+    decision: ReviewChoice | None
+
+
+class ReviewBatchView(BaseModel):
+    """A review batch and its items (contract: cache tools v1). When there is no open batch,
+    there are no items, ``open`` is false and the rest is ``None``."""
+
+    model_config = ConfigDict(frozen=True, defer_build=True)
+
+    batch_id: str | None = None
+    created_at: datetime | None = None
+    closes_at: datetime | None = None
+    open: bool = False
+    items: list[ReviewItem] = []
 
 
 class CollectionsRepo:
@@ -888,6 +946,87 @@ class LifecycleService:
             await store.review_batch_set_closed(batch.batch_id, now)
         return len(batches)
 
+    # @spec CACHE-35
+    async def review_list(self, batch_id: str | None = None) -> ReviewBatchView:
+        """The batch ``batch_id``, by default the newest open one, with its items by source.
+
+        Answered items and those of a closed batch are listed too. Raises
+        ``ToolError(not_found)`` for an unknown id."""
+        ports = self._reviews
+        now = self.clock.now()
+        if batch_id is None:
+            batch = await ports.store.review_batch_newest_open(now)
+            if batch is None:
+                return ReviewBatchView()
+        else:
+            batch = await ports.store.review_batch_get(batch_id)
+            if batch is None:
+                raise ToolError(ErrorCode.NOT_FOUND, "No review batch has this id")
+        async with self.db.read() as conn:
+            found = await _all(
+                conn,
+                "SELECT d.doc_id, d.source, d.cached_at, d.reask_count, d.last_accessed_at, "
+                "d.integrity_at_fetch, coalesce(d.landing_url, d.origin_url), w.title, "
+                "w.csl_json, w.integrity_status, "
+                "(SELECT coalesce(sum(f.size_bytes), 0) FROM files f WHERE f.doc_id = d.doc_id) "
+                "FROM documents d LEFT JOIN works w ON w.work_id = d.work_id "
+                "WHERE d.review_batch_id = ? ORDER BY d.source, d.doc_id",
+                (batch.batch_id,),
+            )
+        decisions = await self._decisions(batch.batch_id, [row[0] for row in found])
+        items = []
+        for row in found:
+            doc_id, source, cached_at, asked, accessed, at_fetch, url, title, csl, status, size = (
+                row
+            )
+            # A document with no work is cited by its address.
+            item = {"type": "webpage", "URL": url} if csl is None else json.loads(csl)
+            items.append(
+                ReviewItem(
+                    doc_id=doc_id,
+                    title=Untrusted(source="cache", content=title or ""),
+                    citation=Untrusted(source="cache", content=ports.cite(item)),
+                    source=source,
+                    size_bytes=size,
+                    age_days=(now - datetime.fromisoformat(cached_at)).days,
+                    times_asked=asked,
+                    last_accessed_at=accessed,
+                    integrity_change=_integrity_change(at_fetch, status),
+                    decision=decisions.get(doc_id),
+                )
+            )
+        return ReviewBatchView(
+            batch_id=batch.batch_id,
+            created_at=batch.created_at,
+            closes_at=batch.closes_at,
+            open=batch.closed_at is None and batch.closes_at > now,
+            items=items,
+        )
+
+    async def _decisions(self, batch_id: str, doc_ids: Sequence[str]) -> dict[str, ReviewChoice]:
+        """The answers a person or agent gave for these items of this batch, from the lifecycle
+        record: they stay when a document changes later."""
+        # The outbox first: the drainer copies a row to ``state.db`` before it deletes it.
+        events: list[ReviewEventRow] = []
+        cache, after = CacheStore(self.db), 0
+        while page := await cache.outbox_page(after, OUTBOX_PAGE):
+            # As in the drainer, a malformed row is not an event.
+            parsed = [_parsed(_review_event, row) for _, row in page if row is not None]
+            events += [event for event in parsed if event is not None]
+            after = page[-1][0]
+        for doc_id in doc_ids:
+            events += await self._reviews.store.review_event_list(doc_id)
+        answers = [
+            event
+            for event in events
+            if event.batch_id == batch_id
+            and event.from_state == "expiring"
+            and event.to_state in _CHOICES
+            and event.channel in ("ui", "mcp")  # not the system: a batch close or a collection
+        ]
+        answers.sort(key=lambda event: event.ts)  # the latest answer wins
+        return {event.doc_id: _CHOICES[event.to_state] for event in answers}
+
     # @spec CACHE-36
     async def trash_purge_notice(self, now: datetime) -> int:
         """Announce, in one notification, every discard not announced yet whose trash period
@@ -1130,6 +1269,13 @@ def _purge_notice(items: Sequence[_Discarded], now: datetime) -> HealthEvent:
         body="\n".join(lines),
         urgent=True,  # the owner can only catch a wrong discard in time (LLD-cache-v2 2.5)
     )
+
+
+def _integrity_change(at_fetch: str, status: str | None) -> str | None:
+    """``status`` is that of the work now, ``None`` for a document with no work."""
+    if status is None or status in (at_fetch, "unknown"):
+        return None
+    return f"{status} since caching"
 
 
 def _review_notice(batch: ReviewBatchRow) -> HealthEvent:
