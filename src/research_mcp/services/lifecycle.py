@@ -17,6 +17,10 @@ A pending archive request is ``archive_upload_state = 'pending'`` with the id of
 the copy replaces the id and ``pending`` means that it waits for its upload (5.7). So both
 columns describe an archived copy only together with ``state = 'archived'``.
 
+``run_review`` and ``close_due_batches`` are the review batch of 5.6. The batch row is in
+``state.db`` and the membership of its items in ``cache.db``, with no transaction over both, so
+a run first gives a row to any batch that an interrupted run left without one.
+
 ``CollectionsRepo`` holds the collections of 5.9, and ``LifecycleService.collections`` is the
 logic of the ``collections`` tool, including the pins of rows 14 and 15.
 """
@@ -44,7 +48,13 @@ from research_mcp.core.errors import ErrorCode, ToolError
 from research_mcp.core.ids import IdentifierError, parse_any
 from research_mcp.core.models import Clock
 from research_mcp.platform.download import EXTENSIONS
-from research_mcp.platform.stores import Database, MaintenanceRunRow, StateStore, _iso
+from research_mcp.platform.stores import (
+    Database,
+    MaintenanceRunRow,
+    ReviewBatchRow,
+    StateStore,
+    _iso,
+)
 from research_mcp.services.cache import (
     NO_STATE,
     DocumentRow,
@@ -135,6 +145,7 @@ class ReviewPorts(NamedTuple):
     store: StateStore  # holds ``review_batches``
     emit: Callable[[HealthEvent], Awaitable[object]]  # ``NotifyService.emit``
     recheck: Callable[[], Awaitable[object]]  # ``IntegrityService.recheck_cache``
+    recheck_before_review: bool = True  # ``integrity.recheck_before_review``
 
 
 class _Discarded(NamedTuple):
@@ -766,6 +777,86 @@ class LifecycleService:
         )
         return settled
 
+    @property
+    def _reviews(self) -> ReviewPorts:
+        if self._review_ports is None:
+            raise RuntimeError("LifecycleService was made without its review ports")
+        return self._review_ports
+
+    # @spec CACHE-31
+    async def run_review(self, now: datetime) -> str | None:
+        """The daily review. Close the due batches, then put everything that is due into one new
+        batch and send one notice for it. Return the id of the batch this call gave a row, or
+        ``None`` when nothing is due.
+
+        The newest batch that is still open is announced again, so a notice lost to a crash is
+        sent by a later run; its dedupe key keeps a sent one from repeating. A failed
+        integrity recheck is logged and does not stop the review."""
+        ports = self._reviews
+        async with self._review_lock:
+            await self._close_due(now)
+            adopted = await self._adopt_batches(now)
+            announce = {batch.batch_id: batch for batch in adopted}
+            if (newest := await ports.store.review_batch_newest_open(now)) is not None:
+                announce[newest.batch_id] = newest
+            if ports.recheck_before_review:
+                try:
+                    await ports.recheck()
+                except Exception as exc:  # noqa: BLE001 (the review must not depend on a source)
+                    _log.warning("cache.review_recheck_failed", extra={"error": type(exc).__name__})
+            created = await self._new_batch(now)
+            if created is not None:
+                announce[created.batch_id] = created
+            for batch in announce.values():
+                await ports.emit(_review_notice(batch))
+        if created is not None:
+            return created.batch_id
+        return adopted[-1].batch_id if adopted else None
+
+    async def _adopt_batches(self, now: datetime) -> list[ReviewBatchRow]:
+        """Give a row to each batch of ``expiring`` documents that has none: a run stopped
+        between the two databases."""
+        async with self.db.read() as conn:
+            found = await _all(
+                conn,
+                "SELECT review_batch_id, count(*) FROM documents "
+                "WHERE state = 'expiring' AND review_batch_id IS NOT NULL "
+                "GROUP BY review_batch_id ORDER BY review_batch_id",
+            )
+        return [
+            await self._insert_batch(batch_id, count, now)
+            for batch_id, count in found
+            if await self._reviews.store.review_batch_get(batch_id) is None
+        ]
+
+    async def _new_batch(self, now: datetime) -> ReviewBatchRow | None:
+        """Rows 2 and 3 for every document that is due, as one batch; ``None`` for none."""
+        horizon = now + timedelta(days=self.settings.review_lead_days)
+        async with self.db.read() as conn:
+            candidates = await _all(
+                conn,
+                "SELECT doc_id FROM documents WHERE (state = 'cached' AND expires_at <= ?) "
+                "OR (state = 'kept' AND next_ask_at <= ?) ORDER BY doc_id",
+                (_iso(horizon), _iso(now)),
+            )
+        batch_id = str(ULID())
+        count = 0
+        for (doc_id,) in candidates:
+            done = await self.transition(doc_id, Event.REVIEW_DUE, batch_id=batch_id, now=now)
+            count += done.ok
+        return await self._insert_batch(batch_id, count, now) if count else None
+
+    async def _insert_batch(self, batch_id: str, count: int, now: datetime) -> ReviewBatchRow:
+        row = ReviewBatchRow(
+            batch_id=batch_id,
+            created_at=now,
+            notified_at=now,
+            closes_at=now + timedelta(hours=self.settings.batch_open_hours),
+            item_count=count,
+        )
+        await self._reviews.store.review_batch_insert(row)
+        return row
+
     # @spec CACHE-33
     async def close_due_batches(self, now: datetime) -> int:
         """Close every batch past its ``closes_at``: its unanswered items become ``kept``, and
@@ -774,24 +865,24 @@ class LifecycleService:
         A batch is marked closed only after its items changed, so an interrupted call leaves it
         due and the next one finishes it. An item with a pending archive request is left to the
         archive job (``transition`` refuses it)."""
-        if self._review_ports is None:
-            raise RuntimeError("LifecycleService was made without its review ports")
-        store = self._review_ports.store
+        _ = self._reviews
         async with self._review_lock:
-            batches = await store.review_batches_due(now)
-            for batch in batches:
-                async with self.db.read() as conn:
-                    items = await _all(
-                        conn,
-                        "SELECT doc_id FROM documents "
-                        "WHERE state = 'expiring' AND review_batch_id = ?",
-                        (batch.batch_id,),
-                    )
-                for (doc_id,) in items:
-                    await self.transition(
-                        doc_id, Event.BATCH_CLOSE, batch_id=batch.batch_id, now=now
-                    )
-                await store.review_batch_set_closed(batch.batch_id, now)
+            return await self._close_due(now)
+
+    async def _close_due(self, now: datetime) -> int:
+        """``close_due_batches`` for a caller that holds the review lock."""
+        store = self._reviews.store
+        batches = await store.review_batches_due(now)
+        for batch in batches:
+            async with self.db.read() as conn:
+                items = await _all(
+                    conn,
+                    "SELECT doc_id FROM documents WHERE state = 'expiring' AND review_batch_id = ?",
+                    (batch.batch_id,),
+                )
+            for (doc_id,) in items:
+                await self.transition(doc_id, Event.BATCH_CLOSE, batch_id=batch.batch_id, now=now)
+            await store.review_batch_set_closed(batch.batch_id, now)
         return len(batches)
 
     # @spec CACHE-36
@@ -1035,6 +1126,19 @@ def _purge_notice(items: Sequence[_Discarded], now: datetime) -> HealthEvent:
         f"purge-notice:{digest}",
         body="\n".join(lines),
         urgent=True,  # the owner can only catch a wrong discard in time (LLD-cache-v2 2.5)
+    )
+
+
+def _review_notice(batch: ReviewBatchRow) -> HealthEvent:
+    until = batch.closes_at.astimezone(UTC)
+    noun = "item needs" if batch.item_count == 1 else "items need"
+    return HealthEvent(
+        "review_batch_ready",
+        f"{batch.item_count} cached {noun} your review",
+        "info",
+        f"/ui/review/{batch.batch_id}",
+        f"review_batch_ready:{batch.batch_id}",
+        body=f"Open until {until:%Y-%m-%d %H:%M} UTC. Unanswered items are kept.",
     )
 
 

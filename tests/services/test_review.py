@@ -1,4 +1,4 @@
-"""Closing due review batches over real databases (LLD-cache-v2 5.6)."""
+"""The daily review run and the closing of due batches over real databases (LLD-cache-v2 5.6)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ from typing import Any
 import anyio
 import pytest
 
+from research_mcp.core.models import JsonValue
+from research_mcp.platform.redact import Redactor
 from research_mcp.platform.stores import (
     CACHE_MIGRATIONS,
     STATE_MIGRATIONS,
@@ -20,9 +22,17 @@ from research_mcp.platform.stores import (
 )
 from research_mcp.services.cache import DocumentRow, DocumentsRepo, FileRow
 from research_mcp.services.health_eval import HealthEvent
-from research_mcp.services.lifecycle import LifecycleService, ReviewPorts
+from research_mcp.services.lifecycle import (
+    Event,
+    LifecycleService,
+    ReviewPorts,
+    TransitionResult,
+    TrashPorts,
+)
+from research_mcp.services.notify import NotifyService
 from research_mcp.settings import CacheSettings
 from research_mcp.testing.clock import FakeClock
+from research_mcp.testing.notifier import FakeNotifier
 
 NOW = datetime(2026, 12, 26, 10, tzinfo=UTC)
 DAY = timedelta(days=1)
@@ -182,3 +192,300 @@ async def test_reask_counts_from_the_close_time(cache: Cache) -> None:
 
     assert (await cache.document("a")).next_ask_at == NOW + 16 * DAY
     assert await cache.closed_at("b1") == NOW + 9 * DAY
+
+
+WEBHOOK_URL = "https://inbox.example.test/hook"
+
+
+class FakeHttp:
+    """Records the webhook posts; the only call ``NotifyService`` makes."""
+
+    def __init__(self) -> None:
+        self.posts: list[tuple[str, Any]] = []
+
+    async def post_json(self, url: str, *, source: str, json: JsonValue) -> JsonValue:
+        self.posts.append((url, json))
+        return {}
+
+
+class Review:
+    """A service that reviews, with the real ``NotifyService`` over fake channels."""
+
+    def __init__(self, cache: Cache, data_dir: Path, *, recheck_on: bool = True) -> None:
+        self.cache = cache
+        self.clock = FakeClock(NOW)
+        self.notifier, self.http = FakeNotifier(), FakeHttp()
+        self.events: list[HealthEvent] = []
+        self.checks: list[str] = []  # the state of document "a" at each recheck
+        self.recheck_error: Exception | None = None
+        self.notify = NotifyService(
+            cache.state,
+            self.clock,
+            Redactor(),
+            http=self.http,  # type: ignore[arg-type]
+            notifier=self.notifier,
+            webhook_url=WEBHOOK_URL,
+            zone=UTC,
+        )
+        self.service = LifecycleService(
+            cache.db,
+            clock=self.clock,
+            settings=CacheSettings(),
+            trash=TrashPorts(data_dir, cache.state, self._emit),
+            review=ReviewPorts(cache.state, self._emit, self._recheck, recheck_on),
+        )
+
+    async def _emit(self, event: HealthEvent) -> object:
+        self.events.append(event)
+        return await self.notify.emit(event)
+
+    async def _recheck(self) -> None:
+        found = await DocumentsRepo(self.cache.db).get("a")
+        self.checks.append(found.state if found else "none")
+        if self.recheck_error is not None:
+            raise self.recheck_error
+
+    async def run(self) -> str | None:
+        return await self.service.run_review(self.clock.now())
+
+    async def batches(self) -> list[ReviewBatchRow]:
+        async with self.cache.state.db.read() as conn:
+            cursor = await conn.execute("SELECT batch_id FROM review_batches ORDER BY rowid")
+            ids = [row[0] for row in await cursor.fetchall()]
+            await cursor.close()
+        rows = [await self.cache.state.review_batch_get(batch_id) for batch_id in ids]
+        return [row for row in rows if row is not None]
+
+
+async def _due(cache: Cache, doc_id: str, **fields: Any) -> None:
+    """A ``cached`` document that expires in one day, or what ``fields`` say."""
+    values = {"state": "cached", "review_batch_id": None, "expires_at": NOW + DAY}
+    await cache.store(doc_id, **(values | fields))
+
+
+@pytest.fixture
+def review(cache: Cache, tmp_path: Path) -> Review:
+    return Review(cache, tmp_path)
+
+
+async def test_daily_review_builds_one_batch_one_notification_one_webhook(
+    cache: Cache, review: Review
+) -> None:
+    """@spec CACHE-31: one run builds one batch of everything due and sends one notice and
+    one webhook message; a repeat sends nothing."""
+    await _due(cache, "a")
+    await _due(cache, "lead-edge", expires_at=NOW + 3 * DAY)
+    await _due(cache, "overdue", expires_at=NOW - 30 * DAY)
+    await _due(cache, "asked", state="kept", expires_at=NOW - DAY, next_ask_at=NOW)
+    await _due(cache, "fresh", expires_at=NOW + 3 * DAY + timedelta(seconds=1))
+    await _due(cache, "waiting", state="kept", next_ask_at=NOW + DAY)
+    await _due(cache, "pinned", state="pinned", expires_at=None)
+    await _due(cache, "pending", archive_upload_state="pending", archive_path="request:1")
+
+    batch_id = await review.run()
+
+    assert batch_id is not None
+    [batch] = await review.batches()
+    assert batch == ReviewBatchRow(
+        batch_id=batch_id,
+        created_at=NOW,
+        notified_at=NOW,
+        closes_at=NOW + DAY,
+        item_count=4,
+    )
+    for doc_id in ("a", "lead-edge", "overdue", "asked"):
+        document = await cache.document(doc_id)
+        assert (document.state, document.review_batch_id) == ("expiring", batch_id)
+    assert (await cache.document("asked")).reask_count == 1
+    for doc_id in ("fresh", "waiting", "pinned", "pending"):
+        assert (await cache.document(doc_id)).review_batch_id is None
+
+    [event] = review.events
+    assert (event.kind, event.ui_path, event.dedupe_key) == (
+        "review_batch_ready",
+        f"/ui/review/{batch_id}",
+        f"review_batch_ready:{batch_id}",
+    )
+    assert review.notifier.tools() == ["terminal-notifier"]
+    [(url, payload)] = review.http.posts
+    assert url == WEBHOOK_URL
+    assert (payload["type"], payload["ui_path"]) == ("review_batch_ready", event.ui_path)
+
+    assert await review.run() is None
+    assert len(await review.batches()) == 1
+    assert (len(review.notifier.runs), len(review.http.posts)) == (1, 1)
+
+
+async def test_nothing_due_makes_no_batch_and_sends_nothing(cache: Cache, review: Review) -> None:
+    """@spec CACHE-31: with no candidate there is no batch and no notice."""
+    await _due(cache, "a", expires_at=NOW + 30 * DAY)
+
+    assert await review.run() is None
+
+    assert await review.batches() == []
+    assert (review.events, review.notifier.runs, review.http.posts) == ([], [], [])
+
+
+async def test_only_accepted_transitions_are_counted(
+    cache: Cache, review: Review, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """@spec CACHE-31: a candidate that changed after it was selected is not counted, and a
+    run whose candidates are all refused makes no batch."""
+    await _due(cache, "a")
+    await _due(cache, "b")
+    transition = review.service.transition
+    pin = {"decided_by": "owner", "channel": "ui"}
+    pinned = ["a"]
+
+    async def racing(doc_id: str, event: Event, **kwargs: Any) -> TransitionResult:
+        if event is Event.REVIEW_DUE and doc_id in pinned:
+            await transition(doc_id, Event.PIN, **pin)
+        return await transition(doc_id, event, **kwargs)
+
+    monkeypatch.setattr(review.service, "transition", racing)
+    assert await review.run() is not None
+    assert [batch.item_count for batch in await review.batches()] == [1]
+
+    await _due(cache, "c")
+    pinned.append("c")
+    assert await review.run() is None
+    assert len(await review.batches()) == 1
+
+
+@pytest.mark.parametrize("fails", ["insert", "emit"])
+async def test_crash_is_recovered_by_the_next_run(
+    cache: Cache, review: Review, monkeypatch: pytest.MonkeyPatch, fails: str
+) -> None:
+    """@spec CACHE-31: after a crash before the batch row or before the notice, the next run
+    gives the same batch one row and one notice."""
+    await _due(cache, "a")
+
+    async def crash(*args: object) -> None:
+        raise RuntimeError("crash")
+
+    with monkeypatch.context() as patch:
+        if fails == "insert":
+            patch.setattr(cache.state, "review_batch_insert", crash)
+        else:
+            patch.setattr(review.notify, "emit", crash)
+        with pytest.raises(RuntimeError, match="crash"):
+            await review.run()
+    batch_id = (await cache.document("a")).review_batch_id
+    assert len(await review.batches()) == (0 if fails == "insert" else 1)
+    assert review.notifier.runs == []
+
+    review.clock.advance(3600)
+    await review.run()
+    await review.run()
+
+    [batch] = await review.batches()
+    assert (batch.batch_id, batch.item_count) == (batch_id, 1)
+    assert batch.notified_at is not None
+    assert batch.closes_at == batch.notified_at + DAY
+    assert (len(review.notifier.runs), len(review.http.posts)) == (1, 1)
+    assert review.events[-1].dedupe_key == f"review_batch_ready:{batch_id}"
+
+
+async def test_an_adopted_batch_and_new_items_are_each_announced(
+    cache: Cache, review: Review
+) -> None:
+    """@spec CACHE-31: items left without a batch row keep their batch, new items get their
+    own, and each batch is announced once."""
+    await cache.store("orphan", "lost")
+    await _due(cache, "a")
+
+    batch_id = await review.run()
+
+    assert [(b.batch_id, b.item_count) for b in await review.batches()] == [
+        ("lost", 1),
+        (batch_id, 1),
+    ]
+    assert [e.ui_path for e in review.events] == ["/ui/review/lost", f"/ui/review/{batch_id}"]
+
+
+async def test_a_run_closes_due_batches_first(cache: Cache, review: Review) -> None:
+    """@spec CACHE-33: a run keeps the unanswered items of a due batch and does not send it
+    again."""
+    await cache.batch("b1")
+    await cache.store("a")
+
+    assert await review.run() is None
+
+    assert (await cache.document("a")).state == "kept"
+    assert await cache.closed_at("b1") == NOW
+    assert review.events == []
+
+
+async def test_recheck_runs_before_the_selection(cache: Cache, review: Review) -> None:
+    """@spec CACHE-31: the integrity recheck sees the items before any is selected."""
+    await _due(cache, "a")
+
+    await review.run()
+
+    assert review.checks == ["cached"]
+
+
+async def test_failing_recheck_is_logged_and_the_review_goes_on(
+    cache: Cache, review: Review, caplog: pytest.LogCaptureFixture
+) -> None:
+    """@spec CACHE-31: a failed recheck does not stop the batch or its notice."""
+    await _due(cache, "a")
+    review.recheck_error = RuntimeError("upstream is down")
+
+    assert await review.run() is not None
+
+    assert review.checks == ["cached"]
+    assert [r.message for r in caplog.records].count("cache.review_recheck_failed") == 1
+    assert len(review.http.posts) == 1
+
+
+async def test_recheck_can_be_turned_off(cache: Cache, tmp_path: Path) -> None:
+    """@spec CACHE-31: with ``integrity.recheck_before_review`` off nothing is rechecked."""
+    review = Review(cache, tmp_path, recheck_on=False)
+    await _due(cache, "a")
+
+    assert await review.run() is not None
+    assert review.checks == []
+
+
+async def test_reviewing_needs_the_review_ports(cache: Cache) -> None:
+    """@spec CACHE-31: a service made without its review ports reviews nothing."""
+    unwired = LifecycleService(cache.db, clock=FakeClock(NOW), settings=CacheSettings())
+    with pytest.raises(RuntimeError, match="review ports"):
+        await unwired.run_review(NOW)
+
+
+async def test_ninety_simulated_days_without_answers_delete_nothing(
+    cache: Cache, review: Review, tmp_path: Path
+) -> None:
+    """@spec CACHE-33: 90 days of reviews and purges with no answer delete no document, no
+    row of its file and no stored file."""
+    stored = {}
+    for doc_id, expires_at in (("a", NOW + DAY), ("b", NOW - DAY), ("c", NOW + 40 * DAY)):
+        path = tmp_path / "files" / f"{doc_id}.pdf"
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(doc_id.encode())
+        stored[doc_id] = path
+        await _due(cache, doc_id, expires_at=expires_at)
+        async with cache.db.write() as conn:
+            await conn.execute(
+                "UPDATE files SET storage_path = ? WHERE doc_id = ?", (str(path), doc_id)
+            )
+
+    for _ in range(90):
+        await review.run()
+        assert await review.service.trash_purge(review.clock.now()) == 0
+        review.clock.advance(DAY.total_seconds())
+
+    repo = DocumentsRepo(cache.db)
+    for doc_id, path in stored.items():
+        document = await cache.document(doc_id)
+        assert document.state in ("expiring", "kept")
+        assert (document.discarded_at, document.purged_at) == (None, None)
+        assert document.reask_count >= 6
+        assert [f.storage_path for f in await repo.files(doc_id)] == [str(path)]
+        assert path.read_bytes() == doc_id.encode()
+    batches = await review.batches()
+    assert len(batches) > 6
+    assert len(review.notifier.runs) + len(review.http.posts) == 2 * len(batches)
+    assert {e.kind for e in review.events} == {"review_batch_ready"}
