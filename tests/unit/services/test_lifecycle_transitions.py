@@ -14,9 +14,16 @@ import aiosqlite
 import pytest
 
 from research_mcp.core.errors import ErrorCode
-from research_mcp.platform.stores import CACHE_MIGRATIONS, Database, Migrator
+from research_mcp.platform.stores import (
+    CACHE_MIGRATIONS,
+    STATE_MIGRATIONS,
+    Database,
+    Migrator,
+    StateStore,
+)
 from research_mcp.services.cache import DocumentRow, DocumentsRepo, FileRow
-from research_mcp.services.lifecycle import Event, LifecycleService
+from research_mcp.services.health_eval import HealthEvent
+from research_mcp.services.lifecycle import Event, LifecycleService, TrashPorts
 from research_mcp.settings import CacheSettings
 from research_mcp.testing.clock import FakeClock
 
@@ -62,8 +69,28 @@ def collections() -> Collections:
 
 
 @pytest.fixture
-def service(db: Database, collections: Collections) -> LifecycleService:
-    return LifecycleService(db, clock=FakeClock(NOW), settings=SETTINGS, pinned_by=collections)
+async def state(tmp_path: Path) -> AsyncIterator[StateStore]:
+    database = Database(tmp_path / "state.db")
+    await database.open(Migrator(STATE_MIGRATIONS))
+    yield StateStore(database)
+    await database.close()
+
+
+async def _sent(event: HealthEvent) -> None:
+    """The emitter of the purge notice."""
+
+
+@pytest.fixture
+def service(
+    db: Database, collections: Collections, state: StateStore, tmp_path: Path
+) -> LifecycleService:
+    return LifecycleService(
+        db,
+        clock=FakeClock(NOW),
+        settings=SETTINGS,
+        pinned_by=collections,
+        trash=TrashPorts(tmp_path, state, _sent),
+    )
 
 
 def _document(doc_id: str = "doc-1", **fields: Any) -> DocumentRow:
@@ -227,7 +254,7 @@ ROWS = [
     Row(Event.COLLECTION_REMOVE, PINNED, "cached", {"expires_at": NOW + RETENTION}),
     Row(
         Event.PURGE,
-        _discarded(trash_until=NOW),
+        _discarded(trash_until=NOW, decided_by="owner", decided_channel="ui"),
         "discarded",
         {"purged_at": NOW},
         decided=("system", "purge"),
@@ -243,6 +270,8 @@ async def test_lifecycle_transition_row(db: Database, service: LifecycleService,
         args["new"] = (_document(), _file())
     else:
         await _store(db, **row.start)
+    if row.event is Event.PURGE:  # needs a recorded decision and the notice of an earlier day
+        assert await service.trash_purge_notice(NOW - DAY) == 1
     if row.actor:
         args["decided_by"], args["channel"] = row.actor
 

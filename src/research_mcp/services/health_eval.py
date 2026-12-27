@@ -25,6 +25,7 @@ EventKind = Literal[
     "disk_warning",
     "archive_unavailable",
     "review_batch_ready",
+    "cache_trash_purge_notice",
     "keychain_locked",
     "daemon_down",
     "doctor_summary",
