@@ -171,3 +171,14 @@ async def test_closing_needs_the_review_ports(cache: Cache) -> None:
     unwired = LifecycleService(cache.db, clock=FakeClock(NOW), settings=CacheSettings())
     with pytest.raises(RuntimeError, match="review ports"):
         await unwired.close_due_batches(NOW)
+
+
+async def test_reask_counts_from_the_close_time(cache: Cache) -> None:
+    """@spec CACHE-33: a close whose time differs from the clock asks again 7 days after it."""
+    await cache.batch("b1")
+    await cache.store("a")
+
+    assert await cache.service.close_due_batches(NOW + 9 * DAY) == 1
+
+    assert (await cache.document("a")).next_ask_at == NOW + 16 * DAY
+    assert await cache.closed_at("b1") == NOW + 9 * DAY

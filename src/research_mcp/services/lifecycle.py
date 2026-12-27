@@ -358,6 +358,7 @@ class LifecycleService:
         request_id: str | None = None,
         new: tuple[DocumentRow, FileRow] | None = None,
         conn: aiosqlite.Connection | None = None,
+        now: datetime | None = None,
     ) -> TransitionResult:
         """Apply ``event`` to one document in one ``cache.db`` transaction.
 
@@ -380,7 +381,8 @@ class LifecycleService:
 
         ``new`` is required for ``FETCH``, and ``archive_path`` and ``request_id`` for
         ``ARCHIVE_VERIFIED``.
-        Pass ``conn`` to join a transaction of ``Database.write()``.
+        Pass ``conn`` to join a transaction of ``Database.write()``. ``now`` is the time of the
+        event, by default that of the clock; ``FETCH`` always uses the clock.
 
         ``PURGE`` also needs a recorded decision and an earlier notice (``_may_purge``), and
         deletes the text of the document in the same transaction.
@@ -399,7 +401,7 @@ class LifecycleService:
             if document is None:
                 return TransitionResult(False, None, None, ErrorCode.NOT_FOUND)
 
-            now = self.clock.now()
+            now = now or self.clock.now()
             changes = await self._changes(
                 writer, document, event, now, decided_by, batch_id, request_id
             )
@@ -786,7 +788,9 @@ class LifecycleService:
                         (batch.batch_id,),
                     )
                 for (doc_id,) in items:
-                    await self.transition(doc_id, Event.BATCH_CLOSE, batch_id=batch.batch_id)
+                    await self.transition(
+                        doc_id, Event.BATCH_CLOSE, batch_id=batch.batch_id, now=now
+                    )
                 await store.review_batch_set_closed(batch.batch_id, now)
         return len(batches)
 
