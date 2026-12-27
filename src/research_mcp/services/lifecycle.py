@@ -32,6 +32,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
@@ -89,6 +90,10 @@ NOTICE_LEAD = timedelta(hours=24)
 # stops a notice that was missed from being sent moments before the purge.
 NOTICE_MIN_AGE = timedelta(hours=12)
 _TITLE_CHARS = 100
+# The review notice states its window, and the stored notice is the record of that promise:
+# recovery reads it back, so the two must match.
+_REVIEW_BODY = "Answer within {hours} hours. Unanswered items are kept."
+_REVIEW_HOURS = re.compile(r"Answer within (\d+) hours\.")
 # Every extension of a stored file (``Downloader``).
 _STORED_EXTENSIONS = sorted({*EXTENSIONS.values(), "bin"})
 
@@ -910,13 +915,15 @@ class LifecycleService:
 
     # @spec CACHE-31
     async def run_review(self, now: datetime) -> str | None:
-        """Finish an interrupted run, close the due batches, then put every document due for a
+        """Close the due batches, finish an interrupted run, then put every document due for a
         review into one new batch and announce it. Return the id of the last batch recorded,
         or ``None`` when there was none."""
         ports = self._reviews
         async with self._review_lock:
-            # First, so that a recovered batch whose window is over closes in this run.
+            # First, so that a failing recovery cannot hold up the batches already recorded.
+            await self._close_due(now)
             announced = await self._finish_interrupted()
+            # Again: the window of a recovered batch may be over.
             await self._close_due(now)
             due = await self._due_for_review(now)
             if not due:
@@ -1007,7 +1014,8 @@ class LifecycleService:
 
     async def _announce(self, batch_id: str, count: int) -> None:
         """Send the one notice of a batch, then record the batch with a window that starts at
-        that notice. A batch whose notice is already stored is not announced again."""
+        that notice. A batch whose notice is already stored is not announced again, and keeps
+        the window that notice promised, whatever the setting is now."""
         ports = self._reviews
         noun = "item is" if count == 1 else "items are"
         hours = self.settings.batch_open_hours
@@ -1021,12 +1029,15 @@ class LifecycleService:
                     "info",
                     f"/ui/review/{batch_id}",
                     key,
-                    body=f"Answer within {hours} hours. Unanswered items are kept.",
+                    body=_REVIEW_BODY.format(hours=hours),
                 )
             )
             sent = await ports.store.notification_by_dedupe_key(key)
-        # An emitter that stores nothing leaves only the clock.
+        # An emitter that stores nothing leaves only the clock and the setting.
         notified = self.clock.now() if sent is None else sent.ts
+        promised = None if sent is None else _REVIEW_HOURS.match(sent.body)
+        if promised is not None:
+            hours = int(promised[1])
         await ports.store.review_batch_insert(
             ReviewBatchRow(
                 batch_id=batch_id,

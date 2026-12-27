@@ -65,12 +65,12 @@ class Review:
         self.emits = 0
         self.service = self.start()
 
-    def start(self, **ports: Any) -> LifecycleService:
+    def start(self, *, batch_open_hours: int = 24, **ports: Any) -> LifecycleService:
         """A service as after a restart."""
         return LifecycleService(
             self.db,
             clock=self.clock,
-            settings=CacheSettings(),
+            settings=CacheSettings(batch_open_hours=batch_open_hours),
             review=ReviewPorts(self.state, self._emit, self._recheck, **ports),
         )
 
@@ -323,6 +323,55 @@ async def test_a_sent_notice_keeps_its_deadline_when_the_batch_row_failed(
     assert (batch.notified_at, batch.closes_at) == (NOW, NOW + DAY)
     assert (await review.document("a")).state == state
     assert (review.emits, len(review.notifier.runs), len(review.webhook.posts)) == (1, 1, 1)
+
+
+async def test_a_changed_window_setting_does_not_move_an_announced_deadline(
+    review: Review, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """@spec CACHE-31: recovery keeps the window that the notice promised."""
+    await review.store("a")
+
+    async def fail(row: object) -> None:
+        raise OSError("crash")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(review.state, "review_batch_insert", fail)
+        with pytest.raises(OSError, match="crash"):
+            await review.run()
+    batch_id = (await review.document("a")).review_batch_id
+    assert batch_id is not None
+
+    review.advance(DAY / 2)
+    review.service = review.start(batch_open_hours=12)
+    await review.run()
+
+    batch = await review.state.review_batch_get(batch_id)
+    assert batch is not None
+    assert (batch.closes_at, batch.closed_at) == (NOW + DAY, None)
+    assert (await review.document("a")).state == "expiring"
+
+
+async def test_a_failing_recovery_does_not_stop_due_batches_from_closing(
+    review: Review,
+) -> None:
+    """@spec CACHE-33: a recorded batch closes although an interrupted one cannot be sent."""
+    await review.store("a")
+    first = await review.run()
+    assert first is not None
+    await review.store("b")
+    review.emit_error = OSError("crash")
+    with pytest.raises(OSError, match="crash"):
+        await review.run()
+
+    review.advance(DAY)
+    with pytest.raises(OSError, match="crash"):
+        await review.run()
+
+    assert (await review.document("a")).state == "kept"
+    batch = await review.state.review_batch_get(first)
+    assert batch is not None
+    assert batch.closed_at == review.clock.now()
+    assert (await review.document("b")).state == "expiring"
 
 
 async def test_a_failed_recheck_does_not_stop_the_review(review: Review) -> None:
