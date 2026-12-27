@@ -129,6 +129,14 @@ class TrashPorts(NamedTuple):
     emit: Callable[[HealthEvent], Awaitable[object]]  # ``NotifyService.emit``
 
 
+class ReviewPorts(NamedTuple):
+    """What the review batch methods need besides ``cache.db``."""
+
+    store: StateStore  # holds ``review_batches``
+    emit: Callable[[HealthEvent], Awaitable[object]]  # ``NotifyService.emit``
+    recheck: Callable[[], Awaitable[object]]  # ``IntegrityService.recheck_cache``
+
+
 class _Discarded(NamedTuple):
     doc_id: str
     trash_until: datetime
@@ -320,6 +328,7 @@ class LifecycleService:
         settings: CacheSettings,
         pinned_by: PinnedByCollection | None = None,
         trash: TrashPorts | None = None,
+        review: ReviewPorts | None = None,
     ) -> None:
         self.db = db
         self.clock = clock
@@ -332,6 +341,8 @@ class LifecycleService:
         self.embeddings = EmbeddingsRepo(db)
         self._trash_ports = trash
         self._notice_lock = anyio.Lock()
+        self._review_ports = review
+        self._review_lock = anyio.Lock()  # one review operation at a time
 
     # @spec CACHE-30
     async def transition(
@@ -752,6 +763,32 @@ class LifecycleService:
             (sha256, name, name),
         )
         return settled
+
+    # @spec CACHE-33
+    async def close_due_batches(self, now: datetime) -> int:
+        """Close every batch past its ``closes_at``: its unanswered items become ``kept``, and
+        nothing is deleted. Return how many batches were closed.
+
+        A batch is marked closed only after its items changed, so an interrupted call leaves it
+        due and the next one finishes it. An item with a pending archive request is left to the
+        archive job (``transition`` refuses it)."""
+        if self._review_ports is None:
+            raise RuntimeError("LifecycleService was made without its review ports")
+        store = self._review_ports.store
+        async with self._review_lock:
+            batches = await store.review_batches_due(now)
+            for batch in batches:
+                async with self.db.read() as conn:
+                    items = await _all(
+                        conn,
+                        "SELECT doc_id FROM documents "
+                        "WHERE state = 'expiring' AND review_batch_id = ?",
+                        (batch.batch_id,),
+                    )
+                for (doc_id,) in items:
+                    await self.transition(doc_id, Event.BATCH_CLOSE, batch_id=batch.batch_id)
+                await store.review_batch_set_closed(batch.batch_id, now)
+        return len(batches)
 
     # @spec CACHE-36
     async def trash_purge_notice(self, now: datetime) -> int:
