@@ -19,13 +19,20 @@ columns describe an archived copy only together with ``state = 'archived'``.
 
 ``CollectionsRepo`` holds the collections of 5.9, and ``LifecycleService.collections`` is the
 logic of the ``collections`` tool, including the pins of rows 14 and 15.
+
+``run_review``, ``close_due_batches`` and ``review_list`` are the review batch of 5.6. A batch
+spans two databases: the items are marked ``expiring`` in ``cache.db`` first, and the row of
+``state.db.review_batches`` follows the notice. So ``expiring`` items with no batch row mean an
+interrupted run, which the next ``run_review`` finishes.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
+import re
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
@@ -44,7 +51,13 @@ from research_mcp.core.errors import ErrorCode, ToolError
 from research_mcp.core.ids import IdentifierError, parse_any
 from research_mcp.core.models import Clock
 from research_mcp.platform.download import EXTENSIONS
-from research_mcp.platform.stores import Database, MaintenanceRunRow, StateStore, _iso
+from research_mcp.platform.stores import (
+    Database,
+    MaintenanceRunRow,
+    ReviewBatchRow,
+    StateStore,
+    _iso,
+)
 from research_mcp.services.cache import (
     NO_STATE,
     DocumentRow,
@@ -52,11 +65,13 @@ from research_mcp.services.cache import (
     DocumentState,
     FileRow,
     OutboxRepo,
+    WorkRow,
     WorksRepo,
     _all,
     _execute,
     _reading,
 )
+from research_mcp.services.cite import _names, _string, _year
 from research_mcp.services.embeddings import EmbeddingsRepo
 from research_mcp.services.health_eval import HealthEvent
 from research_mcp.settings import CacheSettings
@@ -75,6 +90,10 @@ NOTICE_LEAD = timedelta(hours=24)
 # stops a notice that was missed from being sent moments before the purge.
 NOTICE_MIN_AGE = timedelta(hours=12)
 _TITLE_CHARS = 100
+# The review notice states its window, and the stored notice is the record of that promise:
+# recovery reads it back, so the two must match.
+_REVIEW_BODY = "Answer within {hours} hours. Unanswered items are kept."
+_REVIEW_HOURS = re.compile(r"Answer within (\d+) hours\.")
 # Every extension of a stored file (``Downloader``).
 _STORED_EXTENSIONS = sorted({*EXTENSIONS.values(), "bin"})
 
@@ -127,6 +146,39 @@ class TrashPorts(NamedTuple):
     data_dir: Path
     store: StateStore  # remembers in ``maintenance_runs`` which discards were announced
     emit: Callable[[HealthEvent], Awaitable[object]]  # ``NotifyService.emit``
+
+
+class ReviewPorts(NamedTuple):
+    """What the review methods need besides ``cache.db``."""
+
+    store: StateStore  # holds ``review_batches``
+    emit: Callable[[HealthEvent], Awaitable[object]]  # ``NotifyService.emit``
+    recheck: Callable[[], Awaitable[object]] | None = None  # ``IntegrityService.recheck_cache``
+    recheck_before_review: bool = True  # ``integrity.recheck_before_review``
+
+
+class ReviewItem(BaseModel):
+    model_config = ConfigDict(frozen=True, defer_build=True)
+
+    doc_id: str
+    title: Untrusted
+    citation: Untrusted
+    source: str
+    size_bytes: int
+    age_days: int  # whole days since it was cached
+    times_asked: int  # earlier reviews that asked about it (``reask_count``)
+    last_accessed_at: datetime | None
+    integrity_change: str | None
+
+
+class ReviewList(BaseModel):
+    """``batch_id`` is ``None``, with no items, when no batch is open."""
+
+    model_config = ConfigDict(frozen=True, defer_build=True)
+
+    batch_id: str | None = None
+    closes_at: datetime | None = None
+    items: list[ReviewItem] = []
 
 
 class _Discarded(NamedTuple):
@@ -320,6 +372,7 @@ class LifecycleService:
         settings: CacheSettings,
         pinned_by: PinnedByCollection | None = None,
         trash: TrashPorts | None = None,
+        review: ReviewPorts | None = None,
     ) -> None:
         self.db = db
         self.clock = clock
@@ -332,6 +385,9 @@ class LifecycleService:
         self.embeddings = EmbeddingsRepo(db)
         self._trash_ports = trash
         self._notice_lock = anyio.Lock()
+        self._review_ports = review
+        # A run between its two databases must not look interrupted to another run.
+        self._review_lock = anyio.Lock()
 
     # @spec CACHE-30
     async def transition(
@@ -851,6 +907,176 @@ class LifecycleService:
         row = await self._ports.store.maintenance_run_latest(_notice_check(doc_id))
         return row.ts if row is not None and row.detail == _iso(trash_until) else None
 
+    @property
+    def _reviews(self) -> ReviewPorts:
+        if self._review_ports is None:
+            raise RuntimeError("LifecycleService was made without its review ports")
+        return self._review_ports
+
+    # @spec CACHE-31
+    async def run_review(self, now: datetime) -> str | None:
+        """Close the due batches, finish an interrupted run, then put every document due for a
+        review into one new batch and announce it. Return the id of the last batch recorded,
+        or ``None`` when there was none."""
+        ports = self._reviews
+        async with self._review_lock:
+            # First, so that a failing recovery cannot hold up the batches already recorded.
+            await self._close_due(now)
+            announced = await self._finish_interrupted()
+            # Again: the window of a recovered batch may be over.
+            await self._close_due(now)
+            due = await self._due_for_review(now)
+            if not due:
+                return announced
+            await self._recheck(ports)
+            batch_id = str(ULID())
+            count = 0
+            async with self.db.write() as conn:
+                for doc_id in due:
+                    done = await self.transition(
+                        doc_id, Event.REVIEW_DUE, batch_id=batch_id, conn=conn
+                    )
+                    count += done.ok
+            if not count:
+                return announced
+            await self._announce(batch_id, count)
+            return batch_id
+
+    # @spec CACHE-33
+    async def close_due_batches(self, now: datetime) -> int:
+        """Row 9 for every batch whose window is over: what has no decision becomes ``kept``.
+        Return how many batches were closed."""
+        async with self._review_lock:
+            return await self._close_due(now)
+
+    async def _close_due(self, now: datetime) -> int:
+        store = self._reviews.store
+        batches = await store.review_batches_due(now)
+        for batch in batches:
+            async with self.db.write() as conn:
+                for doc_id in await self._in_batch(batch.batch_id, conn=conn):
+                    # Refused while an archive request is pending: its job finishes it.
+                    await self.transition(
+                        doc_id, Event.BATCH_CLOSE, batch_id=batch.batch_id, conn=conn
+                    )
+            # Last, so that an interrupted close is done again.
+            await store.review_batch_set_closed(batch.batch_id, now)
+        return len(batches)
+
+    async def _finish_interrupted(self) -> str | None:
+        """Record each batch that has ``expiring`` items but no row, announcing it if that
+        did not happen yet."""
+        async with self.db.read() as conn:
+            found = await _all(
+                conn,
+                "SELECT review_batch_id, count(*) FROM documents WHERE state = 'expiring' "
+                "AND review_batch_id IS NOT NULL GROUP BY review_batch_id ORDER BY review_batch_id",
+            )
+        last = None
+        for batch_id, count in found:
+            if await self._reviews.store.review_batch_get(batch_id) is None:
+                await self._announce(batch_id, count)
+                last = batch_id
+        return last
+
+    async def _due_for_review(self, now: datetime) -> list[str]:
+        """The documents of rows 2 and 3."""
+        lead = timedelta(days=self.settings.review_lead_days)
+        async with self.db.read() as conn:
+            found = await _all(
+                conn,
+                "SELECT doc_id FROM documents WHERE coalesce(archive_upload_state, '') != "
+                "'pending' AND ((state = 'cached' AND expires_at <= ?) "
+                "OR (state = 'kept' AND next_ask_at <= ?)) ORDER BY doc_id",
+                (_iso(now + lead), _iso(now)),
+            )
+        return [doc_id for (doc_id,) in found]
+
+    async def _in_batch(
+        self, batch_id: str, *, conn: aiosqlite.Connection | None = None
+    ) -> list[str]:
+        async with _reading(self.db, conn) as reader:
+            found = await _all(
+                reader,
+                "SELECT doc_id FROM documents WHERE state = 'expiring' AND review_batch_id = ? "
+                "ORDER BY doc_id",
+                (batch_id,),
+            )
+        return [doc_id for (doc_id,) in found]
+
+    async def _recheck(self, ports: ReviewPorts) -> None:
+        if not ports.recheck_before_review or ports.recheck is None:
+            return
+        try:
+            await ports.recheck()
+        except Exception as exc:  # noqa: BLE001 (the review goes on with the stored status)
+            _log.warning("cache.review_recheck_failed", extra={"error": type(exc).__name__})
+
+    async def _announce(self, batch_id: str, count: int) -> None:
+        """Send the one notice of a batch, then record the batch with a window that starts at
+        that notice. A batch whose notice is already stored is not announced again, and keeps
+        the window that notice promised, whatever the setting is now."""
+        ports = self._reviews
+        noun = "item is" if count == 1 else "items are"
+        hours = self.settings.batch_open_hours
+        key = f"review_batch_ready:{batch_id}"
+        sent = await ports.store.notification_by_dedupe_key(key)
+        if sent is None:
+            await ports.emit(
+                HealthEvent(
+                    "review_batch_ready",
+                    f"{count} cached {noun} due for review",
+                    "info",
+                    f"/ui/review/{batch_id}",
+                    key,
+                    body=_REVIEW_BODY.format(hours=hours),
+                )
+            )
+            sent = await ports.store.notification_by_dedupe_key(key)
+        # An emitter that stores nothing leaves only the clock and the setting.
+        notified = self.clock.now() if sent is None else sent.ts
+        promised = None if sent is None else _REVIEW_HOURS.match(sent.body)
+        if promised is not None:
+            hours = int(promised[1])
+        await ports.store.review_batch_insert(
+            ReviewBatchRow(
+                batch_id=batch_id,
+                created_at=notified,
+                notified_at=notified,
+                closes_at=notified + timedelta(hours=hours),
+                item_count=count,
+            )
+        )
+
+    # @spec CACHE-35
+    async def review_list(self, batch_id: str | None = None) -> ReviewList:
+        """The items of a batch that are still ``expiring``; without an id, of the newest open
+        batch. Raises ``ToolError`` ``not_found`` for an unknown id."""
+        store = self._reviews.store
+        now = self.clock.now()
+        if batch_id is None:
+            batch = await store.review_batch_newest_open(now)
+            if batch is None:
+                return ReviewList()
+        else:
+            batch = await store.review_batch_get(batch_id)
+            if batch is None:
+                raise ToolError(ErrorCode.NOT_FOUND, "No review batch has this id")
+        items = []
+        async with self.db.read() as conn:
+            for doc_id in await self._in_batch(batch.batch_id, conn=conn):
+                document = await self.documents.get(doc_id, conn=conn)
+                if document is None:
+                    continue
+                files = await self.documents.files(doc_id, conn=conn)
+                work = (
+                    None
+                    if document.work_id is None
+                    else await self.works.get(document.work_id, conn=conn)
+                )
+                items.append(_review_item(document, files, work, now))
+        return ReviewList(batch_id=batch.batch_id, closes_at=batch.closes_at, items=items)
+
     # @spec CACHE-45
     async def collections(
         self,
@@ -942,6 +1168,40 @@ class LifecycleService:
         for work_id in work_ids:
             found[work_id] = [_summary(row) for row in await self.documents.list_by_work(work_id)]
         return found
+
+
+def _review_item(
+    document: DocumentRow, files: Sequence[FileRow], work: WorkRow | None, now: datetime
+) -> ReviewItem:
+    title = work.title if work else document.origin_url or document.doc_id
+    status = work.integrity_status if work else "unknown"
+    changed = status not in ("unknown", document.integrity_at_fetch)
+    return ReviewItem(
+        doc_id=document.doc_id,
+        title=Untrusted(source="cache", content=title),
+        citation=Untrusted(source="cache", content=_citation(work) if work else title),
+        source=document.source,
+        size_bytes=sum(file.size_bytes for file in files),
+        age_days=(now - document.cached_at).days,
+        times_asked=document.reask_count,
+        last_accessed_at=document.last_accessed_at,
+        integrity_change=f"{status} since caching" if changed else None,
+    )
+
+
+def _citation(work: WorkRow) -> str:
+    """One line from the stored CSL snapshot. It needs no extra and no network."""
+    csl = json.loads(work.csl_json)
+    authors = "; ".join(f"{family}, {given}" if given else family for family, given in _names(csl))
+    year = _year(csl)
+    parts = [
+        " ".join(filter(None, (authors, f"({year})" if year else None))),
+        _string(csl, "title") or work.title,
+        _string(csl, "container-title"),
+    ]
+    text = " ".join(f"{part.rstrip('.')}." for part in parts if part)
+    doi = _string(csl, "DOI")
+    return f"{text} https://doi.org/{doi}" if doi else text
 
 
 async def _file_use(conn: aiosqlite.Connection, sha256: str) -> FileUse:
