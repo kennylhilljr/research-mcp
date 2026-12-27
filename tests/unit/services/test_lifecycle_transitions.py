@@ -212,7 +212,6 @@ ROWS = [
         decided=AGENT,
         args={"archive_path": "/drive/a.pdf", "request_id": REQUEST},
     ),
-    # An agent discards only through ``decide``, which passes this.
     Row(
         Event.DISCARD,
         _expiring(),
@@ -220,7 +219,7 @@ ROWS = [
         TRASHED,
         AGENT,
         AGENT,
-        REVIEWED | {"_from_decide": True},
+        REVIEWED,
     ),
     Row(Event.DISCARD, PINNED | {"pin_direct": True}, "discarded", TRASHED, OWNER, OWNER),
     Row(Event.KEEP, _expiring(), "cached", {"expires_at": NOW + RETENTION}, OWNER, OWNER, REVIEWED),
@@ -284,7 +283,10 @@ async def test_lifecycle_transition_row(db: Database, service: LifecycleService,
     if row.actor:
         args["decided_by"], args["channel"] = row.actor
 
-    result = await service.transition("doc-1", row.event, **args)
+    # An agent discards only through ``decide``, which applies the row with ``_transition``.
+    agent_discard = row.event is Event.DISCARD and row.actor == AGENT
+    apply = service._transition if agent_discard else service.transition
+    result = await apply("doc-1", row.event, **args)
 
     before = "(none)" if row.start is None else row.start.get("state", "cached")
     assert (result.ok, result.from_state, result.state) == (True, before, row.to)
@@ -430,14 +432,13 @@ async def test_racing_review_decisions_apply_once(
     second: Event,
     actors: tuple[tuple[str, str], tuple[str, str]],
 ) -> None:
-    """@spec CACHE-30: of two racing review decisions, the loser reports the current state."""
+    """@spec CACHE-30: of two racing review decisions, as ``decide`` applies them, the loser
+    reports the current state."""
     await _store(db, **_expiring())
 
     results = await asyncio.gather(
         *(
-            service.transition(
-                "doc-1", event, decided_by=who, channel=channel, batch_id="b1", _from_decide=True
-            )
+            service._transition("doc-1", event, decided_by=who, channel=channel, batch_id="b1")
             for event, (who, channel) in zip((first, second), actors, strict=True)
         )
     )

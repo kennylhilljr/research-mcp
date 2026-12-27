@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime, timedelta
@@ -720,9 +721,21 @@ async def test_an_agent_cannot_discard_around_decide(review: Review, late: bool)
     agent = {"decided_by": "agent", "channel": "mcp"}
 
     (refused,) = await review.service.discard(["a"], **agent)
-    direct = await review.service.transition(
-        "a", Event.DISCARD, decided_by="agent", channel="mcp", batch_id=batch_id
-    )
+    every: dict[str, Any] = {
+        **agent,
+        "batch_id": batch_id,
+        "archive_path": "/drive/a.pdf",
+        "archive_fallback": True,
+        "request_id": "request:1",
+        "new": None,
+    }
+    # A new parameter must be tried here too.
+    parameters = inspect.signature(review.service.transition).parameters
+    assert set(parameters) == {"doc_id", "event", "conn", *every}
+    direct = await review.service.transition("a", Event.DISCARD, **every)
+    assert not direct.ok
+    async with review.db.write() as conn:
+        direct = await review.service.transition("a", Event.DISCARD, conn=conn, **every)
 
     assert (refused.ok, refused.code) == (False, ErrorCode.INVALID_ARGUMENT)
     assert (direct.ok, direct.code) == (False, ErrorCode.INVALID_ARGUMENT)

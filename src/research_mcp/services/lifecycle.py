@@ -478,7 +478,6 @@ class LifecycleService:
         request_id: str | None = None,
         new: tuple[DocumentRow, FileRow] | None = None,
         conn: aiosqlite.Connection | None = None,
-        _from_decide: bool = False,
     ) -> TransitionResult:
         """Apply ``event`` to one document in one ``cache.db`` transaction.
 
@@ -494,8 +493,8 @@ class LifecycleService:
         actions outside a review, which cannot archive or discard an ``expiring`` document.
         ``KEEP``, ``REVIEW_DUE`` and ``BATCH_CLOSE`` always need it.
 
-        A ``DISCARD`` by an agent is refused, whatever its ``batch_id``, unless ``decide`` makes
-        it: only ``decide`` checks that the batch is open and notifies the owner.
+        A ``DISCARD`` by an agent is always refused here. Only ``decide`` makes one, because it
+        checks that the batch is open and notifies the owner.
 
         While an archive request is pending, system events and review decisions are refused. A
         later action outside the review withdraws the request, so its verification is refused.
@@ -509,10 +508,39 @@ class LifecycleService:
         ``PURGE`` also needs a recorded decision and an earlier notice (``_may_purge``), and
         deletes the text of the document in the same transaction.
         """
+        if event is Event.DISCARD and decided_by == "agent":
+            batch_id = None  # as outside a review, where only the owner discards
+        return await self._transition(
+            doc_id,
+            event,
+            decided_by=decided_by,
+            channel=channel,
+            batch_id=batch_id,
+            archive_path=archive_path,
+            archive_fallback=archive_fallback,
+            request_id=request_id,
+            new=new,
+            conn=conn,
+        )
+
+    async def _transition(
+        self,
+        doc_id: str,
+        event: Event,
+        *,
+        decided_by: str | None,
+        channel: str | None,
+        batch_id: str | None,
+        archive_path: str | None = None,
+        archive_fallback: bool = False,
+        request_id: str | None = None,
+        new: tuple[DocumentRow, FileRow] | None = None,
+        conn: aiosqlite.Connection | None = None,
+    ) -> TransitionResult:
+        """``transition`` without its refusal of agent discards. Only ``transition`` and
+        ``decide`` call it."""
         decided_by, channel = _actor(event, decided_by, channel)
         _require(doc_id, event, batch_id, archive_path, request_id, new)
-        if event is Event.DISCARD and decided_by == "agent" and not _from_decide:
-            batch_id = None  # as outside a review, where only the owner discards
 
         async with nullcontext(conn) if conn else self.db.write() as writer:
             document = await self.documents.get(doc_id, conn=writer)
@@ -1198,14 +1226,13 @@ class LifecycleService:
                     raise _closed_batch()
                 titles = await self._batch_titles(conn, batch_id, decisions)
                 done = [
-                    await self.transition(
+                    await self._transition(
                         decision.doc_id,
                         _CHOICES[decision.choice],
                         decided_by=decided_by,
                         channel=channel,
                         batch_id=batch_id,
                         conn=conn,
-                        _from_decide=True,
                     )
                     for decision in decisions
                 ]
