@@ -51,11 +51,16 @@ from research_mcp.core.ids import IdentifierError, parse_any
 from research_mcp.core.models import Clock, JsonValue
 from research_mcp.platform.download import EXTENSIONS
 from research_mcp.platform.stores import (
+    OUTBOX_PAGE,
+    CacheStore,
     Database,
     MaintenanceRunRow,
     ReviewBatchRow,
+    ReviewEventRow,
     StateStore,
     _iso,
+    _parsed,
+    _review_event,
 )
 from research_mcp.services.cache import (
     NO_STATE,
@@ -968,6 +973,7 @@ class LifecycleService:
                 "WHERE d.review_batch_id = ? ORDER BY d.source, d.doc_id",
                 (batch.batch_id,),
             )
+        decisions = await self._decisions(batch.batch_id, [row[0] for row in found])
         items = []
         for row in found:
             doc_id, source, cached_at, asked, accessed, at_fetch, url, title, csl, status, size = (
@@ -986,7 +992,7 @@ class LifecycleService:
                     times_asked=asked,
                     last_accessed_at=accessed,
                     integrity_change=_integrity_change(at_fetch, status),
-                    decision=await self._decision(doc_id, batch.batch_id),
+                    decision=decisions.get(doc_id),
                 )
             )
         return ReviewBatchView(
@@ -997,37 +1003,29 @@ class LifecycleService:
             items=items,
         )
 
-    async def _decision(self, doc_id: str, batch_id: str) -> ReviewChoice | None:
-        """The answer a person or agent gave for this item of this batch, from the lifecycle
-        record: it stays when the document changes later."""
+    async def _decisions(self, batch_id: str, doc_ids: Sequence[str]) -> dict[str, ReviewChoice]:
+        """The answers a person or agent gave for these items of this batch, from the lifecycle
+        record: they stay when a document changes later."""
         # The outbox first: the drainer copies a row to ``state.db`` before it deletes it.
-        async with self.db.read() as conn:
-            queued = await _all(
-                conn,
-                "SELECT payload_json ->> 'ts', payload_json ->> 'batch_id', "
-                "payload_json ->> 'from_state', payload_json ->> 'to_state', "
-                "payload_json ->> 'channel' FROM outbox "
-                "WHERE CASE WHEN json_valid(payload_json) THEN payload_json ->> 'doc_id' END = ?",
-                (doc_id,),
-            )
-        # Each as (ts, batch_id, from_state, to_state, channel).
-        events: list[tuple[datetime, str | None, str, str, str | None]] = [
-            (datetime.fromisoformat(ts), batch, from_state, to_state, channel)
-            for ts, batch, from_state, to_state, channel in queued
-        ]
-        events += [
-            (e.ts, e.batch_id, e.from_state, e.to_state, e.channel)
-            for e in await self._reviews.store.review_event_list(doc_id)
-        ]
+        events: list[ReviewEventRow] = []
+        cache, after = CacheStore(self.db), 0
+        while page := await cache.outbox_page(after, OUTBOX_PAGE):
+            # As in the drainer, a malformed row is not an event.
+            parsed = [_parsed(_review_event, row) for _, row in page if row is not None]
+            events += [event for event in parsed if event is not None]
+            after = page[-1][0]
+        for doc_id in doc_ids:
+            events += await self._reviews.store.review_event_list(doc_id)
         answers = [
-            (ts, _CHOICES[to_state])
-            for ts, batch, from_state, to_state, channel in events
-            if batch == batch_id
-            and from_state == "expiring"
-            and to_state in _CHOICES
-            and channel in ("ui", "mcp")  # not the system: a batch close or a collection
+            event
+            for event in events
+            if event.batch_id == batch_id
+            and event.from_state == "expiring"
+            and event.to_state in _CHOICES
+            and event.channel in ("ui", "mcp")  # not the system: a batch close or a collection
         ]
-        return max(answers)[1] if answers else None
+        answers.sort(key=lambda event: event.ts)  # the latest answer wins
+        return {event.doc_id: _CHOICES[event.to_state] for event in answers}
 
     # @spec CACHE-36
     async def trash_purge_notice(self, now: datetime) -> int:

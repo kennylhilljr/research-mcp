@@ -713,3 +713,47 @@ async def test_review_list_shows_the_recorded_decision(
         "pin": "pin",
         "silent": None,
     }
+
+
+async def test_review_list_reads_past_a_malformed_outbox_row(cache: Cache, review: Review) -> None:
+    """@spec CACHE-35: a malformed row, which the drainer leaves in the outbox for a person,
+    neither breaks the list nor counts as a decision."""
+    await cache.batch("b1", NOW + DAY)
+    await cache.store("a")
+    event = {
+        "doc_id": "a",
+        "batch_id": "b1",
+        "from_state": "expiring",
+        "to_state": "discarded",
+        "channel": "ui",
+    }
+    async with cache.db.write() as conn:
+        for payload in ("not json", json.dumps(event), json.dumps(event | {"ts": "someday"})):
+            await conn.execute(
+                "INSERT INTO outbox (ts, kind, payload_json) VALUES (?, 'transition', ?)",
+                (NOW.isoformat(), payload),
+            )
+    assert [item.decision for item in (await review.service.review_list()).items] == [None]
+
+    owner: dict[str, Any] = {"decided_by": "owner", "channel": "ui"}
+    assert (await review.service.transition("a", Event.KEEP, batch_id="b1", **owner)).ok
+
+    assert [item.decision for item in (await review.service.review_list()).items] == ["keep"]
+
+
+async def test_review_list_runs_on_the_oldest_supported_sqlite(
+    cache: Cache, review: Review
+) -> None:
+    """@spec PLAT-50: SQLite 3.37 is supported, and it has no ``->`` or ``->>`` (added in 3.38)."""
+    await cache.batch("b1", NOW + DAY)
+    await cache.store("a")
+    statements: list[str] = []
+    for db in (cache.db, cache.state.db):
+        async with db.read() as first, db.read() as second:  # both pooled readers
+            await first.set_trace_callback(statements.append)
+            await second.set_trace_callback(statements.append)
+
+    assert len((await review.service.review_list()).items) == 1
+
+    assert any("FROM outbox" in sql for sql in statements)
+    assert [sql for sql in statements if "->" in sql] == []
