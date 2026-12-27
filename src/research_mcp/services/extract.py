@@ -267,6 +267,8 @@ def _read_pdf(doc: pymupdf.Document, max_pages: int) -> tuple[list[str], list[Se
     if not doc.is_pdf or encrypted or doc.page_count == 0:
         raise extract_failed()
     if doc.page_count > max_pages:
+        # The log reason ``page_cap`` is not recorded yet: the worker protocol cannot carry
+        # it, so the parent logs ``crash``. M2-03 owns that change (platform/workers.py).
         raise extract_failed()
     pages = [
         page.get_text("text", sort=True).rstrip()

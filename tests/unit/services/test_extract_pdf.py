@@ -256,8 +256,13 @@ def test_page_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.asyncio
 async def test_page_cap_is_extract_failed_through_worker(tmp_path: Path) -> None:
     path = _pdf(tmp_path, ["a", "b"])
+    runner = WorkerRunner()
+    # The same file succeeds at the cap, so the failure below is not an unrelated crash.
+    result = await runner.run("extract_pdf", {"path": path, "max_pages": 2})
+    assert result == extract_pdf(path)
+
     with pytest.raises(ToolError) as raised:
-        await WorkerRunner().run("extract_pdf", {"path": path, "max_pages": 1})
+        await runner.run("extract_pdf", {"path": path, "max_pages": 1})
 
     assert raised.value.code is ErrorCode.EXTRACT_FAILED
 
