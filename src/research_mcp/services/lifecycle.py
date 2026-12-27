@@ -254,31 +254,43 @@ class CollectionActionResult(BaseModel):
     results: list[CollectionItemResult]
 
 
+ReviewChoice = Literal["archive", "discard", "keep", "pin"]
+# The state an ``expiring`` item goes to with each answer.
+_CHOICES: dict[str, ReviewChoice] = {
+    "archived": "archive",
+    "discarded": "discard",
+    "cached": "keep",
+    "pinned": "pin",
+}
+
+
 class ReviewItem(BaseModel):
-    """One document of a review batch. ``citation`` is ``None`` for a document with no work."""
+    """One document of a review batch (contract: cache tools v1)."""
 
     model_config = ConfigDict(frozen=True, defer_build=True)
 
     doc_id: str
-    state: DocumentState  # ``expiring`` while the item waits for its answer
     title: Untrusted
-    citation: Untrusted | None
+    citation: Untrusted
     source: str
     size_bytes: int
     age_days: int  # whole days since it was cached
-    reask_count: int
+    times_asked: int  # ``documents.reask_count``
     last_accessed_at: datetime | None
     integrity_change: str | None
+    decision: ReviewChoice | None
 
 
-class ReviewList(BaseModel):
-    """A review batch and its items; all empty when there is no open batch."""
+class ReviewBatchView(BaseModel):
+    """A review batch and its items (contract: cache tools v1). When there is no open batch,
+    there are no items, ``open`` is false and the rest is ``None``."""
 
     model_config = ConfigDict(frozen=True, defer_build=True)
 
     batch_id: str | None = None
+    created_at: datetime | None = None
     closes_at: datetime | None = None
-    closed_at: datetime | None = None
+    open: bool = False
     items: list[ReviewItem] = []
 
 
@@ -930,17 +942,17 @@ class LifecycleService:
         return len(batches)
 
     # @spec CACHE-35
-    async def review_list(self, batch_id: str | None = None) -> ReviewList:
+    async def review_list(self, batch_id: str | None = None) -> ReviewBatchView:
         """The batch ``batch_id``, by default the newest open one, with its items by source.
 
-        Answered items and those of a closed batch are listed too, with their state. Raises
+        Answered items and those of a closed batch are listed too. Raises
         ``ToolError(not_found)`` for an unknown id."""
         ports = self._reviews
         now = self.clock.now()
         if batch_id is None:
             batch = await ports.store.review_batch_newest_open(now)
             if batch is None:
-                return ReviewList()
+                return ReviewBatchView()
         else:
             batch = await ports.store.review_batch_get(batch_id)
             if batch is None:
@@ -948,49 +960,74 @@ class LifecycleService:
         async with self.db.read() as conn:
             found = await _all(
                 conn,
-                "SELECT d.doc_id, d.state, d.source, d.cached_at, d.reask_count, "
-                "d.last_accessed_at, d.integrity_at_fetch, w.title, w.csl_json, "
-                "w.integrity_status, "
+                "SELECT d.doc_id, d.source, d.cached_at, d.reask_count, d.last_accessed_at, "
+                "d.integrity_at_fetch, coalesce(d.landing_url, d.origin_url), w.title, "
+                "w.csl_json, w.integrity_status, "
                 "(SELECT coalesce(sum(f.size_bytes), 0) FROM files f WHERE f.doc_id = d.doc_id) "
                 "FROM documents d LEFT JOIN works w ON w.work_id = d.work_id "
                 "WHERE d.review_batch_id = ? ORDER BY d.source, d.doc_id",
                 (batch.batch_id,),
             )
-        items = [
-            ReviewItem(
-                doc_id=doc_id,
-                state=state,
-                title=Untrusted(source="cache", content=title or ""),
-                citation=None
-                if csl is None
-                else Untrusted(source="cache", content=ports.cite(json.loads(csl))),
-                source=source,
-                size_bytes=size,
-                age_days=(now - datetime.fromisoformat(cached_at)).days,
-                reask_count=reask_count,
-                last_accessed_at=accessed,
-                integrity_change=_integrity_change(at_fetch, status),
+        items = []
+        for row in found:
+            doc_id, source, cached_at, asked, accessed, at_fetch, url, title, csl, status, size = (
+                row
             )
-            for (
-                doc_id,
-                state,
-                source,
-                cached_at,
-                reask_count,
-                accessed,
-                at_fetch,
-                title,
-                csl,
-                status,
-                size,
-            ) in found
-        ]
-        return ReviewList(
+            # A document with no work is cited by its address.
+            item = {"type": "webpage", "URL": url} if csl is None else json.loads(csl)
+            items.append(
+                ReviewItem(
+                    doc_id=doc_id,
+                    title=Untrusted(source="cache", content=title or ""),
+                    citation=Untrusted(source="cache", content=ports.cite(item)),
+                    source=source,
+                    size_bytes=size,
+                    age_days=(now - datetime.fromisoformat(cached_at)).days,
+                    times_asked=asked,
+                    last_accessed_at=accessed,
+                    integrity_change=_integrity_change(at_fetch, status),
+                    decision=await self._decision(doc_id, batch.batch_id),
+                )
+            )
+        return ReviewBatchView(
             batch_id=batch.batch_id,
+            created_at=batch.created_at,
             closes_at=batch.closes_at,
-            closed_at=batch.closed_at,
+            open=batch.closed_at is None and batch.closes_at > now,
             items=items,
         )
+
+    async def _decision(self, doc_id: str, batch_id: str) -> ReviewChoice | None:
+        """The answer a person or agent gave for this item of this batch, from the lifecycle
+        record: it stays when the document changes later."""
+        # The outbox first: the drainer copies a row to ``state.db`` before it deletes it.
+        async with self.db.read() as conn:
+            queued = await _all(
+                conn,
+                "SELECT payload_json ->> 'ts', payload_json ->> 'batch_id', "
+                "payload_json ->> 'from_state', payload_json ->> 'to_state', "
+                "payload_json ->> 'channel' FROM outbox "
+                "WHERE CASE WHEN json_valid(payload_json) THEN payload_json ->> 'doc_id' END = ?",
+                (doc_id,),
+            )
+        # Each as (ts, batch_id, from_state, to_state, channel).
+        events: list[tuple[datetime, str | None, str, str, str | None]] = [
+            (datetime.fromisoformat(ts), batch, from_state, to_state, channel)
+            for ts, batch, from_state, to_state, channel in queued
+        ]
+        events += [
+            (e.ts, e.batch_id, e.from_state, e.to_state, e.channel)
+            for e in await self._reviews.store.review_event_list(doc_id)
+        ]
+        answers = [
+            (ts, _CHOICES[to_state])
+            for ts, batch, from_state, to_state, channel in events
+            if batch == batch_id
+            and from_state == "expiring"
+            and to_state in _CHOICES
+            and channel in ("ui", "mcp")  # not the system: a batch close or a collection
+        ]
+        return max(answers)[1] if answers else None
 
     # @spec CACHE-36
     async def trash_purge_notice(self, now: datetime) -> int:

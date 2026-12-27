@@ -18,8 +18,10 @@ from research_mcp.platform.redact import Redactor
 from research_mcp.platform.stores import (
     CACHE_MIGRATIONS,
     STATE_MIGRATIONS,
+    CacheStore,
     Database,
     Migrator,
+    OutboxDrain,
     ReviewBatchRow,
     StateStore,
 )
@@ -596,24 +598,25 @@ async def test_review_items_show_citation_size_age_asks_access_and_integrity_cha
 
     found = await review.service.review_list()
 
-    assert (found.batch_id, found.closes_at, found.closed_at) == ("b1", NOW + DAY, None)
+    assert (found.batch_id, found.created_at, found.closes_at, found.open) == (
+        "b1",
+        NOW,
+        NOW + DAY,
+        True,
+    )
     first, same, unchecked, bare = found.items
     assert first.title == Untrusted(source="cache", content="Computing Machinery")
-    assert first.citation is not None
     assert first.citation.source == "cache"
     for part in ("Turing, Alan", "Computing Machinery", "1950"):
         assert part in first.citation.content
     assert (first.doc_id, first.source, first.size_bytes, first.age_days) == ("a", "arxiv", 1, 120)
-    assert (first.reask_count, first.last_accessed_at) == (2, accessed)
+    assert (first.times_asked, first.last_accessed_at) == (2, accessed)
     assert first.integrity_change == "retracted since caching"
     assert (same.integrity_change, same.last_accessed_at) == (None, None)
-    assert (unchecked.integrity_change, unchecked.state) == (None, "cached")
-    assert (bare.doc_id, bare.source, bare.citation, bare.integrity_change) == (
-        "d",
-        "web",
-        None,
-        None,
-    )
+    assert unchecked.integrity_change is None
+    assert (bare.doc_id, bare.source, bare.integrity_change) == ("d", "web", None)
+    assert bare.citation.content.startswith("@misc{item")
+    assert [item.decision for item in found.items] == [None] * 4
     assert bare.title == Untrusted(source="cache", content="")
     assert [item.doc_id for item in (await review.service.review_list("older")).items] == ["other"]
 
@@ -626,8 +629,9 @@ async def test_review_list_without_an_open_batch_or_with_an_unknown_id(
 
     empty = await review.service.review_list()
 
-    assert (empty.batch_id, empty.items) == (None, [])
-    assert (await review.service.review_list("due")).batch_id == "due"
+    assert (empty.batch_id, empty.open, empty.items) == (None, False, [])
+    due = await review.service.review_list("due")
+    assert (due.batch_id, due.open) == ("due", False)
     with pytest.raises(ToolError) as raised:
         await review.service.review_list("missing")
     assert raised.value.code is ErrorCode.NOT_FOUND
@@ -646,3 +650,66 @@ async def test_review_list_uses_the_injected_citation_formatter(cache: Cache) ->
     [item] = (await service.review_list()).items
 
     assert item.citation == Untrusted(source="cache", content="cited A title")
+
+
+async def test_review_list_has_the_fields_of_the_contract(cache: Cache, review: Review) -> None:
+    """@spec CACHE-35: the result has the fields of ``ReviewBatchView`` and ``ReviewItem``,
+    and a document with no work is cited by its address."""
+    await cache.batch("b1", NOW + DAY)
+    await cache.store("a", landing_url="https://example.test/page", reask_count=2)
+
+    found = (await review.service.review_list()).model_dump()
+
+    assert set(found) == {"batch_id", "created_at", "closes_at", "open", "items"}
+    [item] = found["items"]
+    assert set(item) == {
+        "doc_id",
+        "title",
+        "citation",
+        "source",
+        "size_bytes",
+        "age_days",
+        "times_asked",
+        "last_accessed_at",
+        "integrity_change",
+        "decision",
+    }
+    assert item["times_asked"] == 2
+    assert "https://example.test/page" in item["citation"]["content"]
+
+
+@pytest.mark.parametrize("drained", [False, True])
+async def test_review_list_shows_the_recorded_decision(
+    cache: Cache, review: Review, drained: bool
+) -> None:
+    """@spec CACHE-35: each answered item shows its choice, from the outbox or from
+    ``review_events``; a later change keeps it, and a batch close is no decision."""
+    await cache.batch("b1", NOW + DAY)
+    for doc_id in ("archive", "discard", "keep", "pin", "silent"):
+        await cache.store(doc_id)
+    answers = {
+        "archive": Event.ARCHIVE,
+        "discard": Event.DISCARD,
+        "keep": Event.KEEP,
+        "pin": Event.PIN,
+    }
+    owner: dict[str, Any] = {"decided_by": "owner", "channel": "ui"}
+    for doc_id, event in answers.items():
+        assert (await review.service.transition(doc_id, event, batch_id="b1", **owner)).ok
+    review.clock.advance(60)
+    assert (await review.service.transition("keep", Event.PIN, **owner)).ok
+    assert await review.service.close_due_batches(NOW + DAY) == 1
+    if drained:
+        await OutboxDrain(CacheStore(cache.db), cache.state).drain()
+        assert await cache.outbox() == 0
+
+    found = await review.service.review_list("b1")
+
+    assert found.open is False
+    assert {item.doc_id: item.decision for item in found.items} == {
+        "archive": "archive",
+        "discard": "discard",
+        "keep": "keep",
+        "pin": "pin",
+        "silent": None,
+    }
