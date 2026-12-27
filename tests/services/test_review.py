@@ -211,7 +211,14 @@ class FakeHttp:
 class Review:
     """A service that reviews, with the real ``NotifyService`` over fake channels."""
 
-    def __init__(self, cache: Cache, data_dir: Path, *, recheck_on: bool = True) -> None:
+    def __init__(
+        self,
+        cache: Cache,
+        data_dir: Path,
+        *,
+        recheck_on: bool = True,
+        settings: CacheSettings | None = None,
+    ) -> None:
         self.cache = cache
         self.clock = FakeClock(NOW)
         self.notifier, self.http = FakeNotifier(), FakeHttp()
@@ -230,7 +237,7 @@ class Review:
         self.service = LifecycleService(
             cache.db,
             clock=self.clock,
-            settings=CacheSettings(),
+            settings=settings or CacheSettings(),
             trash=TrashPorts(data_dir, cache.state, self._emit),
             review=ReviewPorts(cache.state, self._emit, self._recheck, recheck_on),
         )
@@ -339,7 +346,7 @@ async def test_only_accepted_transitions_are_counted(
 
     async def racing(doc_id: str, event: Event, **kwargs: Any) -> TransitionResult:
         if event is Event.REVIEW_DUE and doc_id in pinned:
-            await transition(doc_id, Event.PIN, **pin)
+            await transition(doc_id, Event.PIN, conn=kwargs["conn"], **pin)
         return await transition(doc_id, event, **kwargs)
 
     monkeypatch.setattr(review.service, "transition", racing)
@@ -400,7 +407,65 @@ async def test_an_adopted_batch_and_new_items_are_each_announced(
         ("lost", 1),
         (batch_id, 1),
     ]
-    assert [e.ui_path for e in review.events] == ["/ui/review/lost", f"/ui/review/{batch_id}"]
+    assert sorted(e.ui_path or "" for e in review.events) == sorted(
+        ["/ui/review/lost", f"/ui/review/{batch_id}"]
+    )
+
+
+async def test_interrupted_selection_assigns_no_item(
+    cache: Cache, review: Review, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """@spec CACHE-31: the items of a batch change in one transaction, so a run interrupted
+    between two of them changes none and the next run makes one batch with one notice."""
+    await _due(cache, "a")
+    await _due(cache, "b")
+    transition = review.service.transition
+
+    async def interrupted(doc_id: str, event: Event, **kwargs: Any) -> TransitionResult:
+        if doc_id == "b":
+            raise RuntimeError("crash")
+        return await transition(doc_id, event, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(review.service, "transition", interrupted)
+        with pytest.raises(RuntimeError, match="crash"):
+            await review.run()
+    assert [(await cache.document(d)).state for d in ("a", "b")] == ["cached", "cached"]
+    assert await cache.outbox() == 0
+
+    batch_id = await review.run()
+
+    assert [(b.batch_id, b.item_count) for b in await review.batches()] == [(batch_id, 2)]
+    assert (len(review.notifier.runs), len(review.http.posts)) == (1, 1)
+
+
+async def test_every_open_batch_without_a_notice_is_sent(
+    cache: Cache, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """@spec CACHE-31: an older open batch whose notice was lost is still announced once a
+    newer one exists."""
+    review = Review(cache, tmp_path, settings=CacheSettings(batch_open_hours=72))
+
+    async def crash(*args: object) -> None:
+        raise RuntimeError("crash")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(review.notify, "emit", crash)
+        for doc_id in ("a", "b"):
+            await _due(cache, doc_id)
+            with pytest.raises(RuntimeError, match="crash"):
+                await review.run()
+            review.clock.advance(DAY.total_seconds())
+    first, second = await review.batches()
+    assert review.http.posts == []
+
+    await review.run()
+    await review.run()
+
+    assert sorted(payload["ui_path"] for _, payload in review.http.posts) == sorted(
+        f"/ui/review/{batch.batch_id}" for batch in (first, second)
+    )
+    assert len(review.notifier.runs) == 2
 
 
 async def test_a_run_closes_due_batches_first(cache: Cache, review: Review) -> None:

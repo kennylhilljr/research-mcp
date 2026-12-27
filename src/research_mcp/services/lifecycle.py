@@ -85,6 +85,8 @@ NOTICE_LEAD = timedelta(hours=24)
 # stops a notice that was missed from being sent moments before the purge.
 NOTICE_MIN_AGE = timedelta(hours=12)
 _TITLE_CHARS = 100
+# Every batch that is not closed is due by then.
+_END_OF_TIME = datetime.max.replace(tzinfo=UTC)
 # Every extension of a stored file (``Downloader``).
 _STORED_EXTENSIONS = sorted({*EXTENSIONS.values(), "bin"})
 
@@ -789,25 +791,21 @@ class LifecycleService:
         batch and send one notice for it. Return the id of the batch this call gave a row, or
         ``None`` when nothing is due.
 
-        The newest batch that is still open is announced again, so a notice lost to a crash is
-        sent by a later run; its dedupe key keeps a sent one from repeating. A failed
+        Every batch that is still open is announced again, so a notice lost to a crash is sent
+        by a later run; its dedupe key keeps a sent one from repeating. A failed
         integrity recheck is logged and does not stop the review."""
         ports = self._reviews
         async with self._review_lock:
             await self._close_due(now)
             adopted = await self._adopt_batches(now)
-            announce = {batch.batch_id: batch for batch in adopted}
-            if (newest := await ports.store.review_batch_newest_open(now)) is not None:
-                announce[newest.batch_id] = newest
             if ports.recheck_before_review:
                 try:
                     await ports.recheck()
                 except Exception as exc:  # noqa: BLE001 (the review must not depend on a source)
                     _log.warning("cache.review_recheck_failed", extra={"error": type(exc).__name__})
             created = await self._new_batch(now)
-            if created is not None:
-                announce[created.batch_id] = created
-            for batch in announce.values():
+            # The due batches are closed, so the rest are the open ones.
+            for batch in await ports.store.review_batches_due(_END_OF_TIME):
                 await ports.emit(_review_notice(batch))
         if created is not None:
             return created.batch_id
@@ -830,20 +828,25 @@ class LifecycleService:
         ]
 
     async def _new_batch(self, now: datetime) -> ReviewBatchRow | None:
-        """Rows 2 and 3 for every document that is due, as one batch; ``None`` for none."""
+        """Rows 2 and 3 for every document that is due, as one batch; ``None`` for none.
+
+        The items change in one ``cache.db`` transaction, so an interrupted call assigns none.
+        The batch row follows the commit; ``_adopt_batches`` recovers a failure in between."""
         horizon = now + timedelta(days=self.settings.review_lead_days)
-        async with self.db.read() as conn:
+        batch_id = str(ULID())
+        count = 0
+        async with self.db.write() as conn:
             candidates = await _all(
                 conn,
                 "SELECT doc_id FROM documents WHERE (state = 'cached' AND expires_at <= ?) "
                 "OR (state = 'kept' AND next_ask_at <= ?) ORDER BY doc_id",
                 (_iso(horizon), _iso(now)),
             )
-        batch_id = str(ULID())
-        count = 0
-        for (doc_id,) in candidates:
-            done = await self.transition(doc_id, Event.REVIEW_DUE, batch_id=batch_id, now=now)
-            count += done.ok
+            for (doc_id,) in candidates:
+                done = await self.transition(
+                    doc_id, Event.REVIEW_DUE, batch_id=batch_id, now=now, conn=conn
+                )
+                count += done.ok
         return await self._insert_batch(batch_id, count, now) if count else None
 
     async def _insert_batch(self, batch_id: str, count: int, now: datetime) -> ReviewBatchRow:
