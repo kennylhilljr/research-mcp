@@ -478,6 +478,7 @@ class LifecycleService:
         request_id: str | None = None,
         new: tuple[DocumentRow, FileRow] | None = None,
         conn: aiosqlite.Connection | None = None,
+        _from_decide: bool = False,
     ) -> TransitionResult:
         """Apply ``event`` to one document in one ``cache.db`` transaction.
 
@@ -493,6 +494,9 @@ class LifecycleService:
         actions outside a review, which cannot archive or discard an ``expiring`` document.
         ``KEEP``, ``REVIEW_DUE`` and ``BATCH_CLOSE`` always need it.
 
+        A ``DISCARD`` by an agent is refused, whatever its ``batch_id``, unless ``decide`` makes
+        it: only ``decide`` checks that the batch is open and notifies the owner.
+
         While an archive request is pending, system events and review decisions are refused. A
         later action outside the review withdraws the request, so its verification is refused.
         An accepted ``ARCHIVE`` returns a ``request_id``; the archive job hands it back with
@@ -507,6 +511,8 @@ class LifecycleService:
         """
         decided_by, channel = _actor(event, decided_by, channel)
         _require(doc_id, event, batch_id, archive_path, request_id, new)
+        if event is Event.DISCARD and decided_by == "agent" and not _from_decide:
+            batch_id = None  # as outside a review, where only the owner discards
 
         async with nullcontext(conn) if conn else self.db.write() as writer:
             document = await self.documents.get(doc_id, conn=writer)
@@ -764,15 +770,16 @@ class LifecycleService:
 
     # @spec CACHE-36
     async def discard(
-        self, doc_ids: list[str], *, decided_by: str, channel: str, batch_id: str | None = None
+        self, doc_ids: list[str], *, decided_by: str, channel: str
     ) -> list[ActionResult]:
-        """Rows 5 and 6: record each decision, then move the file to the trash. The chunks and
-        vectors stay until the purge. ``batch_id`` makes it a review decision."""
+        """Row 6, for the UI Cache page: record each decision, then move the file to the trash.
+        The chunks and vectors stay until the purge. Every item is refused for an agent, which
+        discards through ``decide`` only."""
         _ = self._ports  # before any row changes
         results = []
         for doc_id in doc_ids:
             done = await self.transition(
-                doc_id, Event.DISCARD, decided_by=decided_by, channel=channel, batch_id=batch_id
+                doc_id, Event.DISCARD, decided_by=decided_by, channel=channel
             )
             if done.ok:
                 await self._settle_files(doc_id)
@@ -1180,11 +1187,8 @@ class LifecycleService:
             raise _invalid("A choice is archive, discard, keep or pin")
         if len({decision.doc_id for decision in decisions}) != len(decisions):
             raise _invalid("A document may have only one decision")
-        # Before any row changes.
         if "discard" in choices:
-            _ = self._ports
-        if "archive" in choices:
-            _ = self._submitter
+            _ = self._ports  # before any row changes
 
         # A caller that goes away must not leave a discard without its notice.
         with anyio.CancelScope(shield=True):
@@ -1201,6 +1205,7 @@ class LifecycleService:
                         channel=channel,
                         batch_id=batch_id,
                         conn=conn,
+                        _from_decide=True,
                     )
                     for decision in decisions
                 ]
@@ -1262,19 +1267,16 @@ class LifecycleService:
             return False
         return True
 
-    @property
-    def _submitter(self) -> SubmitArchive:
-        if self._submit_archive is None:
-            raise RuntimeError("LifecycleService was made without submit_archive")
-        return self._submit_archive
-
     async def _submit(self, requests: Sequence[ArchiveRequest]) -> str | None:
         """The id of the one job for the committed ``requests``; ``None`` when there are none or
-        it could not be submitted."""
+        it could not be submitted, also because the service has no ``submit_archive``."""
         if not requests:
             return None
+        if self._submit_archive is None:
+            _log.warning("cache.archive_not_submitted", extra={"error": "no submit_archive"})
+            return None
         try:
-            return await self._submitter(requests)
+            return await self._submit_archive(requests)
         except Exception as exc:  # noqa: BLE001 (the requests stay in ``pending_archives``)
             _log.warning("cache.archive_not_submitted", extra={"error": type(exc).__name__})
             return None
@@ -1286,7 +1288,6 @@ class LifecycleService:
         """Row 10, for ``library archive``: record a request for each document, each in its own
         transaction, then submit one job for them. A document under review is refused; it is
         archived through ``decide``."""
-        _ = self._submitter  # before any row changes
         done = {
             doc_id: await self.transition(
                 doc_id, Event.ARCHIVE, decided_by=decided_by, channel=channel

@@ -76,7 +76,9 @@ class Review:
         self.submit_error: Exception | None = None
         self.service = self.start()
 
-    def start(self, *, batch_open_hours: int = 24, **ports: Any) -> LifecycleService:
+    def start(
+        self, *, batch_open_hours: int = 24, submits: bool = True, **ports: Any
+    ) -> LifecycleService:
         """A service as after a restart."""
         return LifecycleService(
             self.db,
@@ -84,7 +86,7 @@ class Review:
             settings=CacheSettings(batch_open_hours=batch_open_hours),
             review=ReviewPorts(self.state, self._emit, self._recheck, **ports),
             trash=TrashPorts(self.data_dir, self.state, self._emit),
-            submit_archive=self._submit,
+            submit_archive=self._submit if submits else None,
         )
 
     async def _submit(self, requests: Sequence[ArchiveRequest]) -> str:
@@ -706,3 +708,42 @@ async def test_library_archive_reports_a_job_that_was_not_submitted(review: Revi
 
     assert (result.ok, result.job_id, result.job_not_submitted) == (True, None, True)
     assert [r.doc_id for r in await review.service.pending_archives()] == ["a"]
+
+
+@pytest.mark.parametrize("late", [False, True])
+async def test_an_agent_cannot_discard_around_decide(review: Review, late: bool) -> None:
+    """@spec CACHE-34: neither ``discard`` nor ``transition`` skips the checks and the notice,
+    also after the window and before the close job runs."""
+    batch_id = await review.open_batch("a")
+    if late:
+        review.advance(DAY)
+    agent = {"decided_by": "agent", "channel": "mcp"}
+
+    (refused,) = await review.service.discard(["a"], **agent)
+    direct = await review.service.transition(
+        "a", Event.DISCARD, decided_by="agent", channel="mcp", batch_id=batch_id
+    )
+
+    assert (refused.ok, refused.code) == (False, ErrorCode.INVALID_ARGUMENT)
+    assert (direct.ok, direct.code) == (False, ErrorCode.INVALID_ARGUMENT)
+    assert (await review.document("a")).state == "expiring"
+    assert (await review.outbox(), list((review.data_dir / "trash").rglob("*.pdf"))) == ([], [])
+
+
+async def test_a_service_without_a_submitter_still_records_archive_decisions(
+    review: Review,
+) -> None:
+    """@spec CACHE-32: ``decide`` and ``request_archive`` keep the request for a retry."""
+    batch_id = await review.open_batch("a", "b")
+    await review.store("c", expires_at=NOW + 50 * DAY)
+    review.service = review.start(submits=False)
+
+    result = await review.decide(batch_id, ("a", "archive"), ("b", "keep"))
+    (requested,) = await review.service.request_archive(["c"])
+
+    assert [(i.doc_id, i.state, i.job_not_submitted) for i in result.applied] == [
+        ("a", "expiring", True),
+        ("b", "cached", False),
+    ]
+    assert (requested.ok, requested.job_id, requested.job_not_submitted) == (True, None, True)
+    assert [r.doc_id for r in await review.service.pending_archives()] == ["a", "c"]

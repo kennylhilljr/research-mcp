@@ -212,7 +212,16 @@ ROWS = [
         decided=AGENT,
         args={"archive_path": "/drive/a.pdf", "request_id": REQUEST},
     ),
-    Row(Event.DISCARD, _expiring(), "discarded", TRASHED, AGENT, AGENT, REVIEWED),
+    # An agent discards only through ``decide``, which passes this.
+    Row(
+        Event.DISCARD,
+        _expiring(),
+        "discarded",
+        TRASHED,
+        AGENT,
+        AGENT,
+        REVIEWED | {"_from_decide": True},
+    ),
     Row(Event.DISCARD, PINNED | {"pin_direct": True}, "discarded", TRASHED, OWNER, OWNER),
     Row(Event.KEEP, _expiring(), "cached", {"expires_at": NOW + RETENTION}, OWNER, OWNER, REVIEWED),
     Row(
@@ -426,7 +435,9 @@ async def test_racing_review_decisions_apply_once(
 
     results = await asyncio.gather(
         *(
-            service.transition("doc-1", event, decided_by=who, channel=channel, batch_id="b1")
+            service.transition(
+                "doc-1", event, decided_by=who, channel=channel, batch_id="b1", _from_decide=True
+            )
             for event, (who, channel) in zip((first, second), actors, strict=True)
         )
     )

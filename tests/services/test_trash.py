@@ -17,6 +17,7 @@ from research_mcp.platform.stores import (
     STATE_MIGRATIONS,
     Database,
     Migrator,
+    ReviewBatchRow,
     StateStore,
 )
 from research_mcp.services import lifecycle as lifecycle_module
@@ -29,7 +30,13 @@ from research_mcp.services.cache import (
 )
 from research_mcp.services.embeddings import EmbeddingsRepo
 from research_mcp.services.health_eval import HealthEvent
-from research_mcp.services.lifecycle import Event, LifecycleService, TrashPorts
+from research_mcp.services.lifecycle import (
+    Decision,
+    Event,
+    LifecycleService,
+    ReviewPorts,
+    TrashPorts,
+)
 from research_mcp.services.notify import NotifyService
 from research_mcp.settings import CacheSettings
 from research_mcp.testing.clock import FakeClock
@@ -73,6 +80,7 @@ class Cache:
             clock=self.clock,
             settings=CacheSettings(),
             trash=TrashPorts(self.data_dir, self.state, self._emit),
+            review=ReviewPorts(self.state, self._emit),
         )
 
     async def _emit(self, event: HealthEvent) -> object:
@@ -328,8 +336,16 @@ async def test_agent_discards_only_in_a_review(cache: Cache) -> None:
     refused, missing = await cache.service.discard(["a", "nope"], **agent)
     assert (refused.ok, refused.state, missing.code) == (False, "expiring", ErrorCode.NOT_FOUND)
     assert cache.home.exists()
-    (done,) = await cache.service.discard(["a"], **agent, batch_id="b1")
-    assert (done.ok, cache.home.exists(), cache.trashed.exists()) == (True, False, True)
+
+    await cache.state.review_batch_insert(
+        ReviewBatchRow(batch_id="b1", created_at=NOW, closes_at=NOW + DAY, item_count=1)
+    )
+    result = await cache.service.decide("b1", [Decision(doc_id="a", choice="discard")], **agent)
+    assert ([i.state for i in result.applied], cache.home.exists(), cache.trashed.exists()) == (
+        ["discarded"],
+        False,
+        True,
+    )
 
 
 async def _crash(*args: object) -> None:
