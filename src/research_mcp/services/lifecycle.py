@@ -508,7 +508,7 @@ class LifecycleService:
         ``PURGE`` also needs a recorded decision and an earlier notice (``_may_purge``), and
         deletes the text of the document in the same transaction.
         """
-        if event is Event.DISCARD and decided_by == "agent":
+        if event == Event.DISCARD and decided_by == "agent":
             batch_id = None  # as outside a review, where only the owner discards
         return await self._transition(
             doc_id,

@@ -712,7 +712,10 @@ async def test_library_archive_reports_a_job_that_was_not_submitted(review: Revi
 
 
 @pytest.mark.parametrize("late", [False, True])
-async def test_an_agent_cannot_discard_around_decide(review: Review, late: bool) -> None:
+@pytest.mark.parametrize("event", [Event.DISCARD, "discard"])
+async def test_an_agent_cannot_discard_around_decide(
+    review: Review, late: bool, event: Any
+) -> None:
     """@spec CACHE-34: neither ``discard`` nor ``transition`` skips the checks and the notice,
     also after the window and before the close job runs."""
     batch_id = await review.open_batch("a")
@@ -732,10 +735,15 @@ async def test_an_agent_cannot_discard_around_decide(review: Review, late: bool)
     # A new parameter must be tried here too.
     parameters = inspect.signature(review.service.transition).parameters
     assert set(parameters) == {"doc_id", "event", "conn", *every}
-    direct = await review.service.transition("a", Event.DISCARD, **every)
+    direct = await review.service.transition("a", event, **every)
     assert not direct.ok
     async with review.db.write() as conn:
-        direct = await review.service.transition("a", Event.DISCARD, conn=conn, **every)
+        direct = await review.service.transition(
+            "a",
+            event,
+            conn=conn,
+            **every,
+        )
 
     assert (refused.ok, refused.code) == (False, ErrorCode.INVALID_ARGUMENT)
     assert (direct.ok, direct.code) == (False, ErrorCode.INVALID_ARGUMENT)
