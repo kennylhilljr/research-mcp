@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 
 from research_mcp.core.errors import ErrorCode, ToolError
@@ -23,7 +24,15 @@ from research_mcp.platform.stores import (
 )
 from research_mcp.services.cache import DocumentRow, DocumentsRepo, FileRow
 from research_mcp.services.health_eval import HealthEvent
-from research_mcp.services.lifecycle import Event, LifecycleService, ReviewPorts
+from research_mcp.services.lifecycle import (
+    ArchiveRequest,
+    Decision,
+    Event,
+    LifecycleService,
+    ReviewDecisionResult,
+    ReviewPorts,
+    TrashPorts,
+)
 from research_mcp.services.notify import NotifyService
 from research_mcp.settings import CacheSettings
 from research_mcp.testing.clock import FakeClock
@@ -63,6 +72,8 @@ class Review:
         self.rechecks = 0
         self.recheck_takes = timedelta()
         self.emits = 0
+        self.jobs: list[list[ArchiveRequest]] = []
+        self.submit_error: Exception | None = None
         self.service = self.start()
 
     def start(self, *, batch_open_hours: int = 24, **ports: Any) -> LifecycleService:
@@ -72,7 +83,18 @@ class Review:
             clock=self.clock,
             settings=CacheSettings(batch_open_hours=batch_open_hours),
             review=ReviewPorts(self.state, self._emit, self._recheck, **ports),
+            trash=TrashPorts(self.data_dir, self.state, self._emit),
+            submit_archive=self._submit,
         )
+
+    async def _submit(self, requests: Sequence[ArchiveRequest]) -> str:
+        """As ``JobService.submit``. The decisions must be committed by now."""
+        await anyio.lowlevel.checkpoint()
+        assert set(requests) <= set(await self.service.pending_archives())
+        if self.submit_error is not None:
+            raise self.submit_error
+        self.jobs.append(list(requests))
+        return f"job-{len(self.jobs)}"
 
     async def _emit(self, event: HealthEvent) -> object:
         if self.emit_error is not None:
@@ -147,6 +169,29 @@ class Review:
 
     async def run(self) -> str | None:
         return await self.service.run_review(self.clock.now())
+
+    async def open_batch(self, *doc_ids: str) -> str:
+        for doc_id in doc_ids:
+            await self.store(doc_id)
+        batch_id = await self.run()
+        assert batch_id is not None
+        return batch_id
+
+    async def decide(
+        self, batch_id: str, *choices: tuple[str, str], actor: tuple[str, str] = ("agent", "mcp")
+    ) -> ReviewDecisionResult:
+        return await self.service.decide(
+            batch_id,
+            [Decision(doc_id=doc_id, choice=choice) for doc_id, choice in choices],
+            decided_by=actor[0],
+            channel=actor[1],
+        )
+
+    async def outbox(self) -> list[dict[str, Any]]:
+        """The rows by people, with their kind."""
+        rows = await self.sql("SELECT kind, payload_json FROM outbox ORDER BY rowid")
+        events = [{"kind": kind, **json.loads(payload)} for kind, payload in rows]
+        return [event for event in events if event["decided_by"] != "system"]
 
     def advance(self, period: timedelta) -> None:
         self.clock.advance(period.total_seconds())
@@ -423,3 +468,241 @@ async def test_review_items_show_citation_size_age_asks_access_and_integrity_cha
     with pytest.raises(ToolError) as raised:
         await review.service.review_list("unknown")
     assert raised.value.code is ErrorCode.NOT_FOUND
+
+
+CHOICES = (("a", "archive"), ("b", "discard"), ("c", "keep"), ("d", "pin"))
+
+
+@pytest.mark.parametrize("bulk", [True, False])
+@pytest.mark.parametrize("actor", [("agent", "mcp"), ("owner", "ui")])
+async def test_per_item_and_bulk_decisions_apply_archive_discard_keep_pin(
+    review: Review, bulk: bool, actor: tuple[str, str]
+) -> None:
+    """@spec CACHE-32: the four choices, in one call or in one call per item."""
+    batch_id = await review.open_batch("a", "b", "c", "d")
+    review.advance(timedelta(hours=1))
+    now = review.clock.now()
+
+    calls = [CHOICES] if bulk else [(choice,) for choice in CHOICES]
+    results = [await review.decide(batch_id, *call, actor=actor) for call in calls]
+
+    applied = [(i.doc_id, i.choice, i.state, i.job_id) for r in results for i in r.applied]
+    assert applied == [
+        ("a", "archive", "expiring", "job-1"),
+        ("b", "discard", "discarded", None),
+        ("c", "keep", "cached", None),
+        ("d", "pin", "pinned", None),
+    ]
+    assert [item for r in results for item in r.refused] == []
+    a, b, c, d = [await review.document(doc_id) for doc_id in "abcd"]
+    assert {(x.decided_by, x.decided_channel) for x in (a, b, c, d)} == {actor}
+    assert (a.state, a.archive_upload_state, a.archived_at) == ("expiring", "pending", None)
+    assert b.trash_until == now + 7 * DAY
+    assert c.expires_at == now + 120 * DAY
+    assert (d.pin_direct, d.expires_at) == (True, None)
+    (file,) = await DocumentsRepo(review.db).files("b")
+    assert [str(path) for path in (review.data_dir / "trash").rglob("*.pdf")] == [file.storage_path]
+    events = [(e["kind"], e["doc_id"], e["to_state"], e["batch_id"]) for e in await review.outbox()]
+    assert events == [
+        ("decision", "a", "archived", batch_id),
+        ("transition", "b", "discarded", batch_id),
+        ("transition", "c", "cached", batch_id),
+        ("transition", "d", "pinned", batch_id),
+    ]
+
+    # The archive takes effect when its job verified the copy.
+    ((request,),) = review.jobs
+    done = await review.service.transition(
+        "a", Event.ARCHIVE_VERIFIED, archive_path="/drive/a.pdf", request_id=request.request_id
+    )
+    assert (request.doc_id, done.state) == ("a", "archived")
+    assert await review.service.pending_archives() == []
+
+
+async def test_batch_closes_by_clock_and_rejects_late_decisions(review: Review) -> None:
+    """@spec CACHE-33, CACHE-34: past ``closes_at`` nothing applies, also before the close."""
+    batch_id = await review.open_batch("a", "b")
+    review.advance(DAY - timedelta(seconds=1))
+    assert len((await review.decide(batch_id, ("b", "keep"))).applied) == 1
+
+    review.advance(timedelta(seconds=1))
+    batch = await review.state.review_batch_get(batch_id)
+    assert batch is not None
+    assert batch.closed_at is None
+    with pytest.raises(ToolError) as late:
+        await review.decide(batch_id, ("a", "discard"))
+    assert late.value.code is ErrorCode.INVALID_ARGUMENT
+    assert (await review.document("a")).state == "expiring"
+
+    assert await review.service.close_due_batches(review.clock.now()) == 1
+    with pytest.raises(ToolError) as closed:
+        await review.decide(batch_id, ("a", "discard"))
+    assert closed.value.code is ErrorCode.INVALID_ARGUMENT
+    assert (await review.document("a")).state == "kept"
+    assert len(review.webhook.posts) == 1  # only the batch notice
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [("other", "discard"), ("missing", "keep"), ("a", "keep"), ("b", "delete"), ("b", "")],
+)
+async def test_one_invalid_decision_rejects_the_whole_call(
+    review: Review, bad: tuple[str, str]
+) -> None:
+    """@spec CACHE-34: outside the batch, repeated or unknown: nothing is applied or sent."""
+    await review.store("other", expires_at=NOW + 50 * DAY)
+    batch_id = await review.open_batch("a", "b")
+
+    with pytest.raises(ToolError) as raised:
+        await review.decide(batch_id, ("a", "discard"), bad)
+
+    assert raised.value.code is ErrorCode.INVALID_ARGUMENT
+    assert [(await review.document(d)).state for d in ("a", "b")] == ["expiring"] * 2
+    assert (await review.outbox(), review.jobs, len(review.webhook.posts)) == ([], [], 1)
+
+
+async def test_an_unknown_batch_is_not_found(review: Review) -> None:
+    """@spec CACHE-34: an unknown id."""
+    with pytest.raises(ToolError) as raised:
+        await review.decide("unknown", ("a", "keep"))
+    assert raised.value.code is ErrorCode.NOT_FOUND
+
+
+async def test_items_that_changed_since_the_batch_opened_are_reported_per_item(
+    review: Review,
+) -> None:
+    """@spec CACHE-34: a pinned item and one with an archive request do not stop the others."""
+    batch_id = await review.open_batch("a", "b", "c")
+    assert (await review.service.set_pin(["a"], True, decided_by="owner", channel="ui"))[0].ok
+    await review.decide(batch_id, ("b", "archive"))
+
+    result = await review.decide(batch_id, ("a", "discard"), ("b", "discard"), ("c", "keep"))
+
+    assert [(i.doc_id, i.choice, i.state, i.code) for i in result.refused] == [
+        ("a", "discard", "pinned", ErrorCode.INVALID_ARGUMENT),
+        ("b", "discard", "expiring", ErrorCode.INVALID_ARGUMENT),
+    ]
+    assert [i.doc_id for i in result.applied] == ["c"]
+    assert result.notified_discards == 0
+    assert len(review.webhook.posts) == 1
+
+
+async def test_an_archive_that_cannot_be_submitted_stays_recorded_for_a_retry(
+    review: Review,
+) -> None:
+    """@spec CACHE-32: the result says so, and the close leaves the request alone."""
+    batch_id = await review.open_batch("a", "b")
+    review.submit_error = RuntimeError("the job service is not running")
+
+    result = await review.decide(batch_id, ("a", "archive"), ("b", "keep"))
+
+    assert [(i.doc_id, i.job_id, i.job_not_submitted) for i in result.applied] == [
+        ("a", None, True),
+        ("b", None, False),
+    ]
+    review.advance(DAY)
+    await review.service.close_due_batches(review.clock.now())
+    review.service = review.start()
+    (request,) = await review.service.pending_archives()
+    assert (request.doc_id, (await review.document("a")).state) == ("a", "expiring")
+    done = await review.service.transition(
+        "a", Event.ARCHIVE_VERIFIED, archive_path="/drive/a.pdf", request_id=request.request_id
+    )
+    assert done.ok
+    assert await review.service.pending_archives() == []
+
+
+async def test_mcp_discards_notify_the_owner_at_once(review: Review) -> None:
+    """@spec CACHE-34: at most 10 titles and a count, also in quiet hours, and how to undo."""
+    ids = [f"d{i:02}" for i in range(13)]
+    batch_id = await review.open_batch(*ids)
+    review.advance(timedelta(hours=14))  # 23:00, in quiet hours
+
+    result = await review.decide(batch_id, *((doc_id, "discard") for doc_id in ids[:12]))
+    assert result.notified_discards == 12
+    # Another call at the same moment has its own notice.
+    assert (await review.decide(batch_id, (ids[12], "discard"))).notified_discards == 1
+
+    _, post, second = review.webhook.posts
+    assert (post["type"], post["ui_path"]) == ("cache_mcp_discard", "/ui/archive")
+    assert post["subject"] == "An agent discarded 12 cached items"
+    assert str(post["body"]).splitlines() == [
+        "To undo within 7 days, use library with restore.",
+        *(f"Title of {doc_id}" for doc_id in ids[:10]),
+        "and 2 more",
+    ]
+    assert second["subject"] == "An agent discarded 1 cached item"
+
+
+async def test_owner_discards_in_the_ui_send_no_notice(review: Review) -> None:
+    """@spec CACHE-34: only channel ``mcp`` notifies."""
+    batch_id = await review.open_batch("a")
+
+    result = await review.decide(batch_id, ("a", "discard"), actor=("owner", "ui"))
+
+    assert (result.notified_discards, len(review.webhook.posts)) == (0, 1)
+
+
+async def test_a_failed_discard_notice_is_not_counted(review: Review) -> None:
+    """@spec CACHE-34: the committed decisions are still reported and carried out."""
+    batch_id = await review.open_batch("a", "b")
+    review.emit_error = OSError("disk full")
+
+    result = await review.decide(batch_id, ("a", "discard"), ("b", "archive"))
+
+    assert [i.state for i in result.applied] == ["discarded", "expiring"]
+    assert (result.notified_discards, len(review.jobs)) == (0, 1)
+
+
+async def test_a_cancelled_caller_does_not_suppress_the_discard_notice(
+    review: Review, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """@spec CACHE-34: a cancel after the commit leaves neither notice nor file behind."""
+    batch_id = await review.open_batch("a")
+    emit = review.notify.emit
+
+    with anyio.CancelScope() as scope:
+
+        async def cancelled(event: HealthEvent) -> object:
+            scope.cancel()
+            await anyio.lowlevel.checkpoint()
+            return await emit(event)
+
+        monkeypatch.setattr(review.notify, "emit", cancelled)
+        await review.decide(batch_id, ("a", "discard"))
+
+    assert [post["type"] for post in review.webhook.posts][1:] == ["cache_mcp_discard"]
+    assert list((review.data_dir / "trash").rglob("*.pdf")) != []
+
+
+async def test_library_archive_requests_one_job_and_reports_each_item(review: Review) -> None:
+    """@spec CACHE-30: row 10 for cached, pinned and kept; other items are refused."""
+    await review.open_batch("expiring")
+    await review.store("a", expires_at=NOW + 50 * DAY)
+    await review.store("b", state="pinned", expires_at=None)
+    await review.store("c", state="kept", expires_at=None, next_ask_at=NOW + DAY)
+
+    results = await review.service.request_archive(["a", "b", "c", "a", "expiring", "missing"])
+
+    assert [(r.id, r.ok, r.state, r.job_id, r.code) for r in results] == [
+        ("a", True, "cached", "job-1", None),
+        ("b", True, "pinned", "job-1", None),
+        ("c", True, "kept", "job-1", None),
+        ("expiring", False, "expiring", None, ErrorCode.INVALID_ARGUMENT),
+        ("missing", False, None, None, ErrorCode.NOT_FOUND),
+    ]
+    assert [[r.doc_id for r in job] for job in review.jobs] == [["a", "b", "c"]]
+    assert await review.service.pending_archives() == review.jobs[0]
+    document = await review.document("a")
+    assert (document.decided_by, document.decided_channel) == ("agent", "mcp")
+
+
+async def test_library_archive_reports_a_job_that_was_not_submitted(review: Review) -> None:
+    """@spec CACHE-30: row 10 keeps the request for the hourly retry."""
+    await review.store("a", expires_at=NOW + 50 * DAY)
+    review.submit_error = RuntimeError("the job service is not running")
+
+    (result,) = await review.service.request_archive(["a"])
+
+    assert (result.ok, result.job_id, result.job_not_submitted) == (True, None, True)
+    assert [r.doc_id for r in await review.service.pending_archives()] == ["a"]

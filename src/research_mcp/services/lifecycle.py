@@ -24,6 +24,11 @@ logic of the ``collections`` tool, including the pins of rows 14 and 15.
 spans two databases: the items are marked ``expiring`` in ``cache.db`` first, and the row of
 ``state.db.review_batches`` follows the notice. So ``expiring`` items with no batch row mean an
 interrupted run, which the next ``run_review`` finishes.
+
+``decide`` answers a batch, for the UI and for ``cache_review_decide``; it is the only path from
+an agent to a discard. ``decide`` and ``request_archive`` submit the archive job after their
+commit. A request whose job was not submitted, or did not finish, stays in ``pending_archives``
+until the document is archived or a later action withdraws the request.
 """
 
 from __future__ import annotations
@@ -90,6 +95,7 @@ NOTICE_LEAD = timedelta(hours=24)
 # stops a notice that was missed from being sent moments before the purge.
 NOTICE_MIN_AGE = timedelta(hours=12)
 _TITLE_CHARS = 100
+_NOTICE_TITLES = 10  # the most titles in the notice of discards through MCP
 # The review notice states its window, and the stored notice is the record of that promise:
 # recovery reads it back, so the two must match.
 _REVIEW_BODY = "Answer within {hours} hours. Unanswered items are kept."
@@ -140,6 +146,18 @@ class TransitionResult(NamedTuple):
     request_id: str | None = None  # of an accepted ``ARCHIVE``
 
 
+class ArchiveRequest(NamedTuple):
+    """What the archive job needs to report the copy with ``ARCHIVE_VERIFIED``."""
+
+    doc_id: str
+    request_id: str
+
+
+# Submits one ``archive`` job for the requests and returns its job id. The same request can come
+# twice, because ``pending_archives`` also lists requests whose job is still running.
+SubmitArchive = Callable[[Sequence[ArchiveRequest]], Awaitable[str]]
+
+
 class TrashPorts(NamedTuple):
     """What the discard and purge methods need besides ``cache.db``."""
 
@@ -181,6 +199,59 @@ class ReviewList(BaseModel):
     items: list[ReviewItem] = []
 
 
+# What a review decision does (rows 4, 5, 7 and 8).
+_CHOICES = {
+    "archive": Event.ARCHIVE,
+    "discard": Event.DISCARD,
+    "keep": Event.KEEP,
+    "pin": Event.PIN,
+}
+
+
+class Decision(BaseModel):
+    """``choice`` is ``archive``, ``discard``, ``keep`` or ``pin``. It is a plain string, so
+    that ``decide`` answers any other value with ``invalid_argument``."""
+
+    model_config = ConfigDict(frozen=True, defer_build=True)
+
+    doc_id: str
+    choice: str
+
+
+class AppliedDecision(BaseModel):
+    """``state`` stays ``expiring`` for an archive until its job has verified the copy.
+    ``job_not_submitted`` marks an archive decision that is recorded but has no job yet."""
+
+    model_config = ConfigDict(frozen=True, defer_build=True)
+
+    doc_id: str
+    choice: str
+    state: DocumentState
+    job_id: str | None = None
+    job_not_submitted: bool = False
+
+
+class RefusedDecision(BaseModel):
+    """An item that changed since the batch opened; ``state`` is its state now."""
+
+    model_config = ConfigDict(frozen=True, defer_build=True)
+
+    doc_id: str
+    choice: str
+    state: DocumentState
+    code: ErrorCode
+
+
+class ReviewDecisionResult(BaseModel):
+    """``notified_discards`` counts the discards the owner was notified of."""
+
+    model_config = ConfigDict(frozen=True, defer_build=True)
+
+    applied: list[AppliedDecision] = []
+    refused: list[RefusedDecision] = []
+    notified_discards: int = 0
+
+
 class _Discarded(NamedTuple):
     doc_id: str
     trash_until: datetime
@@ -193,7 +264,8 @@ FileUse = Literal["live", "trash", "unused", "unknown"]
 
 class ActionResult(BaseModel):
     """One item of ``LibraryActionResult``; ``kept_by_collection`` marks an unpin that a
-    pinning collection overrides."""
+    pinning collection overrides, ``job_not_submitted`` an archive request that is recorded but
+    has no job yet."""
 
     model_config = ConfigDict(frozen=True, defer_build=True)
 
@@ -203,6 +275,7 @@ class ActionResult(BaseModel):
     job_id: str | None = None
     code: ErrorCode | None = None
     kept_by_collection: bool = False
+    job_not_submitted: bool = False
 
 
 class DocSummary(BaseModel):
@@ -373,6 +446,7 @@ class LifecycleService:
         pinned_by: PinnedByCollection | None = None,
         trash: TrashPorts | None = None,
         review: ReviewPorts | None = None,
+        submit_archive: SubmitArchive | None = None,
     ) -> None:
         self.db = db
         self.clock = clock
@@ -386,6 +460,7 @@ class LifecycleService:
         self._trash_ports = trash
         self._notice_lock = anyio.Lock()
         self._review_ports = review
+        self._submit_archive = submit_archive
         # A run between its two databases must not look interrupted to another run.
         self._review_lock = anyio.Lock()
 
@@ -700,11 +775,15 @@ class LifecycleService:
                 doc_id, Event.DISCARD, decided_by=decided_by, channel=channel, batch_id=batch_id
             )
             if done.ok:
-                # The decision stands when a file cannot be moved; the daily run tries again.
-                for name in _stored_names(await self.documents.files(doc_id)):
-                    await self.settle_file(name)
+                await self._settle_files(doc_id)
             results.append(ActionResult(id=doc_id, ok=done.ok, state=done.state, code=done.code))
         return results
+
+    async def _settle_files(self, doc_id: str) -> None:
+        """After a discard. The decision stands when a file cannot be moved; the daily run tries
+        again."""
+        for name in _stored_names(await self.documents.files(doc_id)):
+            await self.settle_file(name)
 
     # @spec CACHE-36
     async def undo_discard(
@@ -1061,7 +1140,7 @@ class LifecycleService:
         else:
             batch = await store.review_batch_get(batch_id)
             if batch is None:
-                raise ToolError(ErrorCode.NOT_FOUND, "No review batch has this id")
+                raise _unknown_batch()
         items = []
         async with self.db.read() as conn:
             for doc_id in await self._in_batch(batch.batch_id, conn=conn):
@@ -1076,6 +1155,171 @@ class LifecycleService:
                 )
                 items.append(_review_item(document, files, work, now))
         return ReviewList(batch_id=batch.batch_id, closes_at=batch.closes_at, items=items)
+
+    # @spec CACHE-32, CACHE-34
+    async def decide(
+        self, batch_id: str, decisions: Sequence[Decision], *, decided_by: str, channel: str
+    ) -> ReviewDecisionResult:
+        """Rows 4, 5, 7 and 8: apply the decisions of an open batch in one transaction.
+
+        Raises ``ToolError``, with nothing applied: ``not_found`` for an unknown batch,
+        ``invalid_argument`` for a closed one, an unknown choice, a repeated document or one
+        outside the batch. An item of the batch that is no longer waiting for a decision is
+        ``refused`` and does not stop the others.
+
+        After the commit nothing undoes a decision: a notice that fails is logged and not
+        counted, and an archive without a job stays in ``pending_archives``."""
+        ports = self._reviews
+        batch = await ports.store.review_batch_get(batch_id)
+        if batch is None:
+            raise _unknown_batch()
+        if batch.closed_at is not None:
+            raise _closed_batch()
+        choices = {decision.choice for decision in decisions}
+        if not choices <= _CHOICES.keys():
+            raise _invalid("A choice is archive, discard, keep or pin")
+        if len({decision.doc_id for decision in decisions}) != len(decisions):
+            raise _invalid("A document may have only one decision")
+        # Before any row changes.
+        if "discard" in choices:
+            _ = self._ports
+        if "archive" in choices:
+            _ = self._submitter
+
+        # A caller that goes away must not leave a discard without its notice.
+        with anyio.CancelScope(shield=True):
+            async with self.db.write() as conn:
+                # Under the write lock, so waiting for it cannot carry a decision past the end.
+                if self.clock.now() >= batch.closes_at:
+                    raise _closed_batch()
+                titles = await self._batch_titles(conn, batch_id, decisions)
+                done = [
+                    await self.transition(
+                        decision.doc_id,
+                        _CHOICES[decision.choice],
+                        decided_by=decided_by,
+                        channel=channel,
+                        batch_id=batch_id,
+                        conn=conn,
+                    )
+                    for decision in decisions
+                ]
+            results = list(zip(decisions, done, strict=True))
+            discarded = [d.doc_id for d, result in results if d.choice == "discard" and result.ok]
+            notified = 0
+            if channel == "mcp" and discarded:
+                event = _discard_notice(
+                    batch_id, {doc_id: titles[doc_id] for doc_id in discarded}, self.settings
+                )
+                notified = len(discarded) if await self._notify_discards(event) else 0
+            job_id = await self._submit(
+                [ArchiveRequest(d.doc_id, r.request_id) for d, r in results if r.request_id]
+            )
+            for doc_id in discarded:
+                await self._settle_files(doc_id)
+
+        applied, refused = [], []
+        for decision, result in results:
+            # ``_batch_titles`` found every document, so each has a state.
+            state = cast("DocumentState", result.state)
+            doc_id, choice = decision.doc_id, decision.choice
+            if result.code is not None:
+                refused.append(
+                    RefusedDecision(doc_id=doc_id, choice=choice, state=state, code=result.code)
+                )
+                continue
+            archive = result.request_id is not None
+            applied.append(
+                AppliedDecision(
+                    doc_id=doc_id,
+                    choice=choice,
+                    state=state,
+                    job_id=job_id if archive else None,
+                    job_not_submitted=archive and job_id is None,
+                )
+            )
+        return ReviewDecisionResult(applied=applied, refused=refused, notified_discards=notified)
+
+    async def _batch_titles(
+        self, conn: aiosqlite.Connection, batch_id: str, decisions: Sequence[Decision]
+    ) -> dict[str, str]:
+        """The title of each document; ``invalid_argument`` for one outside the batch. A document
+        that was decided or changed since the batch opened still names the batch."""
+        titles = {}
+        for decision in decisions:
+            document = await self.documents.get(decision.doc_id, conn=conn)
+            if document is None or document.review_batch_id != batch_id:
+                raise _invalid("A document is not in this review batch")
+            work = document.work_id and await self.works.get(document.work_id, conn=conn)
+            titles[document.doc_id] = _title(document, work or None)
+        return titles
+
+    async def _notify_discards(self, event: HealthEvent) -> bool:
+        try:
+            await self._reviews.emit(event)
+        except Exception as exc:  # noqa: BLE001 (the discards are committed)
+            _log.error("cache.discard_notice_failed", extra={"error": type(exc).__name__})
+            return False
+        return True
+
+    @property
+    def _submitter(self) -> SubmitArchive:
+        if self._submit_archive is None:
+            raise RuntimeError("LifecycleService was made without submit_archive")
+        return self._submit_archive
+
+    async def _submit(self, requests: Sequence[ArchiveRequest]) -> str | None:
+        """The id of the one job for the committed ``requests``; ``None`` when there are none or
+        it could not be submitted."""
+        if not requests:
+            return None
+        try:
+            return await self._submitter(requests)
+        except Exception as exc:  # noqa: BLE001 (the requests stay in ``pending_archives``)
+            _log.warning("cache.archive_not_submitted", extra={"error": type(exc).__name__})
+            return None
+
+    # @spec CACHE-30
+    async def request_archive(
+        self, doc_ids: Sequence[str], *, decided_by: str = "agent", channel: str = "mcp"
+    ) -> list[ActionResult]:
+        """Row 10, for ``library archive``: record a request for each document, each in its own
+        transaction, then submit one job for them. A document under review is refused; it is
+        archived through ``decide``."""
+        _ = self._submitter  # before any row changes
+        done = {
+            doc_id: await self.transition(
+                doc_id, Event.ARCHIVE, decided_by=decided_by, channel=channel
+            )
+            for doc_id in dict.fromkeys(doc_ids)
+        }
+        job_id = await self._submit(
+            [ArchiveRequest(doc_id, r.request_id) for doc_id, r in done.items() if r.request_id]
+        )
+        return [
+            ActionResult(
+                id=doc_id,
+                ok=result.ok,
+                state=result.state,
+                job_id=job_id if result.ok else None,
+                code=result.code,
+                job_not_submitted=result.ok and job_id is None,
+            )
+            for doc_id, result in done.items()
+        ]
+
+    async def pending_archives(self) -> list[ArchiveRequest]:
+        """Every recorded archive decision whose document is not archived yet, for the hourly
+        reconcile to submit again. Its job may still be running."""
+        marks = ", ".join("?" for _ in _ACTIVE)
+        async with self.db.read() as conn:
+            found = await _all(
+                conn,
+                "SELECT doc_id, archive_path FROM documents "  # noqa: S608 (parameter marks)
+                f"WHERE archive_upload_state = 'pending' AND state IN ({marks}) ORDER BY doc_id",
+                _ACTIVE,
+            )
+        return [ArchiveRequest(doc_id, request_id) for doc_id, request_id in found]
 
     # @spec CACHE-45
     async def collections(
@@ -1173,7 +1417,7 @@ class LifecycleService:
 def _review_item(
     document: DocumentRow, files: Sequence[FileRow], work: WorkRow | None, now: datetime
 ) -> ReviewItem:
-    title = work.title if work else document.origin_url or document.doc_id
+    title = _title(document, work)
     status = work.integrity_status if work else "unknown"
     changed = status not in ("unknown", document.integrity_at_fetch)
     return ReviewItem(
@@ -1187,6 +1431,10 @@ def _review_item(
         last_accessed_at=document.last_accessed_at,
         integrity_change=f"{status} since caching" if changed else None,
     )
+
+
+def _title(document: DocumentRow, work: WorkRow | None) -> str:
+    return work.title if work else document.origin_url or document.doc_id
 
 
 def _citation(work: WorkRow) -> str:
@@ -1233,11 +1481,38 @@ def _notice_check(doc_id: str) -> str:
     return f"trash_purge_notice:{doc_id}"
 
 
+def _notice_title(title: str, doc_id: str) -> str:
+    """One line per item, whatever the title holds."""
+    return " ".join(title.split())[:_TITLE_CHARS] or doc_id
+
+
+def _discard_notice(batch_id: str, titles: dict[str, str], settings: CacheSettings) -> HealthEvent:
+    """The notice of discards through MCP, by document id."""
+    count = len(titles)
+    # The undo comes first, because a long notification is cut at its end.
+    days = f"{settings.trash_days} day{'' if settings.trash_days == 1 else 's'}"
+    lines = [f"To undo within {days}, use library with restore."]
+    shown = list(titles.items())[:_NOTICE_TITLES]
+    lines += [_notice_title(title, doc_id) for doc_id, title in shown]
+    if count > len(shown):
+        lines.append(f"and {count - len(shown)} more")
+    # A document is discarded once per batch, so the ids tell two calls at one moment apart.
+    digest = hashlib.sha256("\n".join(sorted(titles)).encode("utf-8")).hexdigest()[:32]
+    return HealthEvent(
+        "cache_mcp_discard",
+        f"An agent discarded {count} cached {'item' if count == 1 else 'items'}",
+        "warning",
+        "/ui/archive",
+        f"mcp-discard:{batch_id}:{digest}",
+        body="\n".join(lines),
+        urgent=True,  # the owner can only catch a wrong discard in time (LLD-cache-v2 2.5)
+    )
+
+
 def _purge_notice(items: Sequence[_Discarded], now: datetime) -> HealthEvent:
     lines = []
     for item in items:
-        # One line per item, whatever the title holds.
-        title = " ".join(item.title.split())[:_TITLE_CHARS] or item.doc_id
+        title = _notice_title(item.title, item.doc_id)
         until = item.trash_until.astimezone(UTC)
         undo = f"undo until {until:%Y-%m-%d %H:%M} UTC" if until > now else "undo period over"
         lines.append(f"{title} ({undo})")
@@ -1292,6 +1567,14 @@ def _keep_one(keep: Path, other: Path) -> bool:
 
 def _invalid(message: str) -> ToolError:
     return ToolError(ErrorCode.INVALID_ARGUMENT, message)
+
+
+def _unknown_batch() -> ToolError:
+    return ToolError(ErrorCode.NOT_FOUND, "No review batch has this id")
+
+
+def _closed_batch() -> ToolError:
+    return _invalid("This review batch is closed")
 
 
 def _unknown_collection() -> ToolError:
