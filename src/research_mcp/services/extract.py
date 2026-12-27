@@ -2,28 +2,24 @@
 
 The functions take a file path and return JSON-friendly data, so they run as worker tasks.
 ``extract_pdf`` needs the optional ``pdf`` extra and imports PyMuPDF only when it runs.
-The daemon calls it through ``run_extract_pdf``, which logs why a file was refused.
 """
 
 from __future__ import annotations
 
 import codecs
-import logging
 import re
 from collections.abc import Iterator
 from importlib.metadata import version
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 from selectolax.lexbor import LexborHTMLParser, LexborNode
 
-from research_mcp.core.errors import ErrorCode, ToolError
-from research_mcp.platform.workers import WorkerRunner, extract_failed
+from research_mcp.core.errors import ToolError
+from research_mcp.platform.workers import extract_failed
 
 if TYPE_CHECKING:
     import pymupdf
-
-_log = logging.getLogger(__name__)
 
 _DROPPED = frozenset({"nav", "header", "footer", "script", "style"})
 _HEADINGS = frozenset({"h1", "h2", "h3"})
@@ -65,15 +61,6 @@ class ExtractionResult(TypedDict):
     needs_ocr: bool
     parser: str
     parser_version: str
-
-
-class Refusal(TypedDict):
-    """What ``extract_pdf`` returns instead of text for a file over the page cap.
-
-    It is a result because the log of the worker process is discarded.
-    """
-
-    refused: Literal["page_cap"]
 
 
 class _Page:
@@ -273,15 +260,14 @@ def _pdf_sections(toc: list[list[object]], pages: list[str]) -> list[Section]:
     return sorted(sections, key=lambda section: (section["page"], section["char_start"]))
 
 
-def _read_pdf(doc: pymupdf.Document, max_pages: int) -> tuple[list[str], list[Section]] | None:
-    """The text by page and the sections, or None for a file over the page cap."""
+def _read_pdf(doc: pymupdf.Document, max_pages: int) -> tuple[list[str], list[Section]]:
     # A file with only an owner password opens without one (``needs_pass`` is false), and
     # its metadata still names the encryption.
     encrypted = doc.needs_pass or (doc.metadata or {}).get("encryption")
     if not doc.is_pdf or encrypted or doc.page_count == 0:
         raise extract_failed()
     if doc.page_count > max_pages:
-        return None
+        raise extract_failed()
     pages = [
         page.get_text("text", sort=True).rstrip()
         for page in map(doc.load_page, range(doc.page_count))
@@ -295,21 +281,18 @@ def _read_pdf(doc: pymupdf.Document, max_pages: int) -> tuple[list[str], list[Se
 
 # @spec CACHE-17
 # @spec CACHE-18
-def extract_pdf(path: str, max_pages: int = PDF_PAGES) -> ExtractionResult | Refusal:
+def extract_pdf(path: str, max_pages: int = PDF_PAGES) -> ExtractionResult:
     """The text of a stored PDF file by page, with the sections of its outline.
 
-    ``needs_ocr`` is set when no page has text. A file of more than ``max_pages`` pages gives
-    a ``Refusal`` before any page is read. Raises ``ToolError(EXTRACT_FAILED)`` for an
-    encrypted, malformed or unreadable file.
+    ``needs_ocr`` is set when no page has text. Raises ``ToolError(EXTRACT_FAILED)`` for an
+    encrypted, malformed or unreadable file, and for one of more than ``max_pages`` pages,
+    which is refused before any page is read.
     """
     import pymupdf
 
     try:
         with pymupdf.open(path, filetype="pdf") as doc:  # type: ignore[no-untyped-call]
-            content = _read_pdf(doc, max_pages)
-        if content is None:
-            return {"refused": "page_cap"}
-        pages, sections = content
+            pages, sections = _read_pdf(doc, max_pages)
         return {
             "text_by_page": pages,
             "sections": sections,
@@ -322,27 +305,3 @@ def extract_pdf(path: str, max_pages: int = PDF_PAGES) -> ExtractionResult | Ref
         raise
     except Exception:  # noqa: BLE001 (any input must end as a clean failure)
         raise extract_failed() from None
-
-
-async def run_extract_pdf(
-    runner: WorkerRunner, path: str, max_pages: int = PDF_PAGES
-) -> ExtractionResult:
-    """Run ``extract_pdf`` in a worker, for the daemon.
-
-    Raises ``ToolError(EXTRACT_FAILED)`` when the task fails or the file is over the page
-    cap. The cap is logged here, in the form ``WorkerRunner`` uses for its own reasons.
-    """
-    result: ExtractionResult | Refusal = await runner.run(
-        "extract_pdf", {"path": path, "max_pages": max_pages}
-    )
-    if "refused" in result:
-        _log.warning(
-            "worker.failed",
-            extra={
-                "operation": "extract_pdf",
-                "error_code": ErrorCode.EXTRACT_FAILED.value,
-                "reason": "page_cap",
-            },
-        )
-        raise extract_failed()
-    return result
