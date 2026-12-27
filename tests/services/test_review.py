@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -10,6 +11,8 @@ from typing import Any
 import anyio
 import pytest
 
+from research_mcp.core.envelope import Untrusted
+from research_mcp.core.errors import ErrorCode, ToolError
 from research_mcp.core.models import JsonValue
 from research_mcp.platform.redact import Redactor
 from research_mcp.platform.stores import (
@@ -554,3 +557,92 @@ async def test_ninety_simulated_days_without_answers_delete_nothing(
     assert len(batches) > 6
     assert len(review.notifier.runs) + len(review.http.posts) == 2 * len(batches)
     assert {e.kind for e in review.events} == {"review_batch_ready"}
+
+
+async def _work(cache: Cache, work_id: str, title: str, integrity: str) -> None:
+    csl = {
+        "type": "article-journal",
+        "title": title,
+        "author": [{"family": "Turing", "given": "Alan"}],
+        "issued": {"date-parts": [[1950]]},
+    }
+    async with cache.db.write() as conn:
+        await conn.execute(
+            "INSERT INTO works (work_id, work_type, title, title_key, csl_json, "
+            "integrity_status, created_at, updated_at) "
+            "VALUES (?, 'paper', ?, ?, ?, ?, ?, ?)",
+            (work_id, title, work_id, json.dumps(csl), integrity, NOW.isoformat(), NOW.isoformat()),
+        )
+
+
+async def test_review_items_show_citation_size_age_asks_access_and_integrity_change(
+    cache: Cache, review: Review
+) -> None:
+    """@spec CACHE-35: each item of the newest open batch shows its citation, size, age, times
+    asked, last access and integrity change."""
+    await cache.batch("older", NOW + 2 * DAY)
+    await cache.state.review_batch_insert(
+        ReviewBatchRow(batch_id="b1", created_at=NOW, closes_at=NOW + DAY, item_count=4)
+    )
+    await _work(cache, "w-retracted", "Computing Machinery", "retracted")
+    await _work(cache, "w-same", "Already corrected", "corrected")
+    await _work(cache, "w-unknown", "Not checked now", "unknown")
+    accessed = NOW - 5 * DAY
+    await cache.store("a", work_id="w-retracted", reask_count=2, last_accessed_at=accessed)
+    await cache.store("b", work_id="w-same", integrity_at_fetch="corrected")
+    await cache.store("c", work_id="w-unknown", integrity_at_fetch="ok", state="cached")
+    await cache.store("d", source="web")
+    await cache.store("other", "older")
+
+    found = await review.service.review_list()
+
+    assert (found.batch_id, found.closes_at, found.closed_at) == ("b1", NOW + DAY, None)
+    first, same, unchecked, bare = found.items
+    assert first.title == Untrusted(source="cache", content="Computing Machinery")
+    assert first.citation is not None
+    assert first.citation.source == "cache"
+    for part in ("Turing, Alan", "Computing Machinery", "1950"):
+        assert part in first.citation.content
+    assert (first.doc_id, first.source, first.size_bytes, first.age_days) == ("a", "arxiv", 1, 120)
+    assert (first.reask_count, first.last_accessed_at) == (2, accessed)
+    assert first.integrity_change == "retracted since caching"
+    assert (same.integrity_change, same.last_accessed_at) == (None, None)
+    assert (unchecked.integrity_change, unchecked.state) == (None, "cached")
+    assert (bare.doc_id, bare.source, bare.citation, bare.integrity_change) == (
+        "d",
+        "web",
+        None,
+        None,
+    )
+    assert bare.title == Untrusted(source="cache", content="")
+    assert [item.doc_id for item in (await review.service.review_list("older")).items] == ["other"]
+
+
+async def test_review_list_without_an_open_batch_or_with_an_unknown_id(
+    cache: Cache, review: Review
+) -> None:
+    """@spec CACHE-35: no open batch gives an empty result; an unknown id is ``not_found``."""
+    await cache.batch("due", NOW)
+
+    empty = await review.service.review_list()
+
+    assert (empty.batch_id, empty.items) == (None, [])
+    assert (await review.service.review_list("due")).batch_id == "due"
+    with pytest.raises(ToolError) as raised:
+        await review.service.review_list("missing")
+    assert raised.value.code is ErrorCode.NOT_FOUND
+
+
+async def test_review_list_uses_the_injected_citation_formatter(cache: Cache) -> None:
+    """@spec CACHE-35: the citation comes from the formatter the service was given."""
+    await cache.batch("b1", NOW + DAY)
+    await _work(cache, "w", "A title", "ok")
+    await cache.store("a", work_id="w")
+    ports = ReviewPorts(cache.state, _emit, _recheck, cite=lambda csl: f"cited {csl['title']}")
+    service = LifecycleService(
+        cache.db, clock=FakeClock(NOW), settings=CacheSettings(), review=ports
+    )
+
+    [item] = (await service.review_list()).items
+
+    assert item.citation == Untrusted(source="cache", content="cited A title")
